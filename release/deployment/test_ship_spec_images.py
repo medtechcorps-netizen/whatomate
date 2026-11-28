@@ -202,6 +202,19 @@ class TopologyTests(unittest.TestCase):
             with self.subTest(entry=entry), self.assertRaisesRegex(common.ReleaseError, "web-pool"):
                 spec_images.require_topology(changed, self.target)
 
+    def test_pool_limits_use_runtime_values_after_component_overrides(self) -> None:
+        spec = support.make_spec()
+        web = spec["services"][0]
+        open_limit, idle_limit = web["envs"][-2:]
+        spec["envs"].append(dict(open_limit, value="99", scope="BUILD_TIME"))
+        open_limit["scope"] = "RUN_AND_BUILD_TIME"
+        web["envs"].remove(idle_limit)
+        spec["envs"].append(dict(idle_limit, scope="RUN_AND_BUILD_TIME"))
+        self.assertEqual(spec_images.require_topology(spec, self.target), support.CLUSTER_NAME)
+        web["envs"].append(dict(idle_limit, scope="BUILD_TIME"))
+        with self.assertRaisesRegex(common.ReleaseError, "web-pool"):
+            spec_images.require_topology(spec, self.target)
+
     def test_public_capacity_declaration_requires_each_reviewed_field(self) -> None:
         for path in (("postgres", "size_slug"), ("services", "omnitech-web", "database_pool", "max_idle_conns"),
                      ("services", "omnitech-web", "liveness_health_check", "timeout_seconds")):

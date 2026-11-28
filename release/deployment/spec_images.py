@@ -351,10 +351,12 @@ def require_web_capacity(spec: Mapping[str, Any], web: Mapping[str, Any], target
             normalized = name.upper().replace(".", "__")
             if normalized not in POOL_KEYS:
                 continue
-            if name != normalized or name in seen or variable.get("scope", "RUN_TIME") != "RUN_TIME":
+            scope = variable.get("scope", "RUN_TIME")
+            if name != normalized or name in seen or scope not in ("RUN_TIME", "RUN_AND_BUILD_TIME", "BUILD_TIME"):
                 common.fail("topology-differs:web-pool")
             seen.add(name)
-            effective[name] = variable.get("value")
+            # A component-level entry shadows the app entry even when it is build-only.
+            effective[name] = None if scope == "BUILD_TIME" else variable.get("value")
     for name, setting in POOL_KEYS.items():
         if effective.get(name) != str(target["database_pool"][setting]):
             common.fail("topology-differs:web-pool")
