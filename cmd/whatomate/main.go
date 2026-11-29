@@ -60,6 +60,10 @@ func main() {
 		runRLSBootstrapEmpty(os.Args[2:])
 	case "catalog-snapshot":
 		runCatalogSnapshot(os.Args[2:])
+	case "staging-restore-sessions":
+		os.Exit(runStagingRestoreSessions(context.Background(), os.Args[2:], os.Getenv, openRestoreSession, os.Stdout, os.Stderr))
+	case "staging-restore-web", "staging-restore-pre-deploy":
+		os.Exit(runStagingRestoreComponent(context.Background(), os.Args[1:], os.Getenv, openRestoreSession, os.Stdout, os.Stderr, runServer, runRLSMigration))
 	case "seed-klinik-relive-sales":
 		runKlinikReliveSalesSeed(os.Args[2:])
 	case "bootstrap-platform-compliance":
@@ -87,6 +91,9 @@ Commands:
   rls-migrate  Run schema migrations and install PostgreSQL tenant RLS
   rls-bootstrap-empty  Bootstrap an empty staging/test database; optional -production-shape v0
   catalog-snapshot  Compare database structure in a read-only transaction
+  staging-restore-sessions  Check restored staging database sessions for this component
+  staging-restore-web  Check the restored staging runtime session, then start the web server
+  staging-restore-pre-deploy  Check both restored staging sessions, then run normal RLS migrations
   seed-klinik-relive-sales  Safely validate or apply Klinik Relive sales fixtures
   bootstrap-platform-compliance  Validate or apply platform compliance tenant markers
   version   Show version information

@@ -332,6 +332,8 @@ stage run follows [emergency rollback step 4](emergency-rollback.md): cancel the
 running Release workflow before proceeding. A cancelled or timed-out stage run
 needs read-only reconciliation; cancellation is not proof of automatic recovery.
 
+For the staging PITR drill, the owner exports the acknowledged restored deployment through staging setup and supplies the resulting private target to the ordinary `stage` run with `drill=none`. Staging verifies both live component archives before the candidate update. The [restore runbook](restore.md) covers the owner window, CRM results and conditional rollback.
+
 The `drill` input defaults to `none`. Any other value is accepted only in `stage`:
 
 - `none`: require all six health probes and exactly 13 single-pass CRM checks.
