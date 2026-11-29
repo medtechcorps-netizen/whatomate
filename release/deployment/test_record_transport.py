@@ -526,12 +526,12 @@ class ReleaseTransportTests(unittest.TestCase):
 
     def test_operation_profile_is_closed_readonly_and_clamps_caller_deadline(self):
         for kwargs, expected in (({}, 700), ({"profile": "default"}, 700),
-                                 ({"profile": "normal-admission"}, 1000)):
+                                 ({"profile": "normal-admission"}, 1000), ({"profile": "compat-forward"}, 1000)):
             budget = rt.OperationBudget(2000, capture=self.world, clock=self.clock, **kwargs)
             self.assertEqual(budget._deadline, expected)
             self.assertEqual(budget.profile, kwargs.get("profile", "default"))
             with self.assertRaises(AttributeError): budget.profile = "normal-admission"
-        for profile in ("default", "normal-admission"):
+        for profile in ("default", "normal-admission", "compat-forward"):
             budget = rt.OperationBudget(450, capture=self.world, clock=self.clock, profile=profile)
             self.assertEqual(budget._deadline, 450)
         self.assertEqual(self.world.calls, [])

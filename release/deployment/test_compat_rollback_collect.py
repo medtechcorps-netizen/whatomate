@@ -465,7 +465,32 @@ class SharedProjectionTests(unittest.TestCase):
             self.assertEqual(next(w.raw for w in result.history.workflows if w.sha==world.binding.producer_sha), WORKFLOW)
 
 
+    def test_pr18_history_uses_its_own_git_source_in_a_current_collection(self):
+        old_sha = 'b'*40
+        with actions.pr18_epoch():
+            old = histories.row(run=90, number=9, minute=1, sha=old_sha)
+        world = World()
+        world.add()
+        world.add_row(old, workflow=actions.PR18_WORKFLOW)
+        with harness(world) as (world, repo, options):
+            result = execute(world, repo, options)
+            self.assertEqual(qualify(world, result).run_id, 100)
+            self.assertEqual({w.sha:w.raw for w in result.history.workflows},
+                             {old_sha:actions.PR18_WORKFLOW, world.binding.producer_sha:WORKFLOW})
+            self.assertEqual(len([args for args, _ in world.trace if args[1:3] == ['attestation', 'verify']]), 4)
+
+
 class CurrentWorkflowTransitionTests(unittest.TestCase):
+    def test_previous_pr18_workflow_cannot_supply_the_current_producer(self):
+        with actions.pr18_epoch():
+            world = World()
+            world.add()
+        with harness(world) as (world, repo, options):
+            with self.assertRaises(evidence.CompatRefusal) as caught:
+                execute(world, repo, options)
+            self.assertEqual(caught.exception.detail, 'rollback-collect-workflow-source')
+
+
     def test_current_producer_cannot_collect_under_w0(self):
         with actions.w0_epoch():
             world=World();world.add()
