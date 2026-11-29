@@ -1570,6 +1570,7 @@ class NormalAdmissionProfileTests(unittest.TestCase):
 
     def scenario(self):
         case = AdmissionResolverTests()
+        case.source_bytes, case.v0 = self.source_bytes, self.v0
         case.setUp()
         self.addCleanup(case.doCleanups)
         sha = case.scenario("none")
@@ -1629,6 +1630,42 @@ class NormalAdmissionProfileTests(unittest.TestCase):
                 self.assertEqual(len(case.world.trace), count)
                 self.assertTrue(client.budget.failed and client.budget.closed)
                 self.assertIsNone(records._GIT_OUTPUT_TRANSPORT.get())
+
+    def test_compat_forward_rechecks_the_entire_chain_with_one_source_clock(self):
+        case, sha = self.scenario()
+        client = self.client(case, profile="compat-forward")
+        reader = resolver.source_git.ImmutableGit
+        with mock.patch.object(resolver.source_git, "ImmutableGit", wraps=reader) as construction:
+            value = resolver.resolve_forward(client, case.repo, case.git, sha)
+        self.assertIs(type(value), resolver.ForwardResolution)
+        self.assertEqual(value.candidate.sha, sha)
+        construction.assert_called_once()
+        self.assertEqual(construction.call_args.kwargs["profile"], "compat-forward")
+        self.assertGreater(construction.call_args.kwargs["limits"].seconds, 600)
+        self.assertLessEqual(construction.call_args.kwargs["limits"].seconds, 900)
+        self.assertTrue(client._finished and client.budget.closed)
+        self.assertFalse(client.budget.failed)
+        self.assertEqual(client.budget.commands, len(case.world.trace))
+        self.assertIsNone(records._GIT_OUTPUT_TRANSPORT.get())
+
+    def test_compat_forward_excludes_other_release_operations_before_capture(self):
+        case, sha = self.scenario()
+        variants = ({"forward": False}, {"admission": True}, {"selected_tag": common.BOOTSTRAP_TAG},
+                    {"rollback": True}, {"rollback_proof": True}, {"nullable_profile": True},
+                    {"rollback_admission": True}, {"outage": True}, {"admission": 0}, {"forward": 1})
+        for i, changed in enumerate(variants):
+            with self.subTest(changed=changed):
+                scratch = case.root / f"rejected-{i}"
+                scratch.mkdir()
+                with mock.patch.object(case, "root", scratch):
+                    client = self.client(case, profile="compat-forward")
+                options = {"forward": True, **changed}
+                selected = options.pop("selected_tag", None)
+                with mock.patch.object(client, "capture_snapshot") as snapshot:
+                    with self.assertRaisesRegex(rt.TransportRefusal, "transport-resolver$"):
+                        resolver._resolve(client, case.repo, case.git, selected, sha, **options)
+                    snapshot.assert_not_called()
+                self.assertTrue(client.budget.failed and client.budget.closed)
 
     def test_normal_profile_keeps_shorter_original_caller_deadline(self):
         case, sha = self.scenario()
