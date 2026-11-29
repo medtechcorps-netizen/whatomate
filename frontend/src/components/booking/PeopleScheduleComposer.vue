@@ -58,7 +58,6 @@ const service = reactive({
   currency: 'MYR',
 })
 const startTime = ref('09:00')
-const capacity = ref(1)
 const owner = {
   organization: props.organization,
   selectedOrganization: readSelectedOrganizationId(),
@@ -137,6 +136,11 @@ const compatibleServices = computed(() => {
 const selectedService = computed(() =>
   compatibleServices.value.find((item) => item.id === selectedServiceId.value),
 )
+const enteredCapacity = ref<string | number>()
+const capacity = computed({
+  get: () => enteredCapacity.value ?? selectedService.value?.default_capacity ?? 1,
+  set: (value: string | number) => { enteredCapacity.value = value },
+})
 const canSaveSchedule = computed(
   () =>
     props.canSchedule &&
@@ -172,13 +176,7 @@ watch(
   },
   { immediate: true },
 )
-watch(
-  selectedService,
-  (value) => {
-    if (value) capacity.value = value.default_capacity
-  },
-  { immediate: true },
-)
+watch(selectedServiceId, () => { enteredCapacity.value = undefined }, { flush: 'sync' })
 watch(
   () => props.resources,
   (values) => {
@@ -306,7 +304,6 @@ async function addService() {
     acknowledgedServices.value.push(created)
     if (personIsSelected()) {
       selectedServiceId.value = created.id
-      capacity.value = created.default_capacity
     }
     notice.value = created.name + ' was added for ' + resource.name + '.'
     emit('serviceCreated', created)

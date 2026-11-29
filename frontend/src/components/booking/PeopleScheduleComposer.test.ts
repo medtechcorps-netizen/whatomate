@@ -127,6 +127,34 @@ afterEach(() => {
 })
 
 describe('Person-first scheduling', () => {
+  it('submits the operator’s capacity after the selected service is refreshed', async () => {
+    const editor = open({ resources: [resource()], services: [service()] })
+    const field = editor.get<HTMLInputElement>('[name="schedule-capacity"]')
+    await field.setValue('7')
+    await editor.setProps({ services: [{ ...service(), version: 2, default_capacity: 5 }] })
+    expect(field.element.value).toBe('7')
+    await editor.get('form[aria-label="Schedule details"]').trigger('submit')
+    await flushPromises()
+    expect(mocks.createEvent).toHaveBeenCalledWith(
+      expect.objectContaining({ service_id: 'service-one', capacity: 7 }), 'org-one', expect.any(Function),
+    )
+  })
+
+  it('uses the latest default until capacity is edited and resets it when another service is chosen', async () => {
+    const editor = open({ resources: [resource()], services: [service()] })
+    const field = editor.get<HTMLInputElement>('[name="schedule-capacity"]')
+    const next = { ...service('next'), default_capacity: 9 }
+    await editor.setProps({ services: [{ ...service(), default_capacity: 5 }, next] })
+    expect(field.element.value).toBe('5')
+    await field.setValue('')
+    await editor.setProps({ services: [{ ...service(), version: 2, default_capacity: 6 }, next] })
+    expect(field.element.value).toBe('')
+    await editor.get('form[aria-label="Schedule details"]').trigger('submit')
+    expect(mocks.createEvent).not.toHaveBeenCalled()
+    await editor.get('[name="schedule-service"]').setValue('next')
+    expect(field.element.value).toBe('9')
+  })
+
   it('accepts the backend capacity limit and blocks values above it for services and schedules', async () => {
     open({ resources: [resource()] })
     await flushPromises()
