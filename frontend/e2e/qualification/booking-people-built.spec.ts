@@ -355,8 +355,8 @@ test('saves the entered schedule capacity after reactivating an unrelated staff 
   })
   await loginAs(page, editor)
   const headers = { 'X-Organization-ID': editor.workspace.id }
-  const get = async (path: string) => {
-    const result = await page.context().request.get(new URL(path, origin).href, { headers, maxRedirects: 0 })
+  const get = async (path: string, requestHeaders: Record<string, string> = headers) => {
+    const result = await page.context().request.get(new URL(path, origin).href, { headers: requestHeaders, maxRedirects: 0 })
     expect(result.status()).toBe(200)
     return (await result.json()).data
   }
@@ -367,7 +367,8 @@ test('saves the entered schedule capacity after reactivating an unrelated staff 
     permission.resource + ':' + permission.action).sort()).toEqual([
     'booking.settings:read', 'booking.settings:write', 'bookings:read', 'bookings:write',
   ])
-  expect(await get('/api/organizations/current')).toMatchObject(editor.workspace)
+  // Catalogue reads can use the editor's authenticated home workspace.
+  expect(await get('/api/organizations/current', {})).toMatchObject(editor.workspace)
   const eventPath = '/api/booking/events'
   expect((await get(eventPath)).events).toEqual([])
 
@@ -397,13 +398,16 @@ test('saves the entered schedule capacity after reactivating an unrelated staff 
       new URL(response.url()).pathname === servicePath && response.request().method() === 'GET'),
     page.getByRole('alertdialog').getByRole('button', { name: 'Reactivate record', exact: true }).click(),
   ])
-  for (const response of [changed, reloaded]) {
-    expect(response.status()).toBe(200)
-    expect(response.request().headers()['x-organization-id']).toBe(editor.workspace.id)
-  }
+  expect(changed.status()).toBe(200)
+  expect(changed.request().headers()['x-organization-id']).toBe(editor.workspace.id)
+  expect(reloaded.status()).toBe(200)
+  const readWorkspace = reloaded.request().headers()['x-organization-id']
+  if (readWorkspace !== undefined) expect(readWorkspace).toBe(editor.workspace.id)
   expect((await changed.json()).data).toMatchObject({ id: editor.inactiveID, organization_id: editor.workspace.id,
     is_active: true, version: 2, updated_by_id: editor.userID })
-  expect((await reloaded.json()).data.services).toMatchObject([{ id: editor.serviceID, default_capacity: 2 }])
+  expect((await reloaded.json()).data.services).toMatchObject([{
+    id: editor.serviceID, organization_id: editor.workspace.id, default_capacity: 2,
+  }])
   await expect(addSchedule).toBeEnabled()
   await expect(page.getByRole('button', { name: 'Deactivate resource Inactive colleague', exact: true })).toBeVisible()
   await expect(person).toHaveValue(editor.personID)
