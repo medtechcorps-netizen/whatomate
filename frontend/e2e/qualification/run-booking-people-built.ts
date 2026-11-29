@@ -17,7 +17,8 @@ async function preseed() {
       !['', '?sslmode=disable'].includes(database.search) ||
       process.env.BOOKING_QUALIFICATION_WORKSPACE_ID !== undefined ||
       process.env.BOOKING_QUALIFICATION_WORKSPACE_NAME !== undefined ||
-      process.env.BOOKING_QUALIFICATION_SCHEDULER !== undefined) {
+      process.env.BOOKING_QUALIFICATION_SCHEDULER !== undefined ||
+      process.env.BOOKING_QUALIFICATION_CAPACITY_EDITOR !== undefined) {
     throw new Error('Booking fixture requires a fresh, owned loopback E2E app and database')
   }
 
@@ -86,34 +87,40 @@ async function preseed() {
 
     const workspace = await createWorkspace('E2E-booking-people-' + nonce)
     const schedulerWorkspace = await createWorkspace('E2E-booking-only-' + nonce)
-    api.organizationID = schedulerWorkspace.id
-
-    const role = await api.call('POST', '/api/roles', {
-      name: 'Booking-only scheduler',
-      // Calendar catalogues require read access. Setup mutations have a separate grant.
-      permissions: ['bookings:read', 'bookings:write', 'booking.settings:read'],
-    })
-    const email = 'e2e-booking-only-' + nonce + '@example.test'
-    const password = randomBytes(24).toString('hex')
-    const user = await api.call('POST', '/api/users', {
-      email, password, full_name: 'Booking-only scheduler', role_id: role.id, is_super_admin: false,
-    })
-    const person = await api.call('POST', '/api/booking/resources', {
-      name: 'Preseeded staff member', kind: 'staff', timezone: 'Asia/Kuala_Lumpur', is_active: true,
-    })
-    const service = await api.call('POST', '/api/booking/services', {
-      name: 'Preseeded appointment', kind: 'appointment', duration_minutes: 30, default_capacity: 2,
-      price_minor: 0, currency: 'MYR', is_active: true, resource_ids: [person.id],
-    })
-    if (user.is_super_admin !== false || user.is_active !== true || user.organization_id !== schedulerWorkspace.id ||
-        user.role_id !== role.id || !user.id || !person.id || !service.id ||
-        person.organization_id !== schedulerWorkspace.id || service.organization_id !== schedulerWorkspace.id) {
-      throw new Error('The booking-only fixture did not provision in the intended workspace')
+    const editorWorkspace = await createWorkspace('E2E-booking-capacity-' + nonce)
+    async function createScheduler(target: { id: string; name: string }, name: string, permissions: string[]) {
+      api.organizationID = target.id
+      const role = await api.call('POST', '/api/roles', { name, permissions })
+      const email = target.name.toLowerCase() + '@example.test'
+      const password = randomBytes(24).toString('hex')
+      const user = await api.call('POST', '/api/users', {
+        email, password, full_name: name, role_id: role.id, is_super_admin: false,
+      })
+      const person = await api.call('POST', '/api/booking/resources', {
+        name: 'Preseeded staff member', kind: 'staff', timezone: 'Asia/Kuala_Lumpur', is_active: true,
+      })
+      const service = await api.call('POST', '/api/booking/services', {
+        name: 'Preseeded appointment', kind: 'appointment', duration_minutes: 30, default_capacity: 2,
+        price_minor: 0, currency: 'MYR', is_active: true, resource_ids: [person.id],
+      })
+      if (user.is_super_admin !== false || user.is_active !== true || user.organization_id !== target.id ||
+          user.role_id !== role.id || !user.id || !person.id || !service.id ||
+          person.organization_id !== target.id || service.organization_id !== target.id) {
+        throw new Error('The synthetic scheduler and catalogue must belong to their designated workspace')
+      }
+      return { workspace: target, userID: user.id, roleID: role.id, email, password, personID: person.id, serviceID: service.id }
     }
-    return { workspace, scheduler: {
-      workspace: schedulerWorkspace, userID: user.id, roleID: role.id, email, password,
-      personID: person.id, serviceID: service.id,
-    } }
+    const schedulerPermissions = ['bookings:read', 'bookings:write', 'booking.settings:read']
+    const scheduler = await createScheduler(schedulerWorkspace, 'Booking-only scheduler', schedulerPermissions)
+    const editor = await createScheduler(editorWorkspace, 'Booking setup editor', [...schedulerPermissions, 'booking.settings:write'])
+    const inactive = await api.call('POST', '/api/booking/resources', {
+      name: 'Inactive colleague', kind: 'staff', timezone: 'Asia/Kuala_Lumpur', is_active: false,
+    })
+    if (inactive.is_active !== false || !inactive.id || inactive.id === editor.personID ||
+        inactive.organization_id !== editorWorkspace.id || inactive.version !== 1) {
+      throw new Error('The editor fixture requires a separate inactive colleague in its workspace')
+    }
+    return { workspace, scheduler, editor: { ...editor, inactiveID: inactive.id } }
   } finally {
     try {
       await db.end()
@@ -124,7 +131,7 @@ async function preseed() {
 }
 
 try {
-  const { workspace, scheduler } = await preseed()
+  const { workspace, scheduler, editor } = await preseed()
   const require = createRequire(import.meta.url)
   execFileSync(process.execPath, [
     require.resolve('@playwright/test/cli'),
@@ -138,6 +145,7 @@ try {
       BOOKING_QUALIFICATION_WORKSPACE_ID: workspace.id,
       BOOKING_QUALIFICATION_WORKSPACE_NAME: workspace.name,
       BOOKING_QUALIFICATION_SCHEDULER: JSON.stringify(scheduler),
+      BOOKING_QUALIFICATION_CAPACITY_EDITOR: JSON.stringify(editor),
     },
     stdio: 'inherit',
     timeout: 130_000,

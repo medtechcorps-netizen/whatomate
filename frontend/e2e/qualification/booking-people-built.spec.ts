@@ -330,3 +330,93 @@ test('a booking-only user schedules an existing person and service without setup
   expect(new Date(persisted[0].starts_at).toISOString()).toBe(date + 'T02:30:00.000Z')
   expect(new Date(persisted[0].ends_at).toISOString()).toBe(date + 'T03:00:00.000Z')
 })
+
+test('saves the entered schedule capacity after reactivating an unrelated staff member in Calendar', async ({ page, baseURL }) => {
+  const editor = JSON.parse(process.env.BOOKING_QUALIFICATION_CAPACITY_EDITOR || 'null') as {
+    workspace: { id: string; name: string }
+    userID: string
+    roleID: string
+    email: string
+    password: string
+    personID: string
+    inactiveID: string
+    serviceID: string
+  } | null
+  const fixtureID = /^[0-9a-f]{8}-[0-9a-f]{4}-4[0-9a-f]{3}-[89ab][0-9a-f]{3}-[0-9a-f]{12}$/
+  if (!editor || !/^E2E-booking-capacity-[0-9a-f]{24}$/.test(editor.workspace?.name) ||
+      editor.email !== editor.workspace.name.toLowerCase() + '@example.test' ||
+      ![editor.workspace.id, editor.userID, editor.roleID, editor.personID, editor.inactiveID, editor.serviceID].every(id => fixtureID.test(id)) ||
+      editor.workspace.id === process.env.BOOKING_QUALIFICATION_WORKSPACE_ID || editor.personID === editor.inactiveID) {
+    throw new Error('The runner must supply a separate synthetic capacity editor and colleague')
+  }
+  const origin = new URL(baseURL!).origin
+  await page.context().route('**/*', route => {
+    return new URL(route.request().url()).origin === origin ? route.continue() : route.abort()
+  })
+  await loginAs(page, editor)
+  const headers = { 'X-Organization-ID': editor.workspace.id }
+  const get = async (path: string) => {
+    const result = await page.context().request.get(new URL(path, origin).href, { headers, maxRedirects: 0 })
+    expect(result.status()).toBe(200)
+    return (await result.json()).data
+  }
+  const me = await get('/api/me')
+  expect(me).toMatchObject({ id: editor.userID, organization_id: editor.workspace.id, role_id: editor.roleID,
+    is_active: true, is_super_admin: false, is_reseller_admin: false })
+  expect(me.role.permissions.map((permission: { resource: string; action: string }) =>
+    permission.resource + ':' + permission.action).sort()).toEqual([
+    'booking.settings:read', 'booking.settings:write', 'bookings:read', 'bookings:write',
+  ])
+  expect(await get('/api/organizations/current')).toMatchObject(editor.workspace)
+  const eventPath = '/api/booking/events'
+  expect((await get(eventPath)).events).toEqual([])
+
+  await page.goto('/calendar')
+  const addSchedule = page.getByRole('button', { name: 'Add schedule', exact: true })
+  await addSchedule.click()
+  const composer = page.getByRole('region', { name: 'People and scheduling' })
+  const person = composer.getByRole('combobox', { name: 'Person', exact: true })
+  const service = composer.getByRole('combobox', { name: 'Service for Preseeded staff member', exact: true })
+  await person.selectOption(editor.personID)
+  await service.selectOption(editor.serviceID)
+  const schedule = composer.getByRole('form', { name: 'Schedule details' })
+  const capacity = schedule.getByLabel('Capacity', { exact: true })
+  await expect(capacity).toHaveValue('2')
+  const date = new Date(Date.now() + 7 * 86_400_000).toISOString().slice(0, 10)
+  await schedule.getByLabel('Date', { exact: true }).fill(date)
+  await schedule.getByLabel('Start time', { exact: true }).fill('10:30')
+  await capacity.fill('7')
+
+  await page.getByRole('button', { name: 'Reactivate resource Inactive colleague', exact: true }).click()
+  const resourcePath = '/api/booking/resources/' + editor.inactiveID
+  const servicePath = '/api/booking/services'
+  const [changed, reloaded] = await Promise.all([
+    page.waitForResponse(response => new URL(response.url()).origin === origin &&
+      new URL(response.url()).pathname === resourcePath && response.request().method() === 'PUT'),
+    page.waitForResponse(response => new URL(response.url()).origin === origin &&
+      new URL(response.url()).pathname === servicePath && response.request().method() === 'GET'),
+    page.getByRole('alertdialog').getByRole('button', { name: 'Reactivate record', exact: true }).click(),
+  ])
+  for (const response of [changed, reloaded]) {
+    expect(response.status()).toBe(200)
+    expect(response.request().headers()['x-organization-id']).toBe(editor.workspace.id)
+  }
+  expect((await changed.json()).data).toMatchObject({ id: editor.inactiveID, organization_id: editor.workspace.id,
+    is_active: true, version: 2, updated_by_id: editor.userID })
+  expect((await reloaded.json()).data.services).toMatchObject([{ id: editor.serviceID, default_capacity: 2 }])
+  await expect(addSchedule).toBeEnabled()
+  await expect(page.getByRole('button', { name: 'Deactivate resource Inactive colleague', exact: true })).toBeVisible()
+  await expect(person).toHaveValue(editor.personID)
+  await expect(service).toHaveValue(editor.serviceID)
+
+  const saved = await calendarWrite(page, origin, eventPath, editor.workspace.id,
+    () => schedule.getByRole('button', { name: 'Save schedule', exact: true }).click())
+  expect(saved.status()).toBe(200)
+  const { data: event } = await saved.json()
+  expect(event.id).toMatch(fixtureID)
+  const persisted = (await get(eventPath)).events
+  expect(persisted).toMatchObject([{ id: event.id, organization_id: editor.workspace.id,
+    resource_id: editor.personID, service_id: editor.serviceID, created_by_id: editor.userID,
+    capacity: 7, status: 'scheduled', version: 1 }])
+  expect(saved.request().postDataJSON()).toMatchObject({ capacity: 7, resource_id: editor.personID, service_id: editor.serviceID })
+})
