@@ -478,6 +478,25 @@ describe('Calendar person-first entry points', () => {
     )
   })
 
+  it('retains draft capacity when reactivating another person reloads the calendar', async () => {
+    permissions.add('bookings:write')
+    services[0]!.is_active = true
+    resources.push({ ...resources[0]!, id: 'resource-two', name: 'Dr Noor', is_active: true })
+    mocks.post.mockResolvedValue(envelope({ id: 'new-event' }))
+    await open()
+    await button('Add schedule').trigger('click')
+    await wrapper!.get('[name="schedule-capacity"]').setValue('7')
+    await action('Reactivate resource Dr Aina').trigger('click')
+    await button('Reactivate record').trigger('click')
+    await flushPromises()
+    expect(resources[0]!.is_active).toBe(true)
+    await wrapper!.get('form[aria-label="Schedule details"]').trigger('submit')
+    await flushPromises()
+    expect(mocks.post).toHaveBeenCalledWith('/booking/events', expect.objectContaining({
+      resource_id: 'resource-two', service_id: 'service-one', capacity: 7,
+    }), { headers: { 'X-Organization-ID': 'organization-one' }, adapter: expect.any(Function) })
+  })
+
   it('lets a booking writer with setup read but no setup write schedule existing people', async () => {
     permissions.clear()
     permissions.add('bookings:read')
