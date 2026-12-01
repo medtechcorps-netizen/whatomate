@@ -165,7 +165,7 @@ func TestStagingRestoreSessionRefusesWrongBindingsAndPartialResults(t *testing.T
 type restoreFixtureResult struct{ values []any }
 
 func (f restoreFixtureResult) QueryRow(_ context.Context, _ string, _ ...any) pgx.Row {
-	return restoreFixtureRow{f.values}
+	return restoreFixtureRow(f)
 }
 
 func TestStagingRestoreSessionEndpointMatchesOwnerPlanNormalization(t *testing.T) {

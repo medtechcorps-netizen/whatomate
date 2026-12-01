@@ -131,7 +131,7 @@ func verifyRestoreSession(ctx context.Context, d planDeadline, c *pgx.ConnConfig
 // establish the actual deployment and component from which stdout was collected.
 func runStagingRestoreSessions(parent context.Context, args []string, getenv func(string) string, open restoreSessionOpen, stdout, stderr io.Writer) int {
 	refuse := func() int {
-		fmt.Fprintln(stderr, "staging restore sessions refused")
+		_, _ = fmt.Fprintln(stderr, "staging restore sessions refused")
 		return 1
 	}
 	flags := flag.NewFlagSet("staging-restore-sessions", flag.ContinueOnError)
@@ -196,7 +196,7 @@ func runStagingRestoreSessions(parent context.Context, args []string, getenv fun
 func runStagingRestoreComponent(ctx context.Context, args []string, getenv func(string) string, open restoreSessionOpen,
 	stdout, stderr io.Writer, server, migrate func([]string)) int {
 	refuse := func() int {
-		fmt.Fprintln(stderr, "staging restore sessions refused")
+		_, _ = fmt.Fprintln(stderr, "staging restore sessions refused")
 		return 1
 	}
 	if len(args) != 5 || args[1] != "-restored-endpoint-sha256" || args[3] != "-protected-preflight-sha256" {
