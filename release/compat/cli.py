@@ -272,7 +272,7 @@ def _git_binary(env):
     return regular_path(Path(value))
 
 
-def _client(work, env, deadline):
+def _client(work, env, deadline, *, profile="default"):
     need(type(deadline) is images._Deadline, "cli-deadline-invalid")
     token = env.get("GH_TOKEN")
     need(type(token) is str and 0 < len(token) <= 8192 and not any(c in token for c in "\r\n\0"),
@@ -282,7 +282,7 @@ def _client(work, env, deadline):
         if argv == [str(binary), "--version"]:
             options["timeout"] = min(options["timeout"], 5)
         return runtime.bounded_command(argv, **options)
-    budget = record_transport.OperationBudget(deadline.end, capture=bounded_capture, clock=deadline.clock)
+    budget = record_transport.OperationBudget(deadline.end, capture=bounded_capture, clock=deadline.clock, profile=profile)
     try:
         return record_transport.ReleaseGh(binary, token, work / "gh-config", work / "gh-work",
             budget=budget, base_env=common.scrubbed_env(base=env))
@@ -535,20 +535,21 @@ def main(argv=None):
         command = args[0]
         need(images._READY_FOR_EXECUTION, "cli-experiment-disabled")
         ctx = context(os.environ)
+        ordinary_forward = ctx.target is None and ctx.event in ("pull_request", "push")
+        profile = "compat-forward" if ordinary_forward else "default"
         if ctx.target is not None:
             _rollback_context(ctx)
         repo = regular_path(Path.cwd().resolve(), directory=True)
         root = regular_path(Path(os.environ.get("RUNNER_TEMP", "")), directory=True)
         if command == "preview":
             deadline = images._Deadline()
-            # Complete historical image verification and immutable-source
-            # classification share the existing source-operation 600s ceiling.
-            # Establish it before scratch/client work; never reset it later.
-            deadline.end = min(deadline.end, deadline.now() + 600)
+            # Start the shared source-verification clock before preparing scratch.
+            seconds = record_transport.FORWARD_COMPAT_SECONDS if ordinary_forward else 600
+            deadline.end = min(deadline.end, deadline.now() + seconds)
             work = _scratch(repo, ctx, "preview", os.environ)
             git_binary = _git_binary(os.environ)
             if ctx.target is None:
-                value = preview(repo, ctx, _client(work, os.environ, deadline),
+                value = preview(repo, ctx, _client(work, os.environ, deadline, profile=profile),
                     git_binary=git_binary, deadline=deadline)
             else:
                 value = _preview_rollback(repo, ctx, _client(work, os.environ, deadline),
@@ -597,7 +598,7 @@ def main(argv=None):
         plugin = regular_path(Path(os.environ.get("COMPAT_BUILDX_BIN", "")))
         git_binary = _git_binary(os.environ)
         if ctx.target is None:
-            result = execute(repo, ctx, _client(work, os.environ, deadline), snapshot,
+            result = execute(repo, ctx, _client(work, os.environ, deadline, profile=profile), snapshot,
                 git_binary=git_binary, deadline=deadline, docker_binary=str(docker),
                 config_dir=work / "docker-config", image_work_dir=work / "images", buildx_binary=plugin)
         else:

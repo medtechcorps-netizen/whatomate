@@ -60,6 +60,9 @@ def _integer(value):
     return type(value) is int and 0 < value < 10**16
 
 
+FORWARD_COMPAT_SECONDS = 900
+
+
 class OperationBudget:
     """One deadline and summed capture allowance, including caller-owned Git.
 
@@ -69,7 +72,7 @@ class OperationBudget:
     """
     def __init__(self, deadline, *, capture=runtime.bounded_command, clock=time.monotonic,
                  profile="default"):
-        if type(profile) is not str or profile not in ("default", "normal-admission"):
+        if type(profile) is not str or profile not in ("default", "normal-admission", "compat-forward"):
             raise _failure("profile")
         self._profile = profile
         now = clock()
@@ -77,7 +80,8 @@ class OperationBudget:
             raise _failure("deadline")
         self._clock, self._capture = clock, capture
         self._last = now
-        self._deadline = min(deadline, now + (900 if profile == "normal-admission" else 600))
+        seconds = {"default": 600, "normal-admission": 900, "compat-forward": FORWARD_COMPAT_SECONDS}
+        self._deadline = min(deadline, now + seconds[profile])
         self.commands = self.captured_bytes = 0
         self.failed = self.closed = False
         self._failure_category = None

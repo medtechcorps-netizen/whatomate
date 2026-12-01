@@ -263,9 +263,10 @@ class FileAndEntryTests(unittest.TestCase):
                 env["RUNNER_TEMP"] = str(runner)
                 ctx = cli.context(env); resolution = resolved(ctx, blocked=blocked); client = object()
                 client_environments = []; deadlines = []
-                def client_for(work, actual_env, deadline):
+                def client_for(work, actual_env, deadline, *, profile):
+                    self.assertEqual(profile, "compat-forward")
                     client_environments.append(dict(actual_env)); deadlines.append(deadline)
-                    self.assertLessEqual(deadline.remaining(), 600)
+                    self.assertLessEqual(deadline.remaining(), 900)
                     return client
                 with mock.patch.dict(cli.os.environ, env, clear=True), \
                      mock.patch.object(Path, "cwd", return_value=repo), \
@@ -286,14 +287,19 @@ class FileAndEntryTests(unittest.TestCase):
                 self.assertIs(make_client.call_args.args[2], deadlines[0])
                 resolve.assert_called_once_with(client, repo, Path("/git"), SHA, selected_tag=None)
 
-    def test_preview_complete_chain_and_classification_share_original_six_hundred_seconds(self):
+    def test_preview_chain_and_classification_share_one_event_scoped_deadline(self):
         # Synthetic elapsed work crosses the old cap. Real deadline, client and
         # OperationBudget are used; only external capture/resolution are faked.
-        for elapsed, expires in ((320, False), (601, True)):
-            with self.subTest(elapsed=elapsed), tempfile.TemporaryDirectory() as temp:
+        cases = (("pull_request", "refs/pull/269/merge", 900, 601, False),
+                 ("push", "refs/heads/main", 900, 899, False),
+                 ("push", "refs/heads/main", 900, 900, True),
+                 ("workflow_dispatch", "refs/heads/main", 600, 599, False),
+                 ("workflow_dispatch", "refs/heads/main", 600, 601, True))
+        for event, ref, cap, elapsed, expires in cases:
+            with self.subTest(event=event, elapsed=elapsed), tempfile.TemporaryDirectory() as temp:
                 root = Path(temp).resolve(); repo = root / "repo"; runner = root / "runner"
                 repo.mkdir(); runner.mkdir(); binary = root / "gh"; binary.touch()
-                env = environment("pull_request", "refs/pull/269/merge")
+                env = environment(event, ref)
                 env.update(RUNNER_TEMP=str(runner), COMPAT_GH_BIN=str(binary), GH_TOKEN="synthetic-token")
                 ctx = cli.context(env); clock = [100.0]; deadlines = []; calls = []
                 original_init, original_scratch = cli.images._Deadline.__init__, cli._scratch
@@ -308,8 +314,8 @@ class FileAndEntryTests(unittest.TestCase):
                 def resolve(client, actual_repo, git_binary, sha, *, selected_tag):
                     self.assertEqual((actual_repo, sha, selected_tag), (repo, ctx.sha, None))
                     self.assertEqual(clock[0], 132)
-                    self.assertEqual(client.budget._deadline, 700)
-                    self.assertEqual(client.budget.remaining(), 568)
+                    self.assertEqual(client.budget._deadline, 100 + cap)
+                    self.assertEqual(client.budget.remaining(), cap - 32)
                     clock[0] = 100 + elapsed
                     # Even a source boundary returning after expiry must not
                     # publish. preview's final original-deadline check owns it.
@@ -327,7 +333,7 @@ class FileAndEntryTests(unittest.TestCase):
                      contextlib.redirect_stderr(io.StringIO()) as stderr:
                     status = cli.main(["preview"])
                 self.assertEqual(status, int(expires)); self.assertEqual(len(deadlines), 1)
-                self.assertEqual(deadlines[0].end, 700)
+                self.assertEqual(deadlines[0].end, 100 + cap)
                 self.assertEqual(len(calls), 1); self.assertEqual(calls[0][1]["timeout"], 5)
                 target = runner / ("compat-preview-" + ctx.suffix) / "public/resolution.json"
                 self.assertEqual(target.exists(), not expires); marker.assert_not_called()
@@ -409,11 +415,13 @@ class FileAndEntryTests(unittest.TestCase):
             with mock.patch.dict(cli.os.environ, env, clear=True), \
                  mock.patch.object(cli.images, "_READY_FOR_EXECUTION", True), \
                  mock.patch.object(cli, "_read_public", return_value=cli.canonical(snapshot(ctx))), \
-                 mock.patch.object(cli, "_scratch", return_value=root), mock.patch.object(cli, "_client"), \
+                 mock.patch.object(cli, "_scratch", return_value=root), mock.patch.object(cli, "_client") as client, \
                  mock.patch.object(cli, "_git_binary", return_value=Path("/synthetic-git")), \
                  mock.patch.object(cli, "execute", side_effect=cli.proof.InfrastructureFailure("private-token-should-not-print")), \
                  mock.patch.object(cli, "_write_public") as write, contextlib.redirect_stderr(io.StringIO()) as stderr:
                 self.assertEqual(cli.main(["run"]), 1)
+            self.assertEqual(client.call_args.kwargs["profile"], "compat-forward")
+            self.assertGreater(client.call_args.args[2].remaining(), 4400)
             write.assert_not_called()
             self.assertEqual(stderr.getvalue(), "compatibility-entrypoint-refused\n"
                 "compatibility-diagnostic: phase=cli-entry family=infrastructure code=unknown; chain=complete\n")

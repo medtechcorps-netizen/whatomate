@@ -330,6 +330,24 @@ class SourceOnlyAndHistoricalTests(unittest.TestCase):
         with self.assertRaises(evidence.CompatRefusal):
             bridge._qualify_context2_custody(replace(old_value, pending=None), old_history)
 
+    def test_pr18_context3_custody_and_current_source_admission(self):
+        with actions.pr18_epoch():
+            previous = resolution()
+            history = collected(previous)
+        self.assertEqual(previous.workflow, actions.PR18_WORKFLOW)
+        self.assertEqual(previous.workflow_sha256, actions.PR18_WORKFLOW_SHA256)
+        self.assertIs(bridge._validate_source_custody(previous), previous)
+        self.assertTrue(bridge._qualify_context3_custody(previous, history).forward)
+        for fn, args in ((bridge.validate_current_source, (previous,)), (bridge.qualify, (previous, history)),
+                         (bridge._qualify_context2_custody, (replace(previous, pending=None), history))):
+            with self.subTest(fn=fn.__name__), self.assertRaises(evidence.CompatRefusal):
+                fn(*args)
+        for bad in (replace(previous, workflow=actions.WORKFLOW),
+                    replace(previous, workflow=actions.PR18_WORKFLOW+b'\n',
+                            workflow_sha256=source.common.sha256_bytes(actions.PR18_WORKFLOW+b'\n'))):
+            with self.assertRaises(evidence.CompatRefusal):
+                bridge._qualify_context3_custody(bad, history)
+
     def test_historical_context2_keeps_exact_old_none_pending_semantics(self):
         old = replace(self.old_value, pending=None)
         with actions.w0_epoch():

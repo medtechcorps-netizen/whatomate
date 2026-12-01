@@ -227,7 +227,7 @@ def validate(doc):
     final_body = heredoc(final['run'])
     require(ast.dump(ast.parse(final_body)) == ast.dump(ast.parse("import os\nimport sys\nnames = ('CHECK_RESULT', 'INSTALL_RESULT', 'INDEX_RESULT', 'SIGN_RESULT', 'CONTEXT_SIGN_RESULT')\nsys.exit(0 if all(os.environ.get(name) == 'success' for name in names) else 1)\n")),
             'final assertion consumes every actual outcome without a favorable shortcut')
-    require(preview['timeout-minutes'] == 15 and step(preview,identifier='preview')['timeout-minutes'] == 11,
+    require(preview['timeout-minutes'] == 20 and step(preview,identifier='preview')['timeout-minutes'] == 16,
             'full-chain preview has 600 seconds inside 660 seconds and 900-second job')
     require(run['timeout-minutes'] == 80 and step(run,identifier='experiment')['timeout-minutes'] == 76,
             'canonical job and one aggregate experiment budget')
@@ -418,8 +418,8 @@ class WorkflowTests(unittest.TestCase):
         # The internal cap includes version checks and capture cleanup. The
         # outer step adds 60s; the job adds240s for checkout/install/upload.
         preview = DOCUMENT['jobs']['release-preview']
-        self.assertEqual(step(preview,identifier='preview')['timeout-minutes']*60-600,60)
-        self.assertEqual(preview['timeout-minutes']*60-11*60,240)
+        self.assertEqual(step(preview,identifier='preview')['timeout-minutes']*60-900,60)
+        self.assertEqual(preview['timeout-minutes']*60-16*60,240)
 
     def test_security_and_identity_mutations_refuse(self):
         mutations = [

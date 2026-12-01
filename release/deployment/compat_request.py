@@ -149,7 +149,7 @@ def _custody_workflow(resolution):
           and 0 < len(resolution.workflow) <= policy.MAX_SOURCE_FILE_BYTES
           and common.sha256_bytes(resolution.workflow) == resolution.workflow_sha256
           and resolution.workflow_sha256 in (W0_WORKFLOW_SHA256, P0_WORKFLOW_SHA256,
-                                             collect.WORKFLOW_SHA256))
+                                             collect.envelope.PR18_WORKFLOW_SHA256, collect.WORKFLOW_SHA256))
 
 
 def _build_request_base(resolution, collected):
