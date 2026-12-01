@@ -856,11 +856,12 @@ def _resolve(client, repo_dir, git_binary, selected_tag, candidate_sha, *, forwa
         raise transport.TransportRefusal("record-chain-invalid:resolver-client")
     budget = client.budget
     try:
-        if budget.profile == "normal-admission" and not (
-                forward is True and admission is True and selected_tag is None
-                and rollback is False and rollback_proof is False
-                and nullable_profile is False and rollback_admission is False and outage is False):
-            budget.fail("resolver-profile")
+        if budget.profile in ("normal-admission", "compat-forward"):
+            expected_admission = budget.profile == "normal-admission"
+            if not (forward is True and admission is expected_admission and selected_tag is None
+                    and rollback is False and rollback_proof is False and nullable_profile is False
+                    and rollback_admission is False and outage is False):
+                budget.fail("resolver-profile")
         if outage and (not forward or not admission or rollback or rollback_proof
                        or nullable_profile or rollback_admission or selected_tag is not None):
             budget.fail("resolver-selection")
@@ -919,10 +920,10 @@ def _resolve(client, repo_dir, git_binary, selected_tag, candidate_sha, *, forwa
             # contract must win there too, with one consistent SourceFacts.
             required.add(candidate_sha)
             commits.add(candidate_sha)
-        if budget.profile == "normal-admission":
+        if budget.profile in ("normal-admission", "compat-forward"):
             reader = source_git.ImmutableGit(repo_dir, git_binary,
                 limits=source_git.Limits(seconds=budget.remaining()), capture=budget.capture,
-                clock=budget.clock, profile="normal-admission")
+                clock=budget.clock, profile=budget.profile)
         else:
             reader = source_git.ImmutableGit(repo_dir, git_binary,
                 limits=source_git.Limits(seconds=budget.remaining()), capture=budget.capture, clock=budget.clock)

@@ -22,7 +22,7 @@ import ship_common as common
 sys.path.insert(0, str(Path(__file__).resolve().parents[1] / "compat"))
 import runtime
 
-WORKFLOW_SHA256 = "73c655c829fa36a109dfee621f1efa4529cf89ffa112599a8ff1bb8391b7eff9"
+WORKFLOW_SHA256 = "cdeca8bda69967f4bed0b6dc477718cb2a8cfddff9833eaa4e7b0a1087ff5a82"
 REPOSITORY_ID = 1297344686
 API = "/repos/" + evidence.REPOSITORY
 WEB = "https://github.com/" + evidence.REPOSITORY
@@ -660,7 +660,7 @@ def validate_outage_history(collected, *, workflow, producer_sha):
 
 
 def _validate_outage_history_custody(collected, *, workflow, producer_sha):
-    """Only fixed W0/current original-custody replay, not source coverage."""
+    """Replay original evidence using its source-owned reviewed workflow bytes."""
     return _outage_safe(collected, workflow, producer_sha)
 
 

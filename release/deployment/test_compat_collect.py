@@ -23,7 +23,11 @@ WORKFLOW = (Path(__file__).resolve().parents[2] / ".github/workflows/compat.yml"
 REQUEST = collect.CollectionRequest(fixture.SHA, WORKFLOW)
 NOW = fixture.T0 + timedelta(days=1)
 W0_WORKFLOW_SHA256 = "0f8ae9f3079d4a3c0749721e5100d6df60842b4811059aee02a2ee4d8ced4f6b"
-P_WORKFLOW_SHA256 = "73c655c829fa36a109dfee621f1efa4529cf89ffa112599a8ff1bb8391b7eff9"
+P_WORKFLOW_SHA256 = "cdeca8bda69967f4bed0b6dc477718cb2a8cfddff9833eaa4e7b0a1087ff5a82"
+PR18_WORKFLOW_SHA256 = "73c655c829fa36a109dfee621f1efa4529cf89ffa112599a8ff1bb8391b7eff9"
+PR18_WORKFLOW = json.loads((Path(__file__).resolve().parent / "fixtures/pr18-verification-repair.json").read_bytes())[
+    "after"][".github/workflows/compat.yml"].encode("ascii")
+assert hashlib.sha256(PR18_WORKFLOW).hexdigest() == PR18_WORKFLOW_SHA256
 P0_WORKFLOW_SHA256 = "56005fe2015e8385e6ecfc621a403c06a534ed9a5712e5ec4ec4f9c70407b941"
 P0_WORKFLOW = (Path(__file__).resolve().parent / "fixtures/compat-workflow-p0.yml").read_bytes()
 assert hashlib.sha256(P0_WORKFLOW).hexdigest() == P0_WORKFLOW_SHA256
@@ -69,35 +73,38 @@ def w0_epoch():
         assert compat_envelope.WORKFLOW_SHA256 == P_WORKFLOW_SHA256
 
 
-@contextmanager
 def p0_epoch():
-    """Construct previous-P custody with fixed old raw source, never a verdict mock.
+    return _previous_epoch(P0_WORKFLOW, P0_WORKFLOW_SHA256)
 
-    Only the exact original current pin and synthetic fixture inputs change.
-    Every qualification/codec/verifier stays real. All transition assertions
-    run after this scope restores installed P, including on fixture failure.
-    """
+
+def pr18_epoch():
+    return _previous_epoch(PR18_WORKFLOW, PR18_WORKFLOW_SHA256)
+
+
+@contextmanager
+def _previous_epoch(workflow, digest):
+    """Build retained evidence under its original producer pin and restore every fixture."""
     import test_compat_rollback_history as old_history
     import test_compat_rollback_collect as old_collector
     import compat_envelope
     global WORKFLOW, REQUEST
-    assert hashlib.sha256(P0_WORKFLOW).hexdigest() == P0_WORKFLOW_SHA256
+    assert hashlib.sha256(workflow).hexdigest() == digest
     before = collect.WORKFLOW_SHA256, WORKFLOW, REQUEST
     before_fixture_workflows = old_history.WORKFLOW, old_collector.WORKFLOW
-    assert before[0] in (P_WORKFLOW_SHA256, P0_WORKFLOW_SHA256)
+    assert before[0] in (P_WORKFLOW_SHA256, digest)
     assert compat_envelope.WORKFLOW_SHA256 == P_WORKFLOW_SHA256
     original_read = Path.read_bytes
     source_path = Path(__file__).resolve().parents[2] / '.github/workflows/compat.yml'
     def read_source(path):
         # This only controls the source-fixture's one immutable workflow blob.
         # It does not replace any production resolver/verifier/parser result.
-        return P0_WORKFLOW if path == source_path else original_read(path)
+        return workflow if path == source_path else original_read(path)
     try:
-        with mock.patch.object(collect, 'WORKFLOW_SHA256', P0_WORKFLOW_SHA256), \
-             mock.patch.object(sys.modules[__name__], 'WORKFLOW', P0_WORKFLOW), \
-             mock.patch.object(sys.modules[__name__], 'REQUEST', collect.CollectionRequest(fixture.SHA, P0_WORKFLOW)), \
-             mock.patch.object(old_history, 'WORKFLOW', P0_WORKFLOW), \
-             mock.patch.object(old_collector, 'WORKFLOW', P0_WORKFLOW), \
+        with mock.patch.object(collect, 'WORKFLOW_SHA256', digest), \
+             mock.patch.object(sys.modules[__name__], 'WORKFLOW', workflow), \
+             mock.patch.object(sys.modules[__name__], 'REQUEST', collect.CollectionRequest(fixture.SHA, workflow)), \
+             mock.patch.object(old_history, 'WORKFLOW', workflow), \
+             mock.patch.object(old_collector, 'WORKFLOW', workflow), \
              mock.patch.object(Path, 'read_bytes', read_source):
             yield
     finally:
@@ -1066,6 +1073,22 @@ class OutageCollectorTests(unittest.TestCase):
         with self.assertRaises(evidence.CompatRefusal):
             collect._validate_outage_history_custody(result, workflow=P0_WORKFLOW+b'\n', producer_sha=fixture.SHA)
 
+    def test_pr18_custody_replays_only_at_the_original_head(self):
+        with pr18_epoch():
+            world = World()
+            world.add()
+            world.artifacts[100].clear()
+            result = self.retained(world)
+            request = self.request(result)
+        self.assertIs(collect._require_missing_expired_custody(request, result, workflow=PR18_WORKFLOW), result)
+        with self.assertRaises(evidence.CompatRefusal):
+            collect._validate_outage_history_custody(result, workflow=PR18_WORKFLOW, producer_sha='0'*40)
+        with self.assertRaises(evidence.CompatRefusal):
+            collect._validate_outage_history_custody(result, workflow=PR18_WORKFLOW+b'\n', producer_sha=fixture.SHA)
+        with self.assertRaises(evidence.CompatRefusal) as caught:
+            collect.require_missing_expired(request, result, workflow=PR18_WORKFLOW)
+        self.assertEqual(caught.exception.detail, 'collect-workflow-source')
+
     def test_request_identity_and_observation_are_required(self):
         result = self.retained(empty=True)
         for request in (replace(self.request(result), observation_id='a'*64),
@@ -1125,6 +1148,19 @@ class WorkflowTransitionTests(unittest.TestCase):
                     client, scratch, wall_clock=lambda:NOW)
             self.assertEqual(world.calls, before)
         self.assertEqual([args[1:] for args, _ in world.calls], [['--version']])
+
+    def test_current_collector_refuses_retained_pr18_bytes_before_fetch(self):
+        self.assertNotEqual(WORKFLOW, PR18_WORKFLOW)
+        self.assertEqual(collect.envelope.PR18_WORKFLOW_SHA256, PR18_WORKFLOW_SHA256)
+        world = World()
+        world.add()
+        with harness(world) as (_, client, scratch):
+            before = list(world.calls)
+            with self.assertRaises(evidence.CompatRefusal) as caught:
+                collect.collect_history(collect.CollectionRequest(fixture.SHA, PR18_WORKFLOW),
+                                        client, scratch, wall_clock=lambda:NOW)
+            self.assertEqual(caught.exception.detail, 'collect-workflow-source')
+            self.assertEqual(world.calls, before)
 
     def test_previous_epoch_restores_current_on_fixture_failure(self):
         original = WORKFLOW, REQUEST

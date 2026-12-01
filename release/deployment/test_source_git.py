@@ -323,6 +323,10 @@ class SourceGitProfileTests(unittest.TestCase):
         normal = self.reader(limits=sg.Limits(seconds=900), profile="normal-admission")
         self.assertEqual((normal.profile, normal.deadline), ("normal-admission", 1000))
         self.assertEqual(self.reader(profile="normal-admission").limits.seconds, 600)
+        compat = self.reader(limits=sg.Limits(seconds=900), profile="compat-forward")
+        self.assertEqual((compat.profile, compat.deadline), ("compat-forward", 1000))
+        with self.assertRaises(sg.SourceGitRefusal):
+            self.reader(limits=sg.Limits(seconds=901), profile="compat-forward")
         residual = self.reader(limits=sg.Limits(seconds=712.5), profile="normal-admission")
         self.assertEqual(residual.deadline, 812.5)
         with self.assertRaises(AttributeError): normal.profile = "default"
