@@ -942,6 +942,7 @@ class RestoreCloseoutTests(unittest.TestCase):
 
     def test_owner_cli_closes_the_consumed_slot_and_restores_the_ordinary_target_export(self):
         attempt = self.switch.read(self.switch.attempt)
+        self.assertEqual(list(self.kit.state_path.parent.glob("restore-switch-*-contact-*.json")), [])
         folder = self.kit.state_path.parent
         target, images = folder / "close-target.json", folder / "close-images.json"
         target.write_bytes(setup.ship_common.canonical_file_bytes(self.kit.target))
@@ -1232,12 +1233,28 @@ class RestoreRunbookTests(unittest.TestCase):
                 now, _ = setup.stage_restore_contract.provider_instant("2026-11-27T12:20:01Z")
                 with mock.patch.object(setup.ship_common, "utc_now", return_value=now):
                     return run(*verify, "--compare-synthetic-contact", str(baseline), pin, str(restored))
+            setup.save_private(restored, dict(restored_sample, data=dict(data, profile_name="changed")))
+            self.assertEqual(compare()[0], 1)
+            self.assertEqual(list(folder.glob("restore-switch-*-contact-*.json")), [])
+            setup.save_private(restored, restored_sample)
             code, comparison = compare()
             self.assertEqual(code, 2, comparison)
             observation = comparison["restored_contact"]
             self.assertEqual(observation["source_sample_sha256"], source_pin)
             self.assertEqual(observation["restored_sample_sha256"], setup.ship_common.sha256_bytes(restored.read_bytes()))
             self.assertEqual(observation["recovery_point"], "2026-11-27T11:00:00Z")
+            receipt = folder / ("restore-switch-" + review + "-contact-" + observation["receipt_file_sha256"] + ".json")
+            self.assertEqual(setup.ship_common.sha256_bytes(receipt.read_bytes()), observation["receipt_file_sha256"])
+            self.assertEqual(setup.object_json(receipt.read_bytes()),
+                             {k: v for k, v in observation.items() if k != "receipt_file_sha256"})
+            published_receipt = receipt.stat().st_mtime_ns
+            self.assertEqual(compare()[1]["restored_contact"], observation)
+            self.assertEqual(receipt.stat().st_mtime_ns, published_receipt)
+            retained = receipt.read_bytes()
+            setup.save_private(receipt, {"incomplete": True})
+            self.assertEqual(compare()[0], 1)
+            self.assertEqual(setup.object_json(receipt.read_bytes()), {"incomplete": True})
+            setup.save_private(receipt, setup.object_json(retained))
             self.assertFalse(comparison["drill_complete"])
             self.assertNotIn(data["id"], json.dumps(comparison))
             self.assertNotIn(data["profile_name"], json.dumps(comparison))
@@ -1268,6 +1285,7 @@ class RestoreRunbookTests(unittest.TestCase):
                     setup.save_private(baseline, wrong)
                     self.assertEqual(compare(setup.ship_common.sha256_bytes(baseline.read_bytes()))[0], 1)
             self.assertEqual(len(accepted), 1)
+            self.assertEqual(list(folder.glob("restore-switch-*-contact-*.json")), [receipt])
             self.assertEqual(exported.stat().st_mtime_ns, published)
             self.assertEqual(exported.read_bytes(), saved)
             different = folder / "wrong-stage-envelope.json"
@@ -1362,6 +1380,10 @@ class RestoreRunbookTests(unittest.TestCase):
                          "component-response-recorded-source-still-active", "restore-close-stage-observation"):
             with self.subTest(interrupted=evidence):
                 self.assertIn(evidence, closeout)
+        completion = closeout.split("### Record a successful staging drill", 1)[1]
+        for evidence in ("receipt_file_sha256", "13 CRM checks", "closed-on-original-target",
+                         "staging_restore", "drills.json"):
+            self.assertIn(evidence, completion)
 
     def test_real_restore_documents_both_target_updates_and_protected_dry_run(self):
         runbook = setup.ROOT / "docs" / "restore.md"

@@ -96,8 +96,20 @@ class Switch:
         except (ValueError, TypeError, OverflowError):
             raise setup.Refused(code) from None
         require(original == restored, "restore-contact-data-differs")
-        return {"recovery_point": pitr["recovery_point"], "source_sample_sha256": original_digest,
-                "restored_sample_sha256": restored_digest}
+        receipt = {"review_sha256": self.review, "recovery_point": pitr["recovery_point"],
+                   "source_deployment_sha256": plan["deployment_id_sha256"],
+                   "restored_deployment_sha256": handoff["restored_deployment_sha256"],
+                   "source_sample_sha256": original_digest, "restored_sample_sha256": restored_digest}
+        payload = common.canonical_file_bytes(receipt)
+        fingerprint = common.sha256_bytes(payload)
+        path = self.journal.with_name(self.journal.stem + "-contact-" + fingerprint + ".json")
+        try:
+            setup.stage_fixture.publish_private(path, receipt)
+        except FileExistsError:
+            pass
+        require(setup.read_restore_input(path, 2048, self.kit.runner) == payload, "restore-contact-receipt")
+        submission.sync_directory(path.parent)
+        return dict(receipt, receipt_file_sha256=fingerprint)
 
     def close_original(self, *, maintenance_window=False, observed_stage_target=None):
         """Retire a consumed attempt only after the existing ordinary source target is back in service."""

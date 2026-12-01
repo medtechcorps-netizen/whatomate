@@ -109,7 +109,7 @@ py -3 -I -S -B $kit restore-switch --reconcile-reviewed $reviewSha256 @targetArg
   --compare-synthetic-contact $baselineFile $baselineSha256 $restoredContactFile
 ```
 
-Keep the `restored_contact` result with the two private captures. Check its recovery point and both file digests. An encrypted role URL can still give exit 2 with this comparison present. The protected stage below supplies the role-session proof. If the contact is absent, the response changed or the original capture was late, record the failed comparison and keep the drill open.
+The command saves each matching comparison alongside the private owner journal as `restore-switch-<review>-contact-<receipt_file_sha256>.json`. Check its recovery point, original and restored deployments, and both sample digests. Keep both captures with the receipt. An encrypted role URL can still give exit 2 with this comparison present. The protected stage below supplies the role-session proof. If the contact is absent, the response changed or the baseline was late, record the failed comparison and follow the return procedure to restore staging service.
 
 Under the approved maintenance window, keep the original private staging target available and install the newly exported file as the existing `STAGING_TARGET_JSON` secret in the repository's `staging` environment. Use the owner's existing secret-management procedure. The file contains private staging configuration. Keep it off the terminal display, Git and the drill report. Leave the same target installed through the completion of the Release run and any staging rollback.
 
@@ -140,7 +140,11 @@ py -3 -I -S -B $kit restore-switch --close-original-reviewed $reviewSha256 @targ
 
 Supply the private target file written by the earlier reconciliation. Its two live readings bind the provider-accepted specification and deployment when the provider re-encrypts restored database URLs. Use the same command after an interruption in the maintenance window. Once the attempt slot has closed, a repeat returns the sealed observation. If the window has ended, check the live app, deployment and database identities again before updating the staging secret or reopening staging. The canonical preflight and ordinary target exporter can be used again after a successful close. Require `closed-on-original-target` and compare `verified_final_postgres_id_sha256` with the original cluster fingerprint. Create a fresh ordinary target with `release/deployment/stage_fixture.py export-target` using the closed owner state, following [staging setup](staging.md). Compare the canonical JSON payload digest (excluding the export’s trailing newline) with `ordinary_target_sha256`. Restore that exact file to the existing `STAGING_TARGET_JSON` in the `staging` environment using the owner’s secret-management procedure. Record the update and reopen staging only after it succeeds.
 
-Keep the restored web and migration role proofs, six health results, 13 CRM checks, synthetic-state comparison and timings alongside the verified return deployment, original-target fingerprint and resource disposition for the reviewed `drills.json` PR. The owner closeout is one piece of that evidence.
+### Record a successful staging drill
+
+Before updating `staging_restore` in `release/deployment/drills.json`, the reviewer must verify the recovery-point data comparison. Match `receipt_file_sha256` to the retained private comparison file, both sample digests to the original captures, and the review and deployment fingerprints to this drill. Retain the restored web and migration role proofs, six health results, all 13 CRM checks, UTC timings and the `closed-on-original-target` receipt with its original-target fingerprint and resource disposition. Include the time and the comparison receipt's digest in the review record. Keep the private files with the owner.
+
+If the comparison or another required observation is missing or failed, record the failed drill privately and leave the existing registry timestamp in place. Return staging to its original database and complete its ordinary service checks. A successful return can close the maintenance window after a failed drill.
 
 ## Production fork timing
 
