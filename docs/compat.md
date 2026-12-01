@@ -1143,3 +1143,8 @@ members and hashes. CI checks the reviewed source and both generated
 documents across the entire transition. The feature commit must include
 the corresponding limits and pass the Go generators, signed compatibility,
 staging checks and production review before release.
+
+The base source fingerprint selects the matching Directory and Campaign
+fingerprints for the original Go dependencies or the Pion DTLS v3.1.13
+update. Every commit in the transition must match that pair, including both
+parents of a merge.

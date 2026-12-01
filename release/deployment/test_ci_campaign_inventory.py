@@ -2,8 +2,8 @@
 
 Default discovery needs only the checked-out tree, including in a shallow clone.
 It substitutes fixture pins to exercise the policy independently of private Git
-objects. Set REREPLY_TEST_CAMPAIGN_INVENTORY_HEAD to a full candidate commit
-to repeat the matrix on its sole parent and exact source projection.
+objects. Set REREPLY_TEST_CAMPAIGN_INVENTORY_HEAD to the full Campaign
+commit from either reviewed dependency pair to test its exact Git history.
 """
 import hashlib
 import json
@@ -35,6 +35,10 @@ REVIEWED = (
      "666761550aabcf434894f519e332cbbc5b28a7e3faec55cf91cb1c3222a790f0",
      "7a0406bd2ed15af61bf1e1f2be2c259a61634575d0f73d7006412d196ee99925"),
 )
+PATCHED_SOURCES = (
+    "f32e145a4ce5ac7ebabf42fe44c69960fcad4ff256991eef56e367971a5b360c",
+    "154d8799819f2f9730e8307800e55d1e439a89dd5084ec9f35ddf4bbf70f86a5",
+)
 DOCS = (sc.REGISTRY, sc.MIGRATION_PATH)
 FLOOR_LIMITS = (221, 245)
 REVIEWED_LIMITS = (224, 249)
@@ -59,9 +63,10 @@ class CampaignInventoryTests(unittest.TestCase):
             if len(parents) != 1:
                 raise AssertionError("candidate must have exactly one parent")
             cls.base, cls.post = parents[0], cls.exact_head
-            cls.states = REVIEWED
-            if (cls.state(cls.base), cls.state(cls.post)) != REVIEWED:
-                raise AssertionError("candidate and parent must match both reviewed source states")
+            cls.states = (cls.state(cls.base), cls.state(cls.post))
+            patched = tuple((*state[:2], digest) for state, digest in zip(REVIEWED, PATCHED_SOURCES, strict=True))
+            if cls.states not in (REVIEWED, patched):
+                raise AssertionError("candidate and parent must form one complete reviewed pair")
         else:
             starting = quote.git(source, "rev-parse", "HEAD^{tree}").decode().strip()
             cls.base, cls.post = cls.fixture_pair(starting)
@@ -130,6 +135,7 @@ class CampaignInventoryTests(unittest.TestCase):
 
     def test_reviewed_pins_paths_and_limits(self):
         self.assertEqual(sc._CI_CAMPAIGN_STATES, REVIEWED)
+        self.assertEqual(sc._CI_CAMPAIGN_PATCHED_SOURCES, PATCHED_SOURCES)
         self.assertEqual(tuple(sc._CI_CAMPAIGN_DATA_FILES), DATA)
         self.assertEqual(tuple(sc._CI_CAMPAIGN_MIGRATION_FILES), MIGRATION)
         self.assertEqual((self.state(self.base), self.state(self.post)), self.states)
@@ -149,6 +155,39 @@ class CampaignInventoryTests(unittest.TestCase):
             self.assertEqual(sc.check_ci_source(self.repo, self.base, merged), ())
         self.assertEqual(sc.check(self.repo, self.base, self.post), ("migration-path-changed:closure",))
 
+    def test_one_dependency_pair_must_cover_both_ends_and_intermediate_commits(self):
+        # The fixture graphs differ only in the module files, as in the two reviewed projections.
+        patched = {"go.mod": self.blob(self.base, "go.mod") + b"\nrequire example.invalid/fixture v1.1.0\n",
+                   "go.sum": self.blob(self.base, "go.sum") + b"\n"}
+        patched_base = self.commit(self.base, changes=patched)
+        patched_post = self.commit(self.post, (patched_base,), patched)
+        patched_sources = (self.state(patched_base)[2], self.state(patched_post)[2])
+        original = (self.base, self.post)
+        repaired = (patched_base, patched_post)
+        with mock.patch.multiple(sc, _CI_CAMPAIGN_STATES=self.states, _CI_CAMPAIGN_PATCHED_SOURCES=patched_sources):
+            for (base, post), (other_base, other_post) in ((original, repaired), (repaired, original)):
+                with self.subTest(base=base, transition="matched"):
+                    before = self.commit(base, (base,), {"fixture-note.txt": b"before Campaign\n"})
+                    introduced = self.commit(post, (before,))
+                    after = self.commit(post, (introduced,), {"fixture-note.txt": b"after Campaign\n"})
+                    merged = self.commit(post, (base, after))
+                    sc._ci_campaign_inventory_closure(sc._Repository(self.repo), base, merged)
+                mixed = self.commit(other_post, (base,))
+                drift_before = self.commit(other_base, (base,))
+                drift_after = self.commit(other_post, (post,))
+                foreign = {"go.mod": self.blob(post, "go.mod") + b"\nrequire example.invalid/unreviewed v1.0.0\n"}
+                foreign_base = self.commit(base, changes=foreign)
+                cases = (
+                    ("mixed endpoints", base, mixed),
+                    ("drift before introduction", base, self.commit(post, (drift_before,))),
+                    ("drift after introduction", base, self.commit(post, (base, drift_after))),
+                    ("unreviewed module", base, self.commit(post, (base,), foreign)),
+                    ("unreviewed module at both ends", foreign_base, self.commit(post, (foreign_base,), foreign)),
+                )
+                for label, start, head in cases:
+                    with self.subTest(base=base, transition=label), self.assertRaises(sc._Invalid):
+                        sc._ci_campaign_inventory_closure(sc._Repository(self.repo), start, head)
+
     def test_equal_count_swaps_missing_and_extra_are_independently_refused(self):
         for path, old, replacement in ((sc.REGISTRY, DATA[2], WORKER),
                                        (sc.MIGRATION_PATH, WORKER, "internal/handlers/extra.go")):
@@ -166,7 +205,8 @@ class CampaignInventoryTests(unittest.TestCase):
                     # Even supplying matching hashes cannot authorize a
                     # different row membership or move the worker to backfill.
                     forged = (self.states[0], self.state(head))
-                    with mock.patch.object(sc, "_CI_CAMPAIGN_STATES", forged), self.assertRaises(sc._Invalid):
+                    with mock.patch.multiple(sc, _CI_CAMPAIGN_STATES=forged,
+                                             _CI_CAMPAIGN_PATCHED_SOURCES=(forged[0][2], forged[1][2])), self.assertRaises(sc._Invalid):
                         sc._ci_campaign_inventory_closure(sc._Repository(self.repo), self.base, head)
 
     def test_caps_and_unrelated_source_are_pinned(self):
