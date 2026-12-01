@@ -1165,6 +1165,26 @@ class RestoreRunbookTests(unittest.TestCase):
             self.assertEqual(pending["status"], "component-response-recorded-source-still-active")
             self.assertNotIn("private_stage_target_written", pending)
             self.assertFalse(exported.exists())
+            self.assertNotIn("required_final_postgres_id_sha256", pending)
+            self.assertFalse(pending["drill_complete"])
+            # The ordinary plan identifies the original database even if the encrypted switch never becomes active.
+            journal_path = folder / ("restore-switch-" + review + ".json")
+            journal = setup.object_json(journal_path.read_bytes())
+            self.assertEqual(setup.ship_common.sha256_value(journal), review)
+            self.assertEqual(plan["source_postgres_id_sha256"], setup.digest(PG))
+            self.assertEqual(journal["plan"]["source_postgres_id_sha256"], plan["source_postgres_id_sha256"])
+            self.assertEqual(journal["plan"]["restored_postgres_id_sha256"], setup.digest(RESTORED))
+            changed = copy.deepcopy(journal)
+            changed["plan"]["source_postgres_id_sha256"] = setup.digest(RESTORED)
+            setup.save_private(journal_path, changed)
+            self.assertEqual(run(*export), (1, "staging-setup: refused: restore-journal-drift\n"))
+            setup.save_private(journal_path, journal)
+            with mock.patch.object(runner, "cluster_inventory", [row for row in runner.cluster_inventory if row["id"] != RESTORED]):
+                code, reason = run("--close-original-reviewed", review, "--exclusive-maintenance-window")
+            self.assertEqual((code, reason), (1, "staging-setup: refused: restore-close-stage-observation\n"))
+            self.assertTrue((folder / "restore-switch-attempt.json").exists())
+            self.assertFalse(exported.exists() or (folder / ("restore-switch-" + review + "-closed.json")).exists())
+            self.assertEqual(len(accepted), 1)
             active = True
             runner.spec, = accepted
             code, report = run(*export)
@@ -1283,6 +1303,10 @@ class RestoreRunbookTests(unittest.TestCase):
                  "stage_fixture.py export-target", "ordinary_target_sha256", "STAGING_TARGET_JSON", "reopen staging")
         locations = [closeout.index(step) for step in steps]
         self.assertEqual(locations, sorted(locations))
+        for evidence in ("source_postgres_id_sha256", "review_sha256", "component_command_proposal_sha256",
+                         "component-response-recorded-source-still-active", "restore-close-stage-observation"):
+            with self.subTest(interrupted=evidence):
+                self.assertIn(evidence, closeout)
 
     def test_real_restore_documents_both_target_updates_and_protected_dry_run(self):
         runbook = setup.ROOT / "docs" / "restore.md"
