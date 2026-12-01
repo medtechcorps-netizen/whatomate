@@ -1213,6 +1213,61 @@ class RestoreRunbookTests(unittest.TestCase):
             self.assertTrue(checked["private_stage_target_verified"])
             self.assertNotIn("private_stage_target_written", checked)
             self.assertEqual(checked["ordinary_stage_restore"], value["restore"])
+            # Capture the saved contact from the original and the acknowledged deployment.
+            # The optional comparison uses real router fields and the existing owner CLI.
+            klinik = kit.state["canary"]["fixture"]["descriptor"]["klinik"]
+            contact = klinik["conversations"]["a"]
+            data = {"id": contact["contact_id"], "profile_name": contact["display_name"],
+                    "whatsapp_account": klinik["meta"]["legacy_account_name"],
+                    "created_at": "2026-11-26T01:02:03Z", "updated_at": "2026-11-27T10:30:00Z"}
+            sample = {"observed_at": "2026-11-27T10:59:00Z", "deployment_id": kit.state["deployment_id"],
+                      "method": "GET", "status": 200, "organization_id": klinik["organization_id"],
+                      "url": kit.state["canary"]["origin"] + "/api/contacts/" + data["id"], "data": data}
+            baseline, restored = folder / "baseline-contact.json", folder / "restored-contact.json"
+            setup.save_private(baseline, sample)
+            source_pin = setup.ship_common.sha256_bytes(baseline.read_bytes())
+            restored_sample = dict(sample, observed_at="2026-11-27T12:20:00Z", deployment_id=deployment)
+            setup.save_private(restored, restored_sample)
+            def compare(pin=source_pin):
+                now, _ = setup.stage_restore_contract.provider_instant("2026-11-27T12:20:01Z")
+                with mock.patch.object(setup.ship_common, "utc_now", return_value=now):
+                    return run(*verify, "--compare-synthetic-contact", str(baseline), pin, str(restored))
+            code, comparison = compare()
+            self.assertEqual(code, 2, comparison)
+            observation = comparison["restored_contact"]
+            self.assertEqual(observation["source_sample_sha256"], source_pin)
+            self.assertEqual(observation["restored_sample_sha256"], setup.ship_common.sha256_bytes(restored.read_bytes()))
+            self.assertEqual(observation["recovery_point"], "2026-11-27T11:00:00Z")
+            self.assertFalse(comparison["drill_complete"])
+            self.assertNotIn(data["id"], json.dumps(comparison))
+            self.assertNotIn(data["profile_name"], json.dumps(comparison))
+            self.assertEqual(compare("0" * 64)[0], 1)
+            for name, wrong in {
+                    "missing contact": dict(restored_sample, status=404),
+                    "old deployment": sample,
+                    "wrong organization": dict(restored_sample, organization_id=PG),
+                    "different URL": dict(restored_sample, url=sample["url"] + "?other=1"),
+                    "before fork": dict(restored_sample, observed_at="2026-11-27T11:00:01Z"),
+                    "future observation": dict(restored_sample, observed_at="2026-11-27T12:21:00Z"),
+                    "different data": dict(restored_sample, data=dict(data, profile_name="changed")),
+                    "timestamp differs": dict(restored_sample, data=dict(data, updated_at="2026-11-27T10:30:00.000000001Z")),
+                    "different account": dict(restored_sample, data=dict(data, whatsapp_account="other")),
+                    "extra response": dict(restored_sample, data=dict(data, last_message_preview="unexpected")),
+            }.items():
+                with self.subTest(name=name):
+                    setup.save_private(restored, wrong)
+                    self.assertEqual(compare()[0], 1)
+            setup.save_private(restored, restored_sample)
+            for name, wrong in {
+                    "late baseline": dict(sample, observed_at="2026-11-27T11:00:00.000000001Z"),
+                    "unlisted contact": dict(sample, data=dict(data, id=PG)),
+                    "data newer than capture": dict(sample, data=dict(data, updated_at="2026-11-27T10:59:01Z")),
+                    "other deployment": dict(sample, deployment_id=RESTORED),
+            }.items():
+                with self.subTest(name=name):
+                    setup.save_private(baseline, wrong)
+                    self.assertEqual(compare(setup.ship_common.sha256_bytes(baseline.read_bytes()))[0], 1)
+            self.assertEqual(len(accepted), 1)
             self.assertEqual(exported.stat().st_mtime_ns, published)
             self.assertEqual(exported.read_bytes(), saved)
             different = folder / "wrong-stage-envelope.json"

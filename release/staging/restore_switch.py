@@ -56,6 +56,49 @@ class Switch:
         return {"profile": "staging", "review_sha256": self.review, "status": status,
                 "protected_stage_eligible": False, "drill_complete": False}
 
+    def compare_contact(self, handoff, baseline_path, baseline_sha256, restored_path):
+        """Compare two owner-captured GETs for one contact in the existing synthetic fixture."""
+        code = "restore-contact-observation"
+        journal = self.read(self.journal)
+        require(common.sha256_value(journal) == self.review == handoff["fingerprints"]["review_sha256"], code)
+        plan = journal["plan"]
+        canary = self.kit.state["canary"]
+        klinik = canary["fixture"]["descriptor"]["klinik"]
+        contact_ids = {row["contact_id"] for row in klinik["conversations"].values()}
+        instant = setup.stage_restore_contract.provider_instant
+
+        def read(path, expected_deployment, pin=None):
+            raw = setup.read_restore_input(Path(path), 16384, self.kit.runner)
+            digest = common.sha256_bytes(raw)
+            require(pin is None or digest == pin, "restore-contact-baseline-pin")
+            sample = setup.object_json(raw)
+            common.exact_keys(sample, {"method", "url", "status", "organization_id", "deployment_id",
+                                       "observed_at", "data"}, code)
+            data = sample["data"]
+            common.exact_keys(data, {"id", "profile_name", "whatsapp_account", "created_at", "updated_at"}, code)
+            require(sample["method"] == "GET" and type(sample["status"]) is int and sample["status"] == 200
+                    and sample["organization_id"] == klinik["organization_id"] and data["id"] in contact_ids
+                    and sample["url"] == canary["origin"] + "/api/contacts/" + data["id"]
+                    and setup.canonical_uuid(sample["deployment_id"]) and setup.digest(sample["deployment_id"]) == expected_deployment
+                    and isinstance(data["profile_name"], str) and data["whatsapp_account"] == klinik["meta"]["legacy_account_name"], code)
+            observed = instant(sample["observed_at"])
+            fields = dict(data, created_at=instant(data["created_at"]), updated_at=instant(data["updated_at"]))
+            require(fields["created_at"] <= fields["updated_at"] <= observed, code)
+            return fields, observed, digest
+
+        try:
+            original, before, original_digest = read(baseline_path, plan["deployment_id_sha256"], baseline_sha256)
+            restored, after, restored_digest = read(restored_path, handoff["restored_deployment_sha256"])
+            pitr = plan["pitr"]
+            require(before <= instant(pitr["recovery_point"]) < instant(pitr["restored_created_at"]) <= after
+                    and after[0] <= common.utc_now()
+                    and plan["deployment_id_sha256"] != handoff["restored_deployment_sha256"], code)
+        except (ValueError, TypeError, OverflowError):
+            raise setup.Refused(code) from None
+        require(original == restored, "restore-contact-data-differs")
+        return {"recovery_point": pitr["recovery_point"], "source_sample_sha256": original_digest,
+                "restored_sample_sha256": restored_digest}
+
     def close_original(self, *, maintenance_window=False, observed_stage_target=None):
         """Retire a consumed attempt only after the existing ordinary source target is back in service."""
         require(maintenance_window is True, "restore-exclusive-maintenance-window")

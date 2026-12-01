@@ -4,7 +4,7 @@ The staging drill measures recovery of the application against a point-in-time r
 
 ## Staging point-in-time restore
 
-1. In ReReply Staging, retain the original PostgreSQL UUID, app ID, active deployment ID, its private AppSpec and the ordinary staging target export in the owner’s private drill record. Record the UTC start time. Choose a recovery point one hour before the start. Record the expected synthetic data and release images so the restored application can be checked against them.
+1. Before the recovery point, capture the synthetic contact baseline described below on the original staging deployment. Leave that contact unchanged through the recovery point. At drill start, retain the original PostgreSQL UUID, app ID, active deployment ID, private AppSpec and ordinary staging target export in the owner's private drill record. Record the UTC start time, the recovery point one hour before it, and the expected release images.
 2. Restore that point to a new PostgreSQL 17 cluster. Record its ID and the UTC time it becomes online. Check the team, region and VPC against the staging target. Keep the original cluster available for the return.
 3. Prepare the proposed switch using the read-only plan below. The staging template names its PostgreSQL components `staging-runtime` (user `rereply_app`) and `staging-owner` (user `doadmin`). A reviewed cutover must bind both to the restored cluster and verify the effective URLs in the web service and pre-deploy job. Preserve the staging app, Valkey, product images and synthetic tenant.
 4. Run the protected release workflow in `stage` mode with `drill=none`. Record the run and attempt, verified deployment, successful migration and health checks. Compare the app and active deployment specs, both database bindings, release digests and restored synthetic state. Require all 13 CRM checks to pass and record the finish time. If a check fails, preserve the failed result and investigate before recording a successful drill.
@@ -83,6 +83,33 @@ py -3 -I -S -B $kit restore-switch --reconcile-reviewed $reviewSha256 @targetArg
 Require `private_stage_target_verified` to be true. This read-only replay repeats the live observations and checks the complete original file against the acknowledged result and canonical owner state. A provider-encrypted spec can again return exit code 2. A mismatch leaves the file untouched and requires investigation. Retain the verified file for the protected staging run and original-target closeout.
 
 ### Verify the restored database through ordinary staging
+
+Use one of the two existing contacts in the private fixture at `canary.fixture.descriptor.klinik.conversations`. Select its `contact_id` and use the synthetic Klinik login in the fixture's workspace. On the original staging deployment, open `/settings/contacts/{contact_id}` with the browser's Network cache disabled. Record the successful `GET /api/contacts/{contact_id}`. Check the request URL, the selected workspace's `X-Organization-ID` header and the fields in the response's `data` object. Record the UTC observation time and the active deployment ID from that maintenance record. Capture this baseline **before the chosen recovery point**, save it privately, and record the SHA-256 of its exact file bytes at capture. A new baseline taken at drill start is too late for a T−1h comparison.
+
+Keep only the following JSON fields in each private sample. Copy the original values, preserving all fractional digits in the API timestamps. The ID and deployment fields contain UUIDs. Keep credentials, other headers and message contents out of the files.
+
+```json
+{
+  "method": "GET", "status": 200, "url": "<complete request URL>",
+  "organization_id": "<selected workspace>", "deployment_id": "<active deployment>",
+  "observed_at": "<UTC observation time in RFC 3339>",
+  "data": {
+    "id": "<response id>", "profile_name": "<response profile_name>",
+    "whatsapp_account": "<response whatsapp_account>",
+    "created_at": "<response created_at>", "updated_at": "<response updated_at>"
+  }
+}
+```
+
+After reconciliation verifies the restored deployment and exports its target, open the same contact again with the cache disabled. Save the fresh GET in a second owner-only file with that deployment's ID. Before ordinary staging or any canary writes, run the existing target verification with the two samples.
+
+```powershell
+py -3 -I -S -B $kit restore-switch --reconcile-reviewed $reviewSha256 @targetArgs `
+  --observed-stage-target $privateStageEnvelopeFile `
+  --compare-synthetic-contact $baselineFile $baselineSha256 $restoredContactFile
+```
+
+Keep the `restored_contact` result with the two private captures. Check its recovery point and both file digests. An encrypted role URL can still give exit 2 with this comparison present. The protected stage below supplies the role-session proof. If the contact is absent, the response changed or the original capture was late, record the failed comparison and keep the drill open.
 
 Under the approved maintenance window, keep the original private staging target available and install the newly exported file as the existing `STAGING_TARGET_JSON` secret in the repository's `staging` environment. Use the owner's existing secret-management procedure. The file contains private staging configuration. Keep it off the terminal display, Git and the drill report. Leave the same target installed through the completion of the Release run and any staging rollback.
 

@@ -942,6 +942,8 @@ def main(argv=None):
     parser.add_argument("--exclusive-maintenance-window", action="store_true")
     parser.add_argument("--observed-stage-target", type=Path,
                         help="verify the existing acknowledged private stage target during reconciliation or closeout")
+    parser.add_argument("--compare-synthetic-contact", nargs=3, metavar=("BASELINE", "BASELINE_SHA256", "RESTORED"),
+                        help="compare the original and restored synthetic contact observations during target verification")
     parser.add_argument("--write-stage-target", type=Path,
                         help="save the acknowledged ordinary staging target to a new private file")
     parser.add_argument("--restored-postgres-id")
@@ -963,6 +965,8 @@ def main(argv=None):
         reviewed = args.prepare_reviewed or args.submit_reviewed or args.reconcile_reviewed or args.close_original_reviewed
         require(not args.observed_stage_target or (not args.write_stage_target and
                 (args.close_original_reviewed or args.reconcile_reviewed)), "restore-owner-component-arguments")
+        require(not args.compare_synthetic_contact or (args.reconcile_reviewed and args.observed_stage_target),
+                "restore-contact-arguments")
         require(not args.write_stage_target or args.reconcile_reviewed, "restore-owner-component-arguments")
         require(not args.owner_components or (args.command == "restore-switch" and args.plan
                 and args.proposed_stage_target and not any(component_preflight)), "restore-owner-component-arguments")
@@ -1029,6 +1033,8 @@ def main(argv=None):
                             require(read_restore_input(dest, 2 * 1024 * 1024, setup.runner) ==
                                     ship_common.canonical_file_bytes(envelope), "restore-stage-target-mismatch")
                             result["private_stage_target_verified"] = True
+                            if args.compare_synthetic_contact:
+                                result["restored_contact"] = switch.compare_contact(handoff, *args.compare_synthetic_contact)
                 print(json.dumps(result, sort_keys=True))
                 return 0 if result["status"] in ("prepared", "response-recorded", "acknowledged-exact-target-active",
                                                 "closed-on-original-target") else 2
