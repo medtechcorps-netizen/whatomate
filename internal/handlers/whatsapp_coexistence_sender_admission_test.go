@@ -27,17 +27,18 @@ func TestWhatsAppAdmissionOwnerCount(t *testing.T) {
 	org := uuid.New()
 	failure := errors.New("fixture query failed")
 	for _, tc := range []struct {
-		name     string
-		count    int64
-		rows     int64
-		queryErr error
-		owned    bool
-		wantErr  error
+		name      string
+		count     int64
+		rows      int64
+		queryErr  error
+		owned     bool
+		wantErr   error
+		ambiguous bool
 	}{
 		{name: "absent", rows: 1},
 		{name: "one", count: 1, rows: 1, owned: true},
-		{name: "two", count: 2, rows: 1, wantErr: errAmbiguousWhatsAppAdmission},
-		{name: "both capped", count: 4, rows: 1, wantErr: errAmbiguousWhatsAppAdmission},
+		{name: "two", count: 2, rows: 1, ambiguous: true},
+		{name: "both capped", count: 4, rows: 1, ambiguous: true},
 		{name: "query error", queryErr: failure, wantErr: failure},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -63,7 +64,11 @@ func TestWhatsAppAdmissionOwnerCount(t *testing.T) {
 				}
 			}))
 			owned, err := (&App{DB: db}).hasWhatsAppAdmissionWinner(org, "  padded  ")
-			require.ErrorIs(t, err, tc.wantErr)
+			if tc.ambiguous {
+				require.EqualError(t, err, "ambiguous cross-store WhatsApp admission winner")
+			} else {
+				require.ErrorIs(t, err, tc.wantErr)
+			}
 			assert.Equal(t, tc.owned, owned)
 			assert.Equal(t, 1, scalarQueries)
 			assert.Zero(t, db.Statement.SQL.Len(), "preserve the surrounding tenant session")
@@ -81,6 +86,53 @@ func TestWhatsAppAdmissionOwnerCount(t *testing.T) {
 	}
 	_, err := (&App{DB: dryRunPostgres(t)}).hasWhatsAppAdmissionWinner(org, "missing-result")
 	require.EqualError(t, err, "missing WhatsApp admission owner count")
+}
+
+func TestWhatsAppAdmissionWinnerLookup(t *testing.T) {
+	org := uuid.New()
+	message := models.Message{WhatsAppMessageID: "fixture"}
+	review := models.InboundEvent{ProviderEventID: "fixture"}
+	failure := errors.New("fixture query failed")
+	for _, tc := range []struct {
+		name                  string
+		messages              []models.Message
+		reviews               []models.InboundEvent
+		messageErr, reviewErr error
+		want                  *whatsAppAdmissionWinner
+	}{
+		{name: "absent", want: &whatsAppAdmissionWinner{Kind: whatsAppAdmissionWinnerNone}},
+		{name: "message", messages: []models.Message{message}, want: &whatsAppAdmissionWinner{Kind: whatsAppAdmissionWinnerMessage, Message: &message}},
+		{name: "review", reviews: []models.InboundEvent{review}, want: &whatsAppAdmissionWinner{Kind: whatsAppAdmissionWinnerReview, Review: &review}},
+		{name: "cross-store ambiguity", messages: []models.Message{message}, reviews: []models.InboundEvent{review}},
+		{name: "message query error", messageErr: failure},
+		{name: "review query error", reviewErr: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := dryRunPostgres(t)
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("fixture_admission_winner", func(tx *gorm.DB) {
+				switch rows := tx.Statement.Dest.(type) {
+				case *[]models.Message:
+					*rows = tc.messages
+					tx.AddError(tc.messageErr)
+				case *[]models.InboundEvent:
+					*rows = tc.reviews
+					tx.AddError(tc.reviewErr)
+				default:
+					t.Fatalf("unexpected owner query destination %T", rows)
+				}
+			}))
+			winner, err := (&App{DB: db}).lookupWhatsAppAdmissionWinner(org, "fixture")
+			switch {
+			case tc.messageErr != nil || tc.reviewErr != nil:
+				require.ErrorIs(t, err, failure)
+			case tc.want == nil:
+				require.EqualError(t, err, "ambiguous cross-store WhatsApp admission winner")
+			default:
+				require.NoError(t, err)
+			}
+			require.Equal(t, tc.want, winner)
+		})
+	}
 }
 
 // coexistenceAdmissionTestPhone is a plausible, tenant-unique E.164 number

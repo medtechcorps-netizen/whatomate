@@ -263,7 +263,7 @@ func (a *App) withCoexistencePhoneAccount(
 	})
 }
 
-var errAmbiguousWhatsAppAdmission = errors.New("ambiguous cross-store WhatsApp admission winner")
+const ambiguousWhatsAppAdmissionMessage = "ambiguous cross-store WhatsApp admission winner"
 
 // Return the same bounded, unscoped owner sets for both the duplicate check
 // and callers that need the complete original message or review receipt.
@@ -317,7 +317,7 @@ func (a *App) hasWhatsAppAdmissionWinner(organizationID uuid.UUID, wamid string)
 		return false, errors.New("missing WhatsApp admission owner count")
 	}
 	if owners > 1 {
-		return false, errAmbiguousWhatsAppAdmission
+		return false, errors.New(ambiguousWhatsAppAdmissionMessage)
 	}
 	return owners == 1, nil
 }
@@ -341,7 +341,7 @@ func (a *App) lookupWhatsAppAdmissionWinner(
 		return nil, fmt.Errorf("lookup staged WhatsApp review: %w", err)
 	}
 	if len(messages)+len(reviews) > 1 {
-		return nil, errAmbiguousWhatsAppAdmission
+		return nil, errors.New(ambiguousWhatsAppAdmissionMessage)
 	}
 	winner := &whatsAppAdmissionWinner{Kind: whatsAppAdmissionWinnerNone}
 	if len(messages) == 1 {
