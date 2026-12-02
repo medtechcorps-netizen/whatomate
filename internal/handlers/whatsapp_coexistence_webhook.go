@@ -1354,7 +1354,7 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 	defer permit.release()
 
 	err = a.WithCommittedTenantApp(organizationID, func(scoped *App) error {
-		scoped.afterTenantCommit(permit.beginIntakeCallbacks)
+		defer permit.prepareIntakeCallbacks(scoped)
 		if lockErr := database.LockWhatsAppWAMIDScopes(scoped.DB, organizationID, message.ID); lockErr != nil {
 			return fmt.Errorf("lock authenticated incoming WhatsApp message admission: %w", lockErr)
 		}

@@ -242,7 +242,8 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 		}
 		head := g.headLocked()
 		if head == waiter && fits {
-			if intake {
+			overlapsCallbacks := intake && g.intakeCallbacks[organization]
+			if intake && !overlapsCallbacks {
 				phase := g.phases[organization]
 				if len(phase.intakeCohort) == 0 {
 					// Seal only on actual intake service. An empty writer turn may
@@ -266,7 +267,7 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 				phase := g.phases[organization]
 				phase.activeMode = mode
 				phase.active++
-				if priority != inboundContinuationApplyPriority {
+				if priority != inboundContinuationApplyPriority && !overlapsCallbacks {
 					phase.fixed = true
 					if !intake && phase.normalGrants < phase.limit {
 						phase.normalGrants++
@@ -275,7 +276,7 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 			}
 			g.notifyLocked()
 			g.mu.Unlock()
-			return &inboundContinuationPermit{gate: g, organization: organization, weight: weight}, nil
+			return &inboundContinuationPermit{gate: g, organization: organization, weight: weight, overlapsCallbacks: overlapsCallbacks}, nil
 		}
 		changed := g.changed
 		g.mu.Unlock()
@@ -297,6 +298,7 @@ type inboundContinuationPermit struct {
 	organization         string
 	callbackOrganization string
 	weight               int
+	overlapsCallbacks    bool
 }
 
 func inboundContinuationRelease(permit *inboundContinuationPermit, err error) (func(), error) {
@@ -306,29 +308,47 @@ func inboundContinuationRelease(permit *inboundContinuationPermit, err error) (f
 	return permit.release, nil
 }
 
-// Called first in the committed callback list, after the SQL transaction
-// has finished. Keep same-organization mirrors in commit order: first link
-// assigns the inbox ingestion position. At most one following writer can wait
-// here, already committed and holding no SQL connection or database lock.
-func (p *inboundContinuationPermit) beginIntakeCallbacks() {
+// Attach the handoff after the business code has registered its callbacks.
+// A committed replay with nothing to publish can release its writer even
+// while this organization's preceding mirror is still running.
+func (p *inboundContinuationPermit) prepareIntakeCallbacks(scoped *App) {
+	if p.gate == nil {
+		return
+	}
+	ordered := len(scoped.afterCommit) != 0
+	scoped.afterCommit = append([]func(){func() { p.finishIntakeWrite(ordered) }}, scoped.afterCommit...)
+}
+
+// The first link assigns the inbox ingestion position, so callbacks must
+// start in commit order. At most one following writer can wait here. Its SQL
+// transaction has finished and holds no connection or database lock.
+func (p *inboundContinuationPermit) finishIntakeWrite(ordered bool) {
 	g := p.gate
 	if g == nil {
 		return
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
-	for p.organization != "" && g.intakeCallbacks[p.organization] {
+	for ordered && p.organization != "" && g.intakeCallbacks[p.organization] {
 		changed := g.changed
 		g.mu.Unlock()
 		<-changed
 		g.mu.Lock()
 	}
+	if ordered && p.overlapsCallbacks {
+		// This intake already ran alongside the prior mirror. Keep its writer
+		// through its own callbacks and reload, then return to the normal
+		// scheduler. A stream of arrivals cannot extend the exception.
+		return
+	}
 	if p.organization != "" {
-		if g.intakeCallbacks == nil {
-			g.intakeCallbacks = make(map[string]bool)
+		if ordered {
+			if g.intakeCallbacks == nil {
+				g.intakeCallbacks = make(map[string]bool)
+			}
+			g.intakeCallbacks[p.organization] = true
+			p.callbackOrganization = p.organization
 		}
-		g.intakeCallbacks[p.organization] = true
-		p.callbackOrganization = p.organization
 		p.leaveOrganizationLocked()
 		g.refreshPhasesLocked()
 		g.notifyLocked()
@@ -475,6 +495,12 @@ func (g *inboundContinuationAdmission) eligibleLocked(waiter *inboundContinuatio
 		return true
 	}
 	phase := g.phases[waiter.organization]
+	if g.intakeCallbacks[waiter.organization] {
+		// Recovery, model work and apply retain the original writer fence
+		// until the message has its inbox link. Only another pre-ACK intake
+		// can do durable work in parallel with that post-commit projection.
+		return waiter.intake && phase != nil && phase.active == 0
+	}
 	if phase == nil || (phase.active != 0 && (phase.activeMode != waiter.mode || waiter.mode == inboundContinuationWriter)) {
 		return false
 	}

@@ -398,24 +398,31 @@ func TestH1IntakeCohort_CommittedCallbacksStayOrderedAndCharged(t *testing.T) {
 		return permit
 	}
 	first := take("tenant")
-	first.beginIntakeCallbacks()
+	first.finishIntakeWrite(true)
+	recovery := h1OrgAcquireAsync(t, &g, context.Background(), nil, 1, inboundContinuationFreshPriority, maximum, "tenant", inboundContinuationReader)
+	h1CapacityWaitQueue(t, &g, 1, 1)
+	replay := take("tenant")
+	replay.finishIntakeWrite(false)
+	// A no-op retains its credit for any post-commit reload but cannot
+	// retain the writer or clear the earlier callback's turn.
 	second := take("tenant")
+	replay.release()
 	started, admitted := make(chan struct{}), make(chan struct{})
 	go func() {
 		close(started)
-		second.beginIntakeCallbacks()
+		second.finishIntakeWrite(true)
 		close(admitted)
 	}()
 	<-started
 	third := h1IntakeAsync(t, &g, context.Background(), nil, maximum, "tenant")
-	h1CapacityWaitQueue(t, &g, 2, 1)
+	h1CapacityWaitQueue(t, &g, 2, 2)
 	select {
 	case <-admitted:
 		t.Fatal("a later callback overtook its predecessor")
 	default:
 	}
 	other := take("another tenant")
-	other.beginIntakeCallbacks()
+	other.finishIntakeWrite(true)
 	other.release()
 	first.release()
 	first.release()
@@ -424,14 +431,14 @@ func TestH1IntakeCohort_CommittedCallbacksStayOrderedAndCharged(t *testing.T) {
 	case <-time.After(time.Second):
 		t.Fatal("later callback did not start after its predecessor returned")
 	}
-	thirdRelease := h1OrgGrant(t, third)
-	h1CapacityWaitQueue(t, &g, 2, 0)
-	// A rollback never calls beginIntakeCallbacks. Its final release must
-	// leave the earlier callback's charged credit and turn intact.
-	thirdRelease()
-	second.beginIntakeCallbacks()
-	h1CapacityWaitQueue(t, &g, 1, 0)
+	// The overlapping writer drains its own projection before any ordinary
+	// work, so continuous intake cannot indefinitely bypass recovery.
+	h1CapacityWaitQueue(t, &g, 1, 2)
 	second.release()
+	h1OrgGrant(t, recovery)()
+	thirdRelease := h1OrgGrant(t, third)
+	// Rollback discards the commit hook. The final release is sufficient.
+	thirdRelease()
 	h1OrgEmpty(t, &g)
 	g.mu.Lock()
 	defer g.mu.Unlock()

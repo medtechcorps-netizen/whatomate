@@ -3140,7 +3140,7 @@ func (a *App) persistIncomingMessageBeforeAck(
 		// persistIncomingMessageForAccount revalidates the phone binding within
 		// this discovered tenant; it never retargets another tenant after waiting.
 		err = a.WithTenantApp(organizationID, func(scoped *App) error {
-			scoped.afterTenantCommit(permit.beginIntakeCallbacks)
+			defer permit.prepareIntakeCallbacks(scoped)
 			var scopedErr error
 			work, duplicate, scopedErr = scoped.persistIncomingMessageForAccount(
 				phoneNumberID,
