@@ -21,7 +21,7 @@ No provisioning happens when these files are merged or their unit tests run.
    PostgreSQL 17 cluster `rereply-staging-pg`, and managed Valkey cluster
    `rereply-staging-valkey`, both in that VPC. Choose the smallest suitable sizes.
    Review current prices before purchase. The earlier plan estimated roughly
-   US$55–60/month for the app plus the two databases; this is a budget estimate,
+   US$55â€“60/month for the app plus the two databases; this is a budget estimate,
    not a quote or a spending authorization.
 2. Immediately add your current IP to **both** clusters' trusted sources. Do
    not leave either list empty. In PostgreSQL's console create database `rereply`
@@ -335,6 +335,8 @@ Any separately needed restoration must be reviewed first. The checkout must be
 clean current `main`, its required Test/E2E workflows successful, and its support
 images attested and schema-compatible. No live reset rehearsal is implied by
 the synthetic tests.
+
+The separately reviewed temporary seed diagnostic uses this same operator maintenance protocol, checks the original staging database, and records its own install and cleanup receipts. [Staging seed diagnostic](staging-seed-job.md)
 
 Before starting, the owner establishes an exclusive maintenance window covering
 all Release dispatches/reruns/approvals, direct canary/provision commands, setup,
