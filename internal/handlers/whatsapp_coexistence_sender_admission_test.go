@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/json"
+	"errors"
 	"fmt"
 	"strings"
 	"sync"
@@ -21,6 +22,66 @@ import (
 )
 
 const coexistenceAdmissionBusinessPhone = "15550783881"
+
+func TestWhatsAppAdmissionOwnerCount(t *testing.T) {
+	org := uuid.New()
+	failure := errors.New("fixture query failed")
+	for _, tc := range []struct {
+		name     string
+		count    int64
+		rows     int64
+		queryErr error
+		owned    bool
+		wantErr  error
+	}{
+		{name: "absent", rows: 1},
+		{name: "one", count: 1, rows: 1, owned: true},
+		{name: "two", count: 2, rows: 1, wantErr: errAmbiguousWhatsAppAdmission},
+		{name: "both capped", count: 4, rows: 1, wantErr: errAmbiguousWhatsAppAdmission},
+		{name: "query error", queryErr: failure, wantErr: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := dryRunPostgres(t).Session(&gorm.Session{Initialized: true})
+			var scalarQueries int
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("capture_owner_count", func(tx *gorm.DB) {
+				count, scalar := tx.Statement.Dest.(*int64)
+				if !scalar {
+					return // GORM also renders the two subqueries through this callback.
+				}
+				scalarQueries++
+				sql := strings.Join(strings.Fields(tx.Statement.SQL.String()), " ")
+				assert.Contains(t, sql, `SELECT 1 FROM "messages"`)
+				assert.Contains(t, sql, `SELECT 1 FROM "inbound_events"`)
+				assert.Equal(t, 2, strings.Count(sql, "LIMIT"))
+				assert.NotContains(t, sql, "deleted_at")
+				assert.NotContains(t, sql, "SELECT *")
+				assert.Equal(t, []any{org, "padded", database.WhatsAppWAMIDOwnerMetadataJSON, 2,
+					org, models.WhatsAppIdentityReviewInboundProtocol, models.WhatsAppIdentityReviewPendingEvent, "padded", 2}, tx.Statement.Vars)
+				*count, tx.RowsAffected = tc.count, tc.rows
+				if tc.queryErr != nil {
+					tx.AddError(tc.queryErr)
+				}
+			}))
+			owned, err := (&App{DB: db}).hasWhatsAppAdmissionWinner(org, "  padded  ")
+			require.ErrorIs(t, err, tc.wantErr)
+			assert.Equal(t, tc.owned, owned)
+			assert.Equal(t, 1, scalarQueries)
+			assert.Zero(t, db.Statement.SQL.Len(), "preserve the surrounding tenant session")
+		})
+	}
+	for _, tc := range []struct {
+		org   uuid.UUID
+		wamid string
+	}{{uuid.Nil, "x"}, {org, "  "}} {
+		app := &App{DB: dryRunPostgres(t)}
+		_, err := app.hasWhatsAppAdmissionWinner(tc.org, tc.wamid)
+		require.EqualError(t, err, "WhatsApp admission lookup is incomplete")
+		_, err = app.lookupWhatsAppAdmissionWinner(tc.org, tc.wamid)
+		require.EqualError(t, err, "WhatsApp admission lookup is incomplete")
+	}
+	_, err := (&App{DB: dryRunPostgres(t)}).hasWhatsAppAdmissionWinner(org, "missing-result")
+	require.EqualError(t, err, "missing WhatsApp admission owner count")
+}
 
 // coexistenceAdmissionTestPhone is a plausible, tenant-unique E.164 number
 // without "+" (12 digits).
