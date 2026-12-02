@@ -17,7 +17,7 @@ func h1IntakeAsync(t *testing.T, g *inboundContinuationAdmission, ctx context.Co
 	done := make(chan h1CapacityAdmissionResult, 1)
 	go func() {
 		defer close(joined)
-		release, err := g.acquireIntake(ctx, stop, maximum, organization)
+		release, err := inboundContinuationRelease(g.acquireIntake(ctx, stop, maximum, organization))
 		done <- h1CapacityAdmissionResult{release: release, err: err}
 	}()
 	t.Cleanup(func() {
@@ -368,7 +368,7 @@ func TestH1IntakeCohort_InvalidIntakeFailsBeforeOwnership(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var g inboundContinuationAdmission
-			var release func()
+			var release *inboundContinuationPermit
 			var err error
 			maximum := func() int { return 10 }
 			if tc.name == "empty-organization" {
@@ -377,11 +377,70 @@ func TestH1IntakeCohort_InvalidIntakeFailsBeforeOwnership(t *testing.T) {
 				release, err = g.acquireScopedClass(context.Background(), nil, tc.weight, tc.priority, maximum, tc.organization, tc.mode, true)
 			}
 			if release != nil {
-				t.Cleanup(release)
+				t.Cleanup(release.release)
 			}
 			require.Error(t, err)
 			require.Nil(t, release)
 			h1OrgEmpty(t, &g)
 		})
 	}
+}
+
+func TestH1IntakeCohort_CommittedCallbacksStayOrderedAndCharged(t *testing.T) {
+	var g inboundContinuationAdmission
+	maximum := func() int { return 20 }
+	take := func(org string) *inboundContinuationPermit {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		permit, err := g.acquireIntake(ctx, nil, maximum, org)
+		require.NoError(t, err)
+		t.Cleanup(permit.release)
+		return permit
+	}
+	first := take("tenant")
+	first.finishIntakeWrite(true)
+	recovery := h1OrgAcquireAsync(t, &g, context.Background(), nil, 1, inboundContinuationFreshPriority, maximum, "tenant", inboundContinuationReader)
+	h1CapacityWaitQueue(t, &g, 1, 1)
+	replay := take("tenant")
+	replay.finishIntakeWrite(false)
+	// A no-op retains its credit for any post-commit reload but cannot
+	// retain the writer or clear the earlier callback's turn.
+	second := take("tenant")
+	replay.release()
+	started, admitted := make(chan struct{}), make(chan struct{})
+	go func() {
+		close(started)
+		second.finishIntakeWrite(true)
+		close(admitted)
+	}()
+	<-started
+	third := h1IntakeAsync(t, &g, context.Background(), nil, maximum, "tenant")
+	h1CapacityWaitQueue(t, &g, 2, 2)
+	select {
+	case <-admitted:
+		t.Fatal("a later callback overtook its predecessor")
+	default:
+	}
+	other := take("another tenant")
+	other.finishIntakeWrite(true)
+	other.release()
+	first.release()
+	first.release()
+	select {
+	case <-admitted:
+	case <-time.After(time.Second):
+		t.Fatal("later callback did not start after its predecessor returned")
+	}
+	// The overlapping writer drains its own projection before any ordinary
+	// work, so continuous intake cannot indefinitely bypass recovery.
+	h1CapacityWaitQueue(t, &g, 1, 2)
+	second.release()
+	h1OrgGrant(t, recovery)()
+	thirdRelease := h1OrgGrant(t, third)
+	// Rollback discards the commit hook. The final release is sufficient.
+	thirdRelease()
+	h1OrgEmpty(t, &g)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	require.Empty(t, g.intakeCallbacks)
 }

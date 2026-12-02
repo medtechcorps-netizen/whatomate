@@ -192,10 +192,10 @@ func (p *InboundContinuationProcessor) inboundRecoveryPreparationMode() int {
 // query fully, then queues for the atomic organization+credit grant. The caller
 // must revalidate the phone/account inside its existing committed tenant scope.
 // Canceling this wait context after grant never cancels that owning transaction.
-func (a *App) acquireIncomingMessageOrganization(phoneID string) (uuid.UUID, func(), error) {
+func (a *App) acquireIncomingMessageOrganization(phoneID string) (uuid.UUID, *inboundContinuationPermit, error) {
 	if !a.rlsEnabled() {
 		organizationID, err := a.resolveWhatsAppOrganization(phoneID)
-		return organizationID, func() {}, err
+		return organizationID, &inboundContinuationPermit{}, err
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 	defer cancel()
@@ -778,8 +778,8 @@ func (a *App) acquireInboundContinuationGeneratedApply(ctx context.Context, stop
 	if ctx == nil || ctx.Value(inboundContinuationAdmissionContextKey{}) != root {
 		return nil, errors.New("generated apply admission requires its marked continuation context")
 	}
-	return a.acquireInboundContinuationPhaseClass(ctx, stop, 2, inboundContinuationApplyPriority,
-		organizationID.String(), inboundContinuationReader, false)
+	return inboundContinuationRelease(a.acquireInboundContinuationPhaseClass(ctx, stop, 2, inboundContinuationApplyPriority,
+		organizationID.String(), inboundContinuationReader, false))
 }
 
 // This check takes no session lock across provider I/O. At the physical attempt

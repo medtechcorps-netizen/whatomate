@@ -15,11 +15,12 @@ import (
 // independent action claim/result and heartbeat/settlement transactions to make
 // progress while model attempts hold their physical policy guards.
 type inboundContinuationAdmission struct {
-	mu      sync.Mutex
-	used    int
-	waiters []*inboundContinuationAdmissionWaiter
-	changed chan struct{}
-	phases  map[string]*inboundContinuationOrganizationPhase
+	mu              sync.Mutex
+	used            int
+	waiters         []*inboundContinuationAdmissionWaiter
+	changed         chan struct{}
+	phases          map[string]*inboundContinuationOrganizationPhase
+	intakeCallbacks map[string]bool
 }
 
 type inboundContinuationAdmissionWaiter struct {
@@ -124,13 +125,13 @@ func (a *App) acquireInboundContinuationCapacity(ctx context.Context, stop <-cha
 // release the previous phase completely before entering; database policy and
 // account fences remain authoritative, including against other processes.
 func (a *App) acquireInboundContinuationPhase(ctx context.Context, stop <-chan struct{}, weight int, organization string, mode int) (func(), error) {
-	return a.acquireInboundContinuationPhaseClass(ctx, stop, weight, a.inboundContinuationPhasePriority(ctx, weight), organization, mode, false)
+	return inboundContinuationRelease(a.acquireInboundContinuationPhaseClass(ctx, stop, weight, a.inboundContinuationPhasePriority(ctx, weight), organization, mode, false))
 }
 
 // Only authenticated pre-ACK ingress uses this class, after bounded tenant
 // discovery has released its generic permit and database connection. Ordinary
 // fresh preparation remains on acquireInboundContinuationPhase.
-func (a *App) acquireIncomingMessageIntake(ctx context.Context, organization string) (func(), error) {
+func (a *App) acquireIncomingMessageIntake(ctx context.Context, organization string) (*inboundContinuationPermit, error) {
 	return a.acquireInboundContinuationPhaseClass(ctx, nil, 1, a.inboundContinuationPhasePriority(ctx, 1), organization, inboundContinuationWriter, true)
 }
 
@@ -145,13 +146,13 @@ func (a *App) inboundContinuationPhasePriority(ctx context.Context, weight int) 
 	return inboundContinuationFreshPriority
 }
 
-func (a *App) acquireInboundContinuationPhaseClass(ctx context.Context, stop <-chan struct{}, weight, priority int, organization string, mode int, intake bool) (func(), error) {
+func (a *App) acquireInboundContinuationPhaseClass(ctx context.Context, stop <-chan struct{}, weight, priority int, organization string, mode int, intake bool) (*inboundContinuationPermit, error) {
 	root := a.rootApp()
 	if root == nil || root.DB == nil {
 		return nil, errors.New("inbound continuation admission requires an app database")
 	}
 	if !root.rlsEnabled() {
-		return func() {}, nil
+		return &inboundContinuationPermit{}, nil
 	}
 	if err := a.requireInboundContinuationPoolEntry(); err != nil {
 		return nil, err
@@ -171,9 +172,9 @@ func (a *App) acquireInboundContinuationPhaseClass(ctx context.Context, stop <-c
 			return pool.Stats().MaxOpenConnections
 		}, organization)
 	}
-	return root.continuationAdmission.acquireScoped(ctx, stop, weight, priority, func() int {
+	return root.continuationAdmission.acquireScopedClass(ctx, stop, weight, priority, func() int {
 		return pool.Stats().MaxOpenConnections
-	}, organization, mode)
+	}, organization, mode, false)
 }
 
 // acquire gives apply work priority so released capacity can accumulate for a
@@ -186,14 +187,14 @@ func (g *inboundContinuationAdmission) acquire(ctx context.Context, stop <-chan 
 }
 
 func (g *inboundContinuationAdmission) acquireScoped(ctx context.Context, stop <-chan struct{}, weight, priority int, maxOpen func() int, organization string, mode int) (func(), error) {
-	return g.acquireScopedClass(ctx, stop, weight, priority, maxOpen, organization, mode, false)
+	return inboundContinuationRelease(g.acquireScopedClass(ctx, stop, weight, priority, maxOpen, organization, mode, false))
 }
 
-func (g *inboundContinuationAdmission) acquireIntake(ctx context.Context, stop <-chan struct{}, maxOpen func() int, organization string) (func(), error) {
+func (g *inboundContinuationAdmission) acquireIntake(ctx context.Context, stop <-chan struct{}, maxOpen func() int, organization string) (*inboundContinuationPermit, error) {
 	return g.acquireScopedClass(ctx, stop, 1, inboundContinuationFreshPriority, maxOpen, organization, inboundContinuationWriter, true)
 }
 
-func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, stop <-chan struct{}, weight, priority int, maxOpen func() int, organization string, mode int, intake bool) (func(), error) {
+func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, stop <-chan struct{}, weight, priority int, maxOpen func() int, organization string, mode int, intake bool) (*inboundContinuationPermit, error) {
 	if weight != 1 && weight != 3 && (weight != 2 || organization == "" ||
 		mode != inboundContinuationReader || priority != inboundContinuationApplyPriority || intake) {
 		return nil, errors.New("inbound continuation admission weight is invalid for its phase")
@@ -241,7 +242,8 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 		}
 		head := g.headLocked()
 		if head == waiter && fits {
-			if intake {
+			overlapsCallbacks := intake && g.intakeCallbacks[organization]
+			if intake && !overlapsCallbacks {
 				phase := g.phases[organization]
 				if len(phase.intakeCohort) == 0 {
 					// Seal only on actual intake service. An empty writer turn may
@@ -265,7 +267,7 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 				phase := g.phases[organization]
 				phase.activeMode = mode
 				phase.active++
-				if priority != inboundContinuationApplyPriority {
+				if priority != inboundContinuationApplyPriority && !overlapsCallbacks {
 					phase.fixed = true
 					if !intake && phase.normalGrants < phase.limit {
 						phase.normalGrants++
@@ -274,23 +276,7 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 			}
 			g.notifyLocked()
 			g.mu.Unlock()
-			var once sync.Once
-			return func() {
-				once.Do(func() {
-					g.mu.Lock()
-					g.used -= weight
-					if organization != "" {
-						phase := g.phases[organization]
-						phase.active--
-						if phase.active == 0 {
-							phase.activeMode = inboundContinuationUnscoped
-						}
-					}
-					g.refreshPhasesLocked()
-					g.notifyLocked()
-					g.mu.Unlock()
-				})
-			}, nil
+			return &inboundContinuationPermit{gate: g, organization: organization, weight: weight, overlapsCallbacks: overlapsCallbacks}, nil
 		}
 		changed := g.changed
 		g.mu.Unlock()
@@ -301,6 +287,100 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 		case <-time.After(time.Second): // Observe an external SetMaxOpenConns change.
 		}
 		g.mu.Lock()
+	}
+}
+
+// An intake writer can hand off the organization before its committed
+// callbacks finish. Those callbacks may still use SQL, so their credit stays
+// charged until the caller returns. The gate mutex protects both lifetimes.
+type inboundContinuationPermit struct {
+	gate                 *inboundContinuationAdmission
+	organization         string
+	callbackOrganization string
+	weight               int
+	overlapsCallbacks    bool
+}
+
+func inboundContinuationRelease(permit *inboundContinuationPermit, err error) (func(), error) {
+	if err != nil {
+		return nil, err
+	}
+	return permit.release, nil
+}
+
+// Attach the handoff after the business code has registered its callbacks.
+// A committed replay with nothing to publish can release its writer even
+// while this organization's preceding mirror is still running.
+func (p *inboundContinuationPermit) prepareIntakeCallbacks(scoped *App) {
+	if p.gate == nil {
+		return
+	}
+	ordered := len(scoped.afterCommit) != 0
+	scoped.afterCommit = append([]func(){func() { p.finishIntakeWrite(ordered) }}, scoped.afterCommit...)
+}
+
+// The first link assigns the inbox ingestion position, so callbacks must
+// start in commit order. At most one following writer can wait here. Its SQL
+// transaction has finished and holds no connection or database lock.
+func (p *inboundContinuationPermit) finishIntakeWrite(ordered bool) {
+	g := p.gate
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	for ordered && p.organization != "" && g.intakeCallbacks[p.organization] {
+		changed := g.changed
+		g.mu.Unlock()
+		<-changed
+		g.mu.Lock()
+	}
+	if ordered && p.overlapsCallbacks {
+		// This intake already ran alongside the prior mirror. Keep its writer
+		// through its own callbacks and reload, then return to the normal
+		// scheduler. A stream of arrivals cannot extend the exception.
+		return
+	}
+	if p.organization != "" {
+		if ordered {
+			if g.intakeCallbacks == nil {
+				g.intakeCallbacks = make(map[string]bool)
+			}
+			g.intakeCallbacks[p.organization] = true
+			p.callbackOrganization = p.organization
+		}
+		p.leaveOrganizationLocked()
+		g.refreshPhasesLocked()
+		g.notifyLocked()
+	}
+}
+
+func (p *inboundContinuationPermit) release() {
+	if p.gate == nil {
+		return
+	}
+	p.gate.mu.Lock()
+	defer p.gate.mu.Unlock()
+	if p.weight != 0 {
+		p.leaveOrganizationLocked()
+		if p.callbackOrganization != "" {
+			delete(p.gate.intakeCallbacks, p.callbackOrganization)
+		}
+		p.gate.used -= p.weight
+		p.weight = 0
+		p.gate.refreshPhasesLocked()
+		p.gate.notifyLocked()
+	}
+}
+
+func (p *inboundContinuationPermit) leaveOrganizationLocked() {
+	if p.organization != "" {
+		phase := p.gate.phases[p.organization]
+		phase.active--
+		if phase.active == 0 {
+			phase.activeMode = inboundContinuationUnscoped
+		}
+		p.organization = ""
 	}
 }
 
@@ -415,6 +495,12 @@ func (g *inboundContinuationAdmission) eligibleLocked(waiter *inboundContinuatio
 		return true
 	}
 	phase := g.phases[waiter.organization]
+	if g.intakeCallbacks[waiter.organization] {
+		// Recovery, model work and apply retain the original writer fence
+		// until the message has its inbox link. Only another pre-ACK intake
+		// can do durable work in parallel with that post-commit projection.
+		return waiter.intake && phase != nil && phase.active == 0
+	}
 	if phase == nil || (phase.active != 0 && (phase.activeMode != waiter.mode || waiter.mode == inboundContinuationWriter)) {
 		return false
 	}
