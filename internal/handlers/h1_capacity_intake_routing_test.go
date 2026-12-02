@@ -3,12 +3,157 @@ package handlers
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shridarpatil/whatomate/internal/models"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestH1IntakeCohort_WriterEndsAtCommitWhileMirrorKeepsCredit(t *testing.T) {
+	for _, route := range []string{"classic", "coexistence"} {
+		t.Run(route, func(t *testing.T) {
+			app, shared, _, account := h1IngressFixture(t, route == "coexistence")
+			phone := coexistenceAdmissionTestPhone()
+			newMessage := func(text string) IncomingTextMessage {
+				return inboundContinuationTextMessage(t, "wamid.h1-overlap-"+uuid.NewString(), phone, text)
+			}
+			type result struct {
+				work      *persistedIncomingMessage
+				duplicate bool
+				err       error
+			}
+			persist := func(m IncomingTextMessage) (r result) {
+				if route == "classic" {
+					r.work, r.duplicate, r.err = app.persistIncomingMessageBeforeAck(account.PhoneID, m, "Synthetic")
+				} else {
+					r.work, r.duplicate, r.err = app.persistAuthenticatedIncomingMessageBeforeAck(account.PhoneID, m, "Synthetic", strings.Repeat("a", 64))
+				}
+				return
+			}
+			replay := newMessage("already stored")
+			seed := persist(replay)
+			require.NoError(t, seed.err)
+			require.NotNil(t, seed.work)
+			if route == "classic" {
+				removed := shared.Where("organization_id = ? AND id = ?", account.OrganizationID, seed.work.Persisted.ID).Delete(&models.Message{})
+				require.NoError(t, removed.Error)
+				require.EqualValues(t, 1, removed.RowsAffected)
+			} else {
+				h1RecoveryOnlyFixtureOrganization(t, &h1CapacityLegacyFixture{app: app, works: []*persistedIncomingMessage{seed.work}})
+			}
+			first, third := newMessage("first projection"), newMessage("third projection")
+			load := func(wamid string) (models.Message, error) {
+				var m models.Message
+				err := shared.Where("organization_id = ? AND whats_app_message_id = ?", account.OrganizationID, wamid).First(&m).Error
+				return m, err
+			}
+			started, resume := make(chan struct{}), make(chan struct{})
+			var entered atomic.Bool
+			var once sync.Once
+			releaseMirror := func() { once.Do(func() { close(resume) }) }
+			callback := "h1:committed-mirror:" + uuid.NewString()
+			require.NoError(t, app.DB.Callback().Row().Before("gorm:row").Register(callback, func(tx *gorm.DB) {
+				// The mirror verifies the legacy account before locking its
+				// projection. Pause here so the next intake can use PostgreSQL.
+				if entered.Load() || tx.Statement.Table != "whatsapp_accounts" || len(tx.Statement.Selects) != 1 ||
+					tx.Statement.Selects[0] != "id, organization_id, name, status, phone_id, business_id" {
+					return
+				}
+				if _, err := load(first.ID); err == nil && entered.CompareAndSwap(false, true) {
+					close(started)
+					<-resume
+				}
+			}))
+			var jobs sync.WaitGroup
+			background := func(f func()) { jobs.Add(1); go func() { defer jobs.Done(); f() }() }
+			start := func(m IncomingTextMessage) <-chan result {
+				done := make(chan result, 1)
+				background(func() { done <- persist(m) })
+				return done
+			}
+			wait := func(done <-chan result) result {
+				t.Helper()
+				select {
+				case r := <-done:
+					return r
+				case <-time.After(10 * time.Second):
+					t.Fatal("intake did not return")
+					return result{}
+				}
+			}
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(func() {
+				cancel()
+				releaseMirror()
+				jobs.Wait()
+				_ = app.DB.Callback().Row().Remove(callback)
+			})
+			firstResult := start(first)
+			select {
+			case <-started:
+			case r := <-firstResult:
+				t.Fatalf("missing committed mirror: %v", r.err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("mirror did not start")
+			}
+			storedFirst, err := load(first.ID)
+			require.NoError(t, err)
+			require.Nil(t, storedFirst.InboxConversationID)
+			before := loadInboundContinuationJob(t, &App{DB: shared}, account.OrganizationID, storedFirst.ID)
+			processor := NewInboundContinuationProcessor(app, time.Second)
+			recovery := make(chan error, 1)
+			background(func() {
+				if route == "classic" {
+					recovery <- processor.ProcessMessage(ctx, account.OrganizationID, storedFirst.ID)
+				} else {
+					recovery <- processor.RunOnce(ctx)
+				}
+			})
+			g := &app.continuationAdmission
+			h1CapacityWaitQueue(t, g, 1, 1)
+			noOp := wait(start(replay))
+			require.NoError(t, noOp.err)
+			require.True(t, noOp.duplicate)
+			require.Nil(t, noOp.work)
+			thirdResult := start(third)
+			require.Eventually(t, func() bool { m, err := load(third.ID); return err == nil && m.InboxConversationID == nil }, 5*time.Second, time.Millisecond,
+				"following intake must commit while the first mirror is paused")
+			h1CapacityWaitQueue(t, g, 2, 1)
+			require.Equal(t, before, loadInboundContinuationJob(t, &App{DB: shared}, account.OrganizationID, storedFirst.ID))
+			cancel()
+			select {
+			case err := <-recovery:
+				require.ErrorIs(t, err, context.Canceled)
+			case <-time.After(5 * time.Second):
+				t.Fatal("queued recovery did not cancel")
+			}
+			releaseMirror()
+			for _, done := range []<-chan result{firstResult, thirdResult} {
+				r := wait(done)
+				require.NoError(t, r.err)
+				require.NotNil(t, r.work)
+				require.False(t, r.duplicate)
+			}
+			storedFirst, err = load(first.ID)
+			require.NoError(t, err)
+			storedThird, err := load(third.ID)
+			require.NoError(t, err)
+			require.NotNil(t, storedFirst.InboxConversationID)
+			require.Equal(t, storedFirst.InboxConversationID, storedThird.InboxConversationID)
+			var conversation models.InboxConversation
+			require.NoError(t, shared.First(&conversation, "id = ?", *storedFirst.InboxConversationID).Error)
+			require.Equal(t, "third projection", conversation.LastMessagePreview)
+			require.NotNil(t, conversation.LastMessageAt)
+			require.True(t, conversation.LastMessageAt.Equal(storedThird.EffectiveIngestedAt()))
+			h1OrgEmpty(t, g)
+		})
+	}
+}
 
 func TestH1IntakeCohort_RealIngressUsesIntakeAfterDiscoveryAndKeepsPreparationOrdinary(t *testing.T) {
 	for _, route := range []string{"classic", "coexistence"} {

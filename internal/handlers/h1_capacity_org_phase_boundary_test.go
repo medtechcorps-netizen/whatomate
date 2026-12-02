@@ -215,7 +215,7 @@ func TestH1OrgPhase_DiscoveryQueryAndWriterQueueShareOriginalDeadline(t *testing
 	require.NoError(t, tx.Exec("LOCK TABLE whatsapp_accounts IN ACCESS EXCLUSIVE MODE").Error)
 	type result struct {
 		organization uuid.UUID
-		release      func()
+		release      *inboundContinuationPermit
 		err          error
 	}
 	done, joined := make(chan result, 1), make(chan struct{})
@@ -231,7 +231,7 @@ func TestH1OrgPhase_DiscoveryQueryAndWriterQueueShareOriginalDeadline(t *testing
 		select {
 		case pending := <-done:
 			if pending.release != nil {
-				pending.release()
+				pending.release.release()
 			}
 		default:
 		}
@@ -267,7 +267,7 @@ func TestH1OrgPhase_DiscoveryQueryAndWriterQueueShareOriginalDeadline(t *testing
 	select {
 	case got := <-done:
 		if got.release != nil {
-			got.release()
+			got.release.release()
 		}
 		require.ErrorIs(t, got.err, context.DeadlineExceeded)
 		require.Equal(t, uuid.Nil, got.organization)
