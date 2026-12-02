@@ -3,12 +3,99 @@ package handlers
 import (
 	"context"
 	"strings"
+	"sync"
+	"sync/atomic"
 	"testing"
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/shridarpatil/whatomate/internal/models"
 	"github.com/stretchr/testify/require"
+	"gorm.io/gorm"
 )
+
+func TestH1IntakeCohort_WriterEndsAtCommitWhileMirrorKeepsCredit(t *testing.T) {
+	for _, route := range []string{"classic", "coexistence"} {
+		t.Run(route, func(t *testing.T) {
+			app, shared, pool, account := h1IngressFixture(t, route == "coexistence")
+			before := h1IngressCounts(t, shared, account.OrganizationID)
+			message := inboundContinuationTextMessage(t, "wamid.mirror-"+uuid.NewString(), coexistenceAdmissionTestPhone(), "Synthetic mirror")
+			started, resume := make(chan struct{}), make(chan struct{})
+			var entered atomic.Bool
+			var unpause sync.Once
+			releaseMirror := func() { unpause.Do(func() { close(resume) }) }
+			callback := "test:hold-committed-mirror:" + uuid.NewString()
+			require.NoError(t, app.DB.Callback().Query().Before("gorm:query").Register(callback, func(tx *gorm.DB) {
+				// A newly stored message is linked to its inbox conversation by
+				// the committed mirror, which locks this row before the message.
+				if _, ok := tx.Statement.Dest.(*models.InboxConversation); !ok {
+					return
+				}
+				if _, locking := tx.Statement.Clauses["FOR"]; !locking || entered.Load() {
+					return
+				}
+				var committed int64
+				if err := shared.Model(&models.Message{}).
+					Where("organization_id = ? AND whats_app_message_id = ?", account.OrganizationID, message.ID).
+					Count(&committed).Error; err != nil {
+					t.Errorf("read committed test message: %v", err)
+					return
+				}
+				if committed == 1 && entered.CompareAndSwap(false, true) {
+					close(started)
+					<-resume
+				}
+			}))
+			org := account.OrganizationID.String()
+			done, joined := make(chan error, 1), make(chan struct{})
+			t.Cleanup(func() {
+				releaseMirror()
+				select {
+				case <-joined:
+				case <-time.After(10 * time.Second):
+					t.Error("ingress did not return")
+				}
+				_ = app.DB.Callback().Query().Remove(callback)
+			})
+			go func() {
+				defer close(joined)
+				var err error
+				if route == "classic" {
+					_, _, err = app.persistIncomingMessageBeforeAck(account.PhoneID, message, "Synthetic mirror")
+				} else {
+					_, _, err = app.persistAuthenticatedIncomingMessageBeforeAck(account.PhoneID, message, "Synthetic mirror", strings.Repeat("a", 64))
+				}
+				done <- err
+			}()
+			select {
+			case <-started:
+			case err := <-done:
+				t.Fatalf("ingress returned before the committed mirror: %v", err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("committed mirror did not start")
+			}
+			require.Equal(t, before["messages"]+1, h1IngressCounts(t, shared, account.OrganizationID)["messages"])
+			g := &app.continuationAdmission
+			h1CapacityWaitQueue(t, g, 1, 0)
+			ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+			defer cancel()
+			release, err := g.acquireScoped(ctx, nil, 1, inboundContinuationFreshPriority, func() int { return pool.Stats().MaxOpenConnections }, org, inboundContinuationWriter)
+			require.NoError(t, err, "a committed mirror must not own the next writer turn")
+			defer release()
+			h1CapacityWaitQueue(t, g, 2, 0)
+			releaseMirror()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-time.After(10 * time.Second):
+				t.Fatal("ingress did not return after the mirror resumed")
+			}
+			h1OrgAssertActive(t, app, account.OrganizationID, inboundContinuationWriter, 1, 1)
+			release()
+			h1OrgEmpty(t, g)
+		})
+	}
+}
 
 func TestH1IntakeCohort_RealIngressUsesIntakeAfterDiscoveryAndKeepsPreparationOrdinary(t *testing.T) {
 	for _, route := range []string{"classic", "coexistence"} {

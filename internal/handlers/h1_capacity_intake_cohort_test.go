@@ -17,7 +17,7 @@ func h1IntakeAsync(t *testing.T, g *inboundContinuationAdmission, ctx context.Co
 	done := make(chan h1CapacityAdmissionResult, 1)
 	go func() {
 		defer close(joined)
-		release, err := g.acquireIntake(ctx, stop, maximum, organization)
+		release, err := inboundContinuationRelease(g.acquireIntake(ctx, stop, maximum, organization))
 		done <- h1CapacityAdmissionResult{release: release, err: err}
 	}()
 	t.Cleanup(func() {
@@ -368,7 +368,7 @@ func TestH1IntakeCohort_InvalidIntakeFailsBeforeOwnership(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var g inboundContinuationAdmission
-			var release func()
+			var release *inboundContinuationPermit
 			var err error
 			maximum := func() int { return 10 }
 			if tc.name == "empty-organization" {
@@ -377,11 +377,63 @@ func TestH1IntakeCohort_InvalidIntakeFailsBeforeOwnership(t *testing.T) {
 				release, err = g.acquireScopedClass(context.Background(), nil, tc.weight, tc.priority, maximum, tc.organization, tc.mode, true)
 			}
 			if release != nil {
-				t.Cleanup(release)
+				t.Cleanup(release.release)
 			}
 			require.Error(t, err)
 			require.Nil(t, release)
 			h1OrgEmpty(t, &g)
 		})
 	}
+}
+
+func TestH1IntakeCohort_CommittedCallbacksStayOrderedAndCharged(t *testing.T) {
+	var g inboundContinuationAdmission
+	maximum := func() int { return 20 }
+	take := func(org string) *inboundContinuationPermit {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		permit, err := g.acquireIntake(ctx, nil, maximum, org)
+		require.NoError(t, err)
+		t.Cleanup(permit.release)
+		return permit
+	}
+	first := take("tenant")
+	first.beginIntakeCallbacks()
+	second := take("tenant")
+	started, admitted := make(chan struct{}), make(chan struct{})
+	go func() {
+		close(started)
+		second.beginIntakeCallbacks()
+		close(admitted)
+	}()
+	<-started
+	third := h1IntakeAsync(t, &g, context.Background(), nil, maximum, "tenant")
+	h1CapacityWaitQueue(t, &g, 2, 1)
+	select {
+	case <-admitted:
+		t.Fatal("a later callback overtook its predecessor")
+	default:
+	}
+	other := take("another tenant")
+	other.beginIntakeCallbacks()
+	other.release()
+	first.release()
+	first.release()
+	select {
+	case <-admitted:
+	case <-time.After(time.Second):
+		t.Fatal("later callback did not start after its predecessor returned")
+	}
+	thirdRelease := h1OrgGrant(t, third)
+	h1CapacityWaitQueue(t, &g, 2, 0)
+	// A rollback never calls beginIntakeCallbacks. Its final release must
+	// leave the earlier callback's charged credit and turn intact.
+	thirdRelease()
+	second.beginIntakeCallbacks()
+	h1CapacityWaitQueue(t, &g, 1, 0)
+	second.release()
+	h1OrgEmpty(t, &g)
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	require.Empty(t, g.intakeCallbacks)
 }

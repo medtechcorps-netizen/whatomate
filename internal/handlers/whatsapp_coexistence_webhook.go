@@ -1347,13 +1347,14 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 
 	// Release bounded, globally accounted tenant discovery before waiting for
 	// the atomic writer+credit grant. Revalidate the account in the tenant below.
-	organizationID, release, admissionErr := a.acquireIncomingMessageOrganization(phoneNumberID)
+	organizationID, permit, admissionErr := a.acquireIncomingMessageOrganization(phoneNumberID)
 	if admissionErr != nil {
 		return nil, false, admissionErr
 	}
-	defer release()
+	defer permit.release()
 
 	err = a.WithCommittedTenantApp(organizationID, func(scoped *App) error {
+		scoped.afterTenantCommit(permit.beginIntakeCallbacks)
 		if lockErr := database.LockWhatsAppWAMIDScopes(scoped.DB, organizationID, message.ID); lockErr != nil {
 			return fmt.Errorf("lock authenticated incoming WhatsApp message admission: %w", lockErr)
 		}
