@@ -322,6 +322,38 @@ func (a *App) hasWhatsAppAdmissionWinner(organizationID uuid.UUID, wamid string)
 	return owners == 1, nil
 }
 
+// Delivery and echo admission only need the kind of owner, its ID and whether
+// a previous Message was deleted. Both stores use the same predicates as the
+// full receipt lookup, including historical rows and trimmed provider IDs.
+type whatsAppAdmissionOwner struct {
+	Kind    whatsAppAdmissionWinnerKind
+	ID      uuid.UUID
+	Deleted bool
+}
+
+func (a *App) lookupWhatsAppAdmissionOwner(organizationID uuid.UUID, wamid string) (whatsAppAdmissionOwner, error) {
+	messages, reviews, err := a.whatsAppAdmissionOwnerQueries(organizationID, wamid)
+	if err != nil {
+		return whatsAppAdmissionOwner{}, err
+	}
+	var owners []whatsAppAdmissionOwner
+	err = a.DB.Session(&gorm.Session{}).Raw(`(?) UNION ALL (?) LIMIT 2`,
+		messages.Select("id, deleted_at IS NOT NULL AS deleted, ?::text AS kind", whatsAppAdmissionWinnerMessage),
+		reviews.Select("id, FALSE AS deleted, ?::text AS kind", whatsAppAdmissionWinnerReview),
+	).Find(&owners).Error
+	if err != nil {
+		return whatsAppAdmissionOwner{}, fmt.Errorf("lookup WhatsApp admission owners: %w", err)
+	}
+	switch len(owners) {
+	case 0:
+		return whatsAppAdmissionOwner{}, nil
+	case 1:
+		return owners[0], nil
+	default:
+		return whatsAppAdmissionOwner{}, errors.New(ambiguousWhatsAppAdmissionMessage)
+	}
+}
+
 // Every caller owns the common organization policy row until commit so no
 // competing owner can appear between this full-row lookup and the chosen insert.
 func (a *App) lookupWhatsAppAdmissionWinner(
@@ -2351,7 +2383,7 @@ func (a *App) persistCoexistenceMessage(
 		return nil, false, err
 	}
 	identity = coexistenceMessageContactIdentity(message, direction, identity, nil)
-	winner, err := a.lookupWhatsAppAdmissionWinner(account.OrganizationID, wamid)
+	winner, err := a.lookupWhatsAppAdmissionOwner(account.OrganizationID, wamid)
 	if err != nil {
 		return nil, false, err
 	}
@@ -2360,7 +2392,7 @@ func (a *App) persistCoexistenceMessage(
 		// promote staged content into a Message or manufacture a Contact.
 		return nil, false, nil
 	}
-	if winner.Kind == whatsAppAdmissionWinnerMessage && winner.Message != nil && winner.Message.DeletedAt.Valid {
+	if winner.Kind == whatsAppAdmissionWinnerMessage && winner.Deleted {
 		// A soft-deleted first owner remains a successful immutable replay. Do
 		// not resolve, revive, enrich, mirror, or merge any details into it.
 		return nil, false, nil
@@ -2513,9 +2545,9 @@ func (a *App) persistCoexistenceMessage(
 		}
 		return &existing, false, nil
 	}
-	if winner, err := a.lookupWhatsAppAdmissionWinner(account.OrganizationID, wamid); err != nil {
+	if winner, err := a.lookupWhatsAppAdmissionOwner(account.OrganizationID, wamid); err != nil {
 		return nil, false, err
-	} else if winner.Kind != whatsAppAdmissionWinnerMessage || winner.Message == nil || winner.Message.ID != messageRow.ID {
+	} else if winner.Kind != whatsAppAdmissionWinnerMessage || winner.ID != messageRow.ID {
 		return nil, false, errors.New("coexistence Message lost cross-store admission")
 	}
 	if err := a.ensureProvenCoexistenceMediaJob(account, &messageRow); err != nil {

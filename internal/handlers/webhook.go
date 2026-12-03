@@ -661,11 +661,7 @@ func (a *App) WebhookHandler(r *fastglue.Request) error {
 						"",
 					)
 				}
-				if duplicate {
-					a.startPersistedIncomingMessageContinuation(work)
-					continue
-				}
-				a.startPersistedIncomingMessageContinuation(work)
+				a.startPersistedIncomingMessageContinuation(work, duplicate)
 			}
 
 			// Process status updates. Each status commits in its own transaction
@@ -820,10 +816,24 @@ func (a *App) startSpecializedIncomingMessage(
 	}()
 }
 
+// A blocked continuation cannot publish its normal message event. Once a new
+// text is committed and linked, clients can refetch it through their own Inbox
+// permissions. The refresh carries no conversation, sender or message content.
+func (a *App) notifyReceivedTextWithoutToken(work *persistedIncomingMessage, duplicate bool) {
+	if duplicate || work == nil || work.Message.Type != "text" || work.Persisted.MessageType != models.MessageTypeText ||
+		work.Persisted.InboxConversationID == nil || work.Persisted.Metadata[coexistenceMediaRevokedMetadataKey] == true {
+		return
+	}
+	account := work.Account
+	if err := a.prepareWhatsAppAccountForRuntime(&account); err != nil {
+		a.publishRealtimeEvent(queue.RealtimeEvent{OrganizationID: work.OrganizationID, Kind: queue.RealtimeEventMessageCreated}, nil)
+	}
+}
+
 // startPersistedIncomingMessageContinuation launches only after the synchronous
 // persistence helper has committed. It re-enters tenant scope from the root
 // pool, is tracked for graceful shutdown, and contains all media/provider work.
-func (a *App) startPersistedIncomingMessageContinuation(work *persistedIncomingMessage) {
+func (a *App) startPersistedIncomingMessageContinuation(work *persistedIncomingMessage, duplicate bool) {
 	if work == nil {
 		return
 	}
@@ -843,6 +853,7 @@ func (a *App) startPersistedIncomingMessageContinuation(work *persistedIncomingM
 			}
 		}()
 
+		root.notifyReceivedTextWithoutToken(work, duplicate)
 		ctx, cancel := context.WithTimeout(context.Background(), 2*time.Minute)
 		defer cancel()
 		processor := NewInboundContinuationProcessor(
@@ -1928,7 +1939,7 @@ func (a *App) verifyMetaWebhookPayload(body, signature []byte, payload *WebhookP
 			if phoneNumberID != "" && !lifecycleChange {
 				verified, checked := verifiedPhoneIDs[phoneNumberID]
 				if !checked {
-					account, err := a.getWhatsAppAccountCached(phoneNumberID)
+					account, err := a.whatsAppWebhookAccount(phoneNumberID)
 					if err == nil {
 						_, effectiveSecret, _, resolveErr := a.resolveEffectiveMetaAppCreds(account)
 						verified = resolveErr == nil &&

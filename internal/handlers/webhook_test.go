@@ -4995,7 +4995,7 @@ func TestWhatsAppMessageIdentityIncomingHydrationRejectsEditedMediaType(t *testi
 		return scoped.persistCoexistenceEdit(account, edit, nil, models.DirectionIncoming, models.MessageStatusReceived, "history", false)
 	}))
 
-	err := app.hydratePersistedIncomingMedia(context.Background(), work, account)
+	err := app.hydratePersistedIncomingMedia(context.Background(), work, account, nil)
 	require.Error(t, err, "the queued image cannot hydrate a message subsequently edited to text")
 	assert.Zero(t, provider.metadataCalls.Load())
 	assert.Zero(t, provider.downloadCalls.Load())
@@ -5022,7 +5022,7 @@ func TestWhatsAppMessageIdentityIncomingHydrationDiscardsStaleUpload(t *testing.
 			messageID, wamid, phone := work.Persisted.ID, work.Message.ID, work.Contact.PhoneNumber
 			result := make(chan error, 1)
 			go func() {
-				result <- app.hydratePersistedIncomingMedia(ctx, work, account)
+				result <- app.hydratePersistedIncomingMedia(ctx, work, account, nil)
 			}()
 			select {
 			case <-store.putStarted:
@@ -6122,4 +6122,117 @@ func TestWebhookHandler_NonSMBBSUIDOnlySendersGetOwnContacts(t *testing.T) {
 	}
 	assert.Equal(t, first.ID, byWAMID["wamid.classic.first-"+uid])
 	assert.Equal(t, second.ID, byWAMID["wamid.classic.second-"+uid])
+}
+
+func TestWebhookTextWithExpiredOutboundTokenCommitsAndRefreshesInbox(t *testing.T) {
+	for _, mode := range []string{"classic", "coexistence"} {
+		t.Run(mode, func(t *testing.T) {
+			app := webhookTestApp(t)
+			t.Cleanup(app.WaitForBackgroundTasks)
+			h1EnsureWhatsAppResolver(t, app.DB)
+			app.Config.Database.RLSEnabled = true
+			wamid := "wamid.expired-" + uuid.NewString()
+			phone := coexistenceAdmissionTestPhone()
+			var account models.WhatsAppAccount
+			var body []byte
+			if mode == "coexistence" {
+				account = createCoexistenceAdmissionWebhookAccount(t, app)
+				body = coexistenceAdmissionInboundBody(account, wamid, phone, "US."+uuid.NewString(), "Synthetic text")
+			} else {
+				account = orphanStatusTestAccount(t, app, false)
+				body = signedWhatsAppIdentityMessageBody(t, &account, inboundContinuationTextMessage(t, wamid, phone, "Synthetic text"))
+			}
+			require.NoError(t, app.DB.Model(&account).Update("access_token_expires_at", time.Now().UTC().Add(-time.Hour)).Error)
+
+			var providerCalls atomic.Int32
+			provider := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+				providerCalls.Add(1)
+				w.WriteHeader(http.StatusServiceUnavailable)
+			}))
+			t.Cleanup(provider.Close)
+			app.WhatsApp = whatsapp.NewWithBaseURL(app.Log, provider.URL)
+			hub := websocket.NewHub(app.Log)
+			go hub.Run()
+			app.WSHub = hub
+			client := websocket.NewClient(hub, nil, uuid.New(), account.OrganizationID)
+			hub.Register(client)
+			require.Eventually(t, func() bool { return hub.GetClientCount() == 1 }, 2*time.Second, 5*time.Millisecond)
+
+			for i := 0; i < 2; i++ {
+				require.Equal(t, http.StatusOK, signedWebhookStatusCode(t, app, body))
+				app.WaitForBackgroundTasks()
+			}
+			var stored []models.Message
+			require.NoError(t, app.DB.Where("organization_id = ? AND whats_app_message_id = ?", account.OrganizationID, wamid).Find(&stored).Error)
+			require.Len(t, stored, 1)
+			assert.Equal(t, "Synthetic text", stored[0].Content)
+			assert.Equal(t, models.MessageStatusReceived, stored[0].Status)
+			require.NotNil(t, stored[0].InboxConversationID)
+			job := loadInboundContinuationJob(t, app, account.OrganizationID, stored[0].ID)
+			assert.Equal(t, models.ScheduledJobStatusPending, job.Status)
+			assert.Contains(t, job.LastError, "expired")
+			assert.Zero(t, providerCalls.Load())
+
+			// Ignore other fixture notifications. A replay cannot generate a second
+			// receive-only refresh or the ordinary content-bearing message event.
+			hub.BroadcastToOrg(account.OrganizationID, websocket.WSMessage{Type: "end-of-webhook-test"})
+			hints := 0
+			for {
+				event := receiveInboundContinuationLocalEnvelope(t, client.SendChan())
+				if event.Type == "end-of-webhook-test" {
+					break
+				}
+				require.NotEqual(t, websocket.TypeNewMessage, event.Type)
+				if event.Type == websocket.TypeRealtimeSync && event.Payload["kind"] == "message_created" {
+					hints++
+					assert.Equal(t, account.OrganizationID.String(), event.Payload["organization_id"])
+					assert.NotContains(t, event.Payload, "message_id")
+					assert.NotContains(t, event.Payload, "contact_id")
+					assert.NotContains(t, event.Payload, "content")
+				}
+			}
+			assert.Equal(t, 1, hints)
+		})
+	}
+}
+
+func TestReceiveOnlyTextRefreshRequiresNewLinkedTextAndBlockedToken(t *testing.T) {
+	expired := time.Now().UTC().Add(-time.Hour)
+	for _, tc := range []struct {
+		name      string
+		mutate    func(*persistedIncomingMessage)
+		duplicate bool
+		refresh   bool
+	}{
+		{name: "missing bearer", refresh: true},
+		{name: "expired bearer", refresh: true, mutate: func(w *persistedIncomingMessage) {
+			w.Account.AccessToken, w.Account.AccessTokenExpiresAt = "synthetic", &expired
+		}},
+		{name: "undecryptable bearer", refresh: true, mutate: func(w *persistedIncomingMessage) { w.Account.AccessToken = "enc:invalid" }},
+		{name: "usable bearer", mutate: func(w *persistedIncomingMessage) { w.Account.AccessToken = "synthetic" }},
+		{name: "duplicate", duplicate: true},
+		{name: "unlinked", mutate: func(w *persistedIncomingMessage) { w.Persisted.InboxConversationID = nil }},
+		{name: "media", mutate: func(w *persistedIncomingMessage) { w.Message.Type = "image" }},
+		{name: "stored media", mutate: func(w *persistedIncomingMessage) { w.Persisted.MessageType = models.MessageTypeImage }},
+		{name: "revoked", mutate: func(w *persistedIncomingMessage) { w.Persisted.Metadata[coexistenceMediaRevokedMetadataKey] = true }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			app := &App{afterCommitScoped: true}
+			linked := uuid.New()
+			work := &persistedIncomingMessage{
+				OrganizationID: uuid.New(),
+				Message:        IncomingTextMessage{Type: "text"},
+				Persisted:      models.Message{MessageType: models.MessageTypeText, InboxConversationID: &linked, Metadata: models.JSONB{}},
+			}
+			if tc.mutate != nil {
+				tc.mutate(work)
+			}
+			app.notifyReceivedTextWithoutToken(work, tc.duplicate)
+			if tc.refresh {
+				require.Len(t, app.takeAfterCommit(), 1)
+			} else {
+				require.Empty(t, app.takeAfterCommit())
+			}
+		})
+	}
 }

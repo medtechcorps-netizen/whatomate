@@ -246,7 +246,7 @@ func getMimeTypeFromExtension(ext string) string {
 // DownloadAndSaveMedia downloads media from Meta and saves it to the configured
 // tenant media store. It returns the object key or legacy local relative path.
 func (a *App) DownloadAndSaveMedia(ctx context.Context, orgID uuid.UUID, mediaID string, mimeType string, account *whatsapp.Account) (string, error) {
-	return a.downloadAndSaveMedia(ctx, orgID, mediaID, mimeType, account, uuid.NewString())
+	return a.downloadAndSaveMedia(ctx, orgID, mediaID, mimeType, account, uuid.NewString(), nil)
 }
 
 // downloadAndSaveCoexistenceMedia uses a stable object name for every
@@ -417,6 +417,7 @@ func (a *App) downloadAndSaveMedia(
 	mimeType string,
 	account *whatsapp.Account,
 	filenameStem string,
+	writer *inboundContinuationPermit,
 ) (string, error) {
 	if account == nil {
 		return "", errors.New("WhatsApp media account is required")
@@ -426,16 +427,19 @@ func (a *App) downloadAndSaveMedia(
 		return "", errors.New("media storage filename is required")
 	}
 	client := a.whatsAppClient()
-	// Get the media URL from Meta
-	mediaURL, err := client.GetMediaURL(ctx, mediaID, account)
+	data, err := writer.fetchMedia(ctx, orgID.String(), func() ([]byte, error) {
+		mediaURL, err := client.GetMediaURL(ctx, mediaID, account)
+		if err != nil {
+			return nil, fmt.Errorf("failed to get media URL: %w", err)
+		}
+		data, err := client.DownloadMedia(ctx, mediaURL, account.AccessToken)
+		if err != nil {
+			return nil, fmt.Errorf("failed to download media: %w", err)
+		}
+		return data, nil
+	})
 	if err != nil {
-		return "", fmt.Errorf("failed to get media URL: %w", err)
-	}
-
-	// Download the media content
-	data, err := client.DownloadMedia(ctx, mediaURL, account.AccessToken)
-	if err != nil {
-		return "", fmt.Errorf("failed to download media: %w", err)
+		return "", err
 	}
 
 	// Determine file extension

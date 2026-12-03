@@ -23,6 +23,62 @@ import (
 
 const coexistenceAdmissionBusinessPhone = "15550783881"
 
+func TestWhatsAppAdmissionOwnerProjection(t *testing.T) {
+	id := uuid.New()
+	failure := errors.New("owner lookup failed")
+	message := whatsAppAdmissionOwner{Kind: whatsAppAdmissionWinnerMessage, ID: id}
+	tombstone := whatsAppAdmissionOwner{Kind: whatsAppAdmissionWinnerMessage, ID: id, Deleted: true}
+	review := whatsAppAdmissionOwner{Kind: whatsAppAdmissionWinnerReview, ID: uuid.New()}
+	for _, tc := range []struct {
+		name      string
+		rows      []whatsAppAdmissionOwner
+		queryErr  error
+		want      whatsAppAdmissionOwner
+		ambiguous bool
+	}{
+		{name: "missing"},
+		{name: "message", rows: []whatsAppAdmissionOwner{message}, want: message},
+		{name: "deleted message", rows: []whatsAppAdmissionOwner{tombstone}, want: tombstone},
+		{name: "review", rows: []whatsAppAdmissionOwner{review}, want: review},
+		{name: "two messages", rows: []whatsAppAdmissionOwner{message, tombstone}, ambiguous: true},
+		{name: "two reviews", rows: []whatsAppAdmissionOwner{review, review}, ambiguous: true},
+		{name: "both stores", rows: []whatsAppAdmissionOwner{message, review}, ambiguous: true},
+		{name: "query failed", queryErr: failure},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := dryRunPostgres(t)
+			org := uuid.New()
+			var calls int
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("project_admission_owner", func(tx *gorm.DB) {
+				result, ok := tx.Statement.Dest.(*[]whatsAppAdmissionOwner)
+				if !ok {
+					return
+				}
+				calls++
+				query := strings.Join(strings.Fields(tx.Statement.SQL.String()), " ")
+				assert.Contains(t, query, "UNION ALL")
+				assert.NotContains(t, query, "SELECT *")
+				assert.NotContains(t, query, "payload")
+				assert.Equal(t, []any{whatsAppAdmissionWinnerMessage, org, "padded", database.WhatsAppWAMIDOwnerMetadataJSON, 2,
+					whatsAppAdmissionWinnerReview, org, models.WhatsAppIdentityReviewInboundProtocol, models.WhatsAppIdentityReviewPendingEvent, "padded", 2}, tx.Statement.Vars)
+				*result = tc.rows
+				tx.AddError(tc.queryErr)
+			}))
+			owner, err := (&App{DB: db}).lookupWhatsAppAdmissionOwner(org, "  padded  ")
+			require.Equal(t, 1, calls)
+			switch {
+			case tc.queryErr != nil:
+				require.ErrorIs(t, err, tc.queryErr)
+			case tc.ambiguous:
+				require.EqualError(t, err, ambiguousWhatsAppAdmissionMessage)
+			default:
+				require.NoError(t, err)
+			}
+			assert.Equal(t, tc.want, owner)
+		})
+	}
+}
+
 func TestWhatsAppAdmissionOwnerCount(t *testing.T) {
 	org := uuid.New()
 	failure := errors.New("fixture query failed")

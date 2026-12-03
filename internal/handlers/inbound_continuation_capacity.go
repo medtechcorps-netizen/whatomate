@@ -201,7 +201,7 @@ func (a *App) acquireIncomingMessageOrganization(phoneID string) (uuid.UUID, *in
 	defer cancel()
 	releaseDiscovery, err := a.acquireInboundContinuationCapacity(ctx, nil, 1)
 	if err != nil {
-		return uuid.Nil, nil, fmt.Errorf("incoming message capacity admission: %w", err)
+		return uuid.Nil, nil, fmt.Errorf("incoming message capacity admission: tenant discovery credit: %w", err)
 	}
 	var organizationID uuid.UUID
 	err = func() error {
@@ -215,7 +215,7 @@ func (a *App) acquireIncomingMessageOrganization(phoneID string) (uuid.UUID, *in
 	}
 	release, err := a.acquireIncomingMessageIntake(ctx, organizationID.String())
 	if err != nil {
-		return uuid.Nil, nil, fmt.Errorf("incoming message capacity admission: %w", err)
+		return uuid.Nil, nil, fmt.Errorf("incoming message capacity admission: workspace writer and credit: %w", err)
 	}
 	return organizationID, release, nil
 }
@@ -226,7 +226,7 @@ func (a *App) acquireIncomingMessageOrganization(phoneID string) (uuid.UUID, *in
 // acquireWriter is called only between completed DB scopes, before either
 // operation that needs an organization UPDATE fence. It must release the reader
 // permit before waiting and retain writer ownership for the remaining preparation.
-func (a *App) prepareIncomingContinuation(ctx context.Context, work *persistedIncomingMessage, acquireWriter func() error) (*preparedIncomingContinuation, error) {
+func (a *App) prepareIncomingContinuation(ctx context.Context, work *persistedIncomingMessage, acquireWriter func() (*inboundContinuationPermit, error)) (*preparedIncomingContinuation, error) {
 	if acquireWriter == nil {
 		return nil, errors.New("inbound preparation requires an explicit writer transition")
 	}
@@ -241,12 +241,13 @@ func (a *App) prepareIncomingContinuation(ctx context.Context, work *persistedIn
 	}
 	account := &work.Account
 	if work.Extracted.Media != nil {
-		if err := acquireWriter(); err != nil {
+		writer, err := acquireWriter()
+		if err != nil {
 			return nil, err
 		}
-	}
-	if err := a.hydratePersistedIncomingMedia(ctx, work, account); err != nil {
-		return nil, err
+		if err := a.hydratePersistedIncomingMedia(ctx, work, account, writer); err != nil {
+			return nil, err
+		}
 	}
 	if work.Persisted.Metadata[coexistenceMediaRevokedMetadataKey] == true {
 		prepared.done = true
@@ -289,7 +290,10 @@ func (a *App) prepareIncomingContinuation(ctx context.Context, work *persistedIn
 	}
 	var err error
 	prepared.session, prepared.isNewSession, err = a.getOrCreatePreparedIncomingSessionWithWriter(account.OrganizationID,
-		prepared.contact.ID, account.Name, work.Message.From, settings.SessionTimeoutMins, acquireWriter)
+		prepared.contact.ID, account.Name, work.Message.From, settings.SessionTimeoutMins, func() error {
+			_, err := acquireWriter()
+			return err
+		})
 	if err != nil || prepared.session == nil {
 		if err == nil {
 			err = errors.New("chatbot session was not returned")
@@ -511,34 +515,37 @@ func (a *App) incomingWithinBusinessHours(hours models.JSONBArray) bool {
 // the operation yield and re-enter the ordinary perform queue. Writer fallbacks
 // always release reader ownership first; every route releases before apply.
 // Captured computations are never discarded merely because the caller expires.
-func (p *InboundContinuationProcessor) processPreparedIncoming(ctx, ownershipCtx context.Context, execution *App, work *persistedIncomingMessage, job *models.ScheduledJob, releasePreparation func(), preparationMode int) error {
+func (p *InboundContinuationProcessor) processPreparedIncoming(ctx, ownershipCtx context.Context, execution *App, work *persistedIncomingMessage, job *models.ScheduledJob, preparation *inboundContinuationPermit, preparationMode int) error {
 	initialWriter := preparationMode == inboundContinuationWriter
-	var releaseWriter func()
+	var writer *inboundContinuationPermit
 	releaseAllPreparation := func() {
-		releasePreparation()
-		if releaseWriter != nil {
-			releaseWriter()
+		preparation.release()
+		if writer != nil {
+			writer.release()
 		}
 	}
 	// processClaimed owns the original preparation release in either mode.
 	// Replacement writer ownership also unwinds on preparation errors and panics.
 	defer releaseAllPreparation()
-	acquireWriter := func() error {
-		if initialWriter || releaseWriter != nil {
-			return nil
+	acquireWriter := func() (*inboundContinuationPermit, error) {
+		if initialWriter {
+			return preparation, nil
 		}
-		releasePreparation()
+		if writer != nil {
+			return writer, nil
+		}
+		preparation.release()
 		var err error
-		releaseWriter, err = execution.acquireInboundContinuationPhase(
-			execution.markInboundContinuationContext(ctx), p.stopCh, 1,
-			work.OrganizationID.String(), inboundContinuationWriter)
-		return err
+		writerCtx := execution.markInboundContinuationContext(ctx)
+		writer, err = execution.acquireInboundContinuationPhaseClass(writerCtx, p.stopCh, 1,
+			execution.inboundContinuationPhasePriority(writerCtx, 1), work.OrganizationID.String(), inboundContinuationWriter, false)
+		return writer, err
 	}
 	prepared, prepareErr := execution.prepareIncomingContinuation(ctx, work, acquireWriter)
 	if prepareErr != nil {
 		return prepareErr
 	}
-	retainReader := preparationMode == inboundContinuationReader && prepared.legacyAI && releaseWriter == nil && execution.canRetainInboundPreparationForPerform()
+	retainReader := preparationMode == inboundContinuationReader && prepared.legacyAI && writer == nil && execution.canRetainInboundPreparationForPerform()
 	if !retainReader {
 		releaseAllPreparation()
 	}
@@ -548,7 +555,7 @@ func (p *InboundContinuationProcessor) processPreparedIncoming(ctx, ownershipCtx
 		// path. Retention is possible only for this still-owned reader permit.
 		performCtx := execution.markInboundContinuationContext(ctx)
 		phaseErr := func() error {
-			releasePerform := releasePreparation
+			releasePerform := preparation.release
 			if !retainReader {
 				var err error
 				releasePerform, err = execution.acquireInboundContinuationPhase(performCtx, p.stopCh, 1, work.OrganizationID.String(), inboundContinuationReader)

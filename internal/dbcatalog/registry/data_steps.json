@@ -1436,7 +1436,7 @@
       "pkg/whatsapp/types.go",
       "pkg/whatsapp/webhook.go"
     ],
-    "closure_sha256": "4750d32abdb864025c227481108d1d43cca26011ccd60f01a1404f611ca0cd50"
+    "closure_sha256": "3614dde69033ae041f29e6758d1498e7a3c0a637e1950e499e137a1410071e57"
   },
   {
     "id": "BackfillLegacyWhatsAppInbox",

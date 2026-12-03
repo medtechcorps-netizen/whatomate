@@ -293,6 +293,16 @@ type whatsAppAccountCache struct {
 // getWhatsAppAccountCached retrieves WhatsApp account by phone_id from cache or database.
 // Cached credentials are usable only after the same DB owner confirms live identity.
 func (a *App) getWhatsAppAccountCached(phoneID string) (*models.WhatsAppAccount, error) {
+	return a.lookupWhatsAppAccountByPhone(phoneID, false)
+}
+
+// whatsAppWebhookAccount reads the current receive identity and signing configuration.
+// It never returns an access token or uses cached account secrets for verification.
+func (a *App) whatsAppWebhookAccount(phoneID string) (*models.WhatsAppAccount, error) {
+	return a.lookupWhatsAppAccountByPhone(phoneID, true)
+}
+
+func (a *App) lookupWhatsAppAccountByPhone(phoneID string, receiveOnly bool) (*models.WhatsAppAccount, error) {
 	phoneID = strings.TrimSpace(phoneID)
 	if phoneID == "" {
 		return nil, gorm.ErrRecordNotFound
@@ -308,7 +318,7 @@ func (a *App) getWhatsAppAccountCached(phoneID string) (*models.WhatsAppAccount,
 				return gorm.ErrRecordNotFound
 			}
 			var scopedErr error
-			account, scopedErr = scoped.getWhatsAppAccountCached(phoneID)
+			account, scopedErr = scoped.lookupWhatsAppAccountByPhone(phoneID, receiveOnly)
 			return scopedErr
 		})
 		return account, err
@@ -333,6 +343,19 @@ func (a *App) getWhatsAppAccountCached(phoneID string) (*models.WhatsAppAccount,
 			query = query.Where("organization_id = ?", expectedOrg)
 		}
 		return query
+	}
+
+	if receiveOnly {
+		var accounts []models.WhatsAppAccount
+		if err := lookup().Select("id", "organization_id", "phone_id", "name", "app_id", "app_secret").
+			Limit(2).Find(&accounts).Error; err != nil {
+			return nil, err
+		}
+		if len(accounts) != 1 {
+			return nil, gorm.ErrRecordNotFound
+		}
+		accounts[0].PhoneID = phoneID
+		return &accounts[0], nil
 	}
 
 	ctx := context.Background()

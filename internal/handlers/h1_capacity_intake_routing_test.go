@@ -2,6 +2,10 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
+	"fmt"
+	"net/http"
+	"net/http/httptest"
 	"strings"
 	"sync"
 	"sync/atomic"
@@ -10,9 +14,106 @@ import (
 
 	"github.com/google/uuid"
 	"github.com/shridarpatil/whatomate/internal/models"
+	"github.com/shridarpatil/whatomate/pkg/whatsapp"
 	"github.com/stretchr/testify/require"
 	"gorm.io/gorm"
 )
+
+func TestH1MediaFetchRealContinuationAllowsCommittedIntake(t *testing.T) {
+	for _, route := range []string{"classic", "coexistence"} {
+		t.Run(route, func(t *testing.T) {
+			app, shared, _, account := h1IngressFixture(t, route == "coexistence")
+			require.NoError(t, shared.Model(&account).Update("api_version", "v21.0").Error)
+			require.NoError(t, shared.Create(&models.ChatbotSettings{
+				OrganizationID: account.OrganizationID, WhatsAppAccount: account.Name,
+				IsEnabled: true, SessionTimeoutMins: 30,
+			}).Error)
+			fetching, resume := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			releaseFetch := func() { once.Do(func() { close(resume) }) }
+			provider := &coexistenceMediaServer{token: account.AccessToken}
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/cdn/") {
+					close(fetching)
+					select {
+					case <-resume:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				provider.handler(w, r)
+			}))
+			defer server.Close()
+			app.WhatsApp = whatsapp.NewWithBaseURL(app.Log, server.URL)
+			provider.baseURL = server.URL
+			app.Config.Storage.Type = "s3"
+			store := newBlockingCoexistenceMediaStore()
+			app.ObjectStore = store
+			phone := coexistenceAdmissionTestPhone()
+			var photo IncomingTextMessage
+			require.NoError(t, json.Unmarshal([]byte(fmt.Sprintf(
+				`{"id":%q,"from":%q,"type":"image","image":{"id":"test-photo","mime_type":"image/jpeg"}}`,
+				"wamid.h1.media-"+uuid.NewString(), phone)), &photo))
+			persist := func(message IncomingTextMessage) *persistedIncomingMessage {
+				t.Helper()
+				work, duplicate, err := app.persistAuthenticatedIncomingMessageBeforeAck(account.PhoneID, message, "Synthetic", strings.Repeat("b", 64))
+				require.NoError(t, err)
+				require.False(t, duplicate)
+				require.NotNil(t, work)
+				return work
+			}
+			work := persist(photo)
+			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
+			defer cancel()
+			done := make(chan error, 1)
+			joined := make(chan struct{})
+			go func() {
+				defer close(joined)
+				done <- NewInboundContinuationProcessor(app, time.Second).ProcessMessage(ctx, account.OrganizationID, work.Persisted.ID)
+			}()
+			defer func() {
+				releaseFetch()
+				store.release()
+				cancel()
+				select {
+				case <-joined:
+				case <-time.After(10 * time.Second):
+					t.Error("media continuation did not finish")
+				}
+			}()
+			select {
+			case <-fetching:
+			case err := <-done:
+				t.Fatalf("continuation never reached the provider GET: %v", err)
+			case <-ctx.Done():
+				t.Fatal("media continuation did not reach its GET")
+			}
+			next := persist(inboundContinuationTextMessage(t, "wamid.h1.text-"+uuid.NewString(), phone, "next message"))
+			require.NotNil(t, next.Persisted.InboxConversationID)
+			require.Equal(t, models.ScheduledJobStatusPending,
+				loadInboundContinuationJob(t, &App{DB: shared}, account.OrganizationID, next.Persisted.ID).Status)
+			releaseFetch()
+			select {
+			case <-store.putStarted:
+			case <-ctx.Done():
+				t.Fatal("attachment did not reach storage")
+			}
+			store.release()
+			select {
+			case err := <-done:
+				require.NoError(t, err)
+			case <-ctx.Done():
+				t.Fatal("media continuation did not finish after storage")
+			}
+			var saved models.Message
+			require.NoError(t, shared.Where("organization_id = ? AND id = ?", account.OrganizationID, work.Persisted.ID).First(&saved).Error)
+			require.True(t, isTenantObjectKey(account.OrganizationID, saved.MediaURL))
+			require.EqualValues(t, 1, provider.metadataCalls.Load())
+			require.EqualValues(t, 1, provider.downloadCalls.Load())
+			h1OrgEmpty(t, &app.continuationAdmission)
+		})
+	}
+}
 
 func TestH1IntakeCohort_WriterEndsAtCommitWhileMirrorKeepsCredit(t *testing.T) {
 	for _, route := range []string{"classic", "coexistence"} {
@@ -200,7 +301,8 @@ func TestH1IntakeCohort_RealIngressUsesIntakeAfterDiscoveryAndKeepsPreparationOr
 			})
 			go func() {
 				defer close(preparationJoined)
-				release, _, err := processor.acquirePreparationCapacity(ctx, account.OrganizationID, inboundContinuationReader)
+				permit, _, err := processor.acquirePreparationCapacity(ctx, account.OrganizationID, inboundContinuationReader)
+				release, err := inboundContinuationRelease(permit, err)
 				preparation <- h1CapacityAdmissionResult{release: release, err: err}
 			}()
 			h1CapacityWaitQueue(t, g, 1, 1)
