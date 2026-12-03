@@ -1676,6 +1676,108 @@ func TestMergedLegacyProjectionMirrorNeverRevivesDeletedShadow(t *testing.T) {
 	assert.Equal(t, counts, mergedLegacyProjectionCounts(t, app.DB, account.OrganizationID))
 }
 
+// A change can contain edits for two different phone recipients and a contact
+// entry for just one of them. A failed edit must still roll back its sibling.
+func TestCoexistenceSignedEditScopesRecipientSidecars(t *testing.T) {
+	app, account, first := whatsappIdentityFixture(t)
+	app.Config = &config.Config{WhatsApp: config.WhatsAppConfig{AppSecret: webhookTestAppSecret}}
+	require.NoError(t, app.DB.Model(account).Update("app_secret", webhookTestAppSecret).Error)
+	app.InvalidateWhatsAppAccountCache(account.PhoneID)
+	first.BSUID = "US." + testutil.NewTestGraphObjectID()[:17]
+	require.NoError(t, app.DB.Save(first).Error)
+	second := testutil.CreateTestContactWith(t, app.DB, account.OrganizationID, testutil.WithPhoneNumber(coexistenceAdmissionTestPhone()))
+	second.WhatsAppAccount = account.Name
+	require.NoError(t, app.DB.Save(second).Error)
+	otherOrg, otherAccount := createProcessorTestOrg(t, app)
+	outside := testutil.CreateTestContactWith(t, app.DB, otherOrg.ID, testutil.WithPhoneNumber(first.PhoneNumber))
+	secondBSUID := "US." + testutil.NewTestGraphObjectID()[:17]
+	outside.BSUID = secondBSUID
+	require.NoError(t, app.DB.Save(outside).Error)
+
+	put := func(owner *models.Contact, wa *models.WhatsAppAccount, wamid string) models.Message {
+		original := models.Message{BaseModel: models.BaseModel{ID: uuid.NewSHA1(wa.ID, []byte("coexistence-message:"+wamid))},
+			OrganizationID: wa.OrganizationID, ContactID: owner.ID, WhatsAppAccount: wa.Name, WhatsAppMessageID: wamid,
+			Direction: models.DirectionOutgoing, MessageType: models.MessageTypeText, Content: "original", Status: models.MessageStatusSent}
+		require.NoError(t, app.DB.Create(&original).Error)
+		return original
+	}
+	a := put(first, account, "wamid.synthetic-"+uuid.NewString())
+	b := put(second, account, "wamid.synthetic-"+uuid.NewString())
+	foreign := put(outside, otherAccount, a.WhatsAppMessageID)
+	editA := mergedLegacyAliasEvent(t, first.PhoneNumber, a.WhatsAppMessageID, "edit")
+	editB := mergedLegacyAliasEvent(t, second.PhoneNumber, b.WhatsAppMessageID, "edit")
+	sidecar := []CoexistenceWebhookContact{{WaID: second.PhoneNumber, UserID: secondBSUID}}
+
+	submit := func(events []CoexistenceMessage, contacts []CoexistenceWebhookContact) int {
+		body, err := json.Marshal(map[string]any{"object": "whatsapp_business_account", "entry": []any{map[string]any{
+			"id": account.BusinessID, "changes": []any{map[string]any{"field": "smb_message_echoes", "value": map[string]any{
+				"metadata": map[string]any{"phone_number_id": account.PhoneID}, "message_echoes": events, "contacts": contacts,
+			}}},
+		}}})
+		require.NoError(t, err)
+		return signedWebhookStatusCode(t, app, body)
+	}
+	stored := func(original models.Message, content string) {
+		var row models.Message
+		require.NoError(t, app.DB.First(&row, original.ID).Error)
+		require.Equal(t, content, row.Content)
+		require.Equal(t, original.OrganizationID, row.OrganizationID)
+		require.Equal(t, original.ContactID, row.ContactID)
+	}
+
+	// A contradictory explicit BSUID in the second edit must cancel the first.
+	bad := editB
+	bad.ToUserID = first.BSUID
+	require.Equal(t, http.StatusServiceUnavailable, submit([]CoexistenceMessage{editA, bad}, sidecar))
+	stored(a, "original")
+	stored(b, "original")
+	stored(foreign, "original")
+	for repeat := 0; repeat < 2; repeat++ {
+		require.Equal(t, http.StatusOK, submit([]CoexistenceMessage{editA, editB}, sidecar))
+		app.WaitForBackgroundTasks()
+		stored(a, "edited legacy body")
+		stored(b, "edited legacy body")
+		stored(foreign, "original")
+	}
+	var count int64
+	require.NoError(t, app.DB.Model(&models.Message{}).Where("organization_id = ? AND whats_app_message_id IN ?", account.OrganizationID, []string{a.WhatsAppMessageID, b.WhatsAppMessageID}).Count(&count).Error)
+	require.EqualValues(t, 2, count)
+	var afterA, afterB models.Contact
+	require.NoError(t, app.DB.First(&afterA, first.ID).Error)
+	require.NoError(t, app.DB.First(&afterB, second.ID).Error)
+	require.Equal(t, first.BSUID, afterA.BSUID)
+	require.Equal(t, secondBSUID, afterB.BSUID)
+}
+
+func TestCoexistenceEditRecipientSidecarFallback(t *testing.T) {
+	own := CoexistenceWebhookContact{WaID: "+1 202-555-0110", UserID: "US.same"}
+	other := CoexistenceWebhookContact{WaID: "12025550111", UserID: "US.other"}
+	missing := CoexistenceWebhookContact{UserID: "US.unbound"}
+	for _, tc := range []struct {
+		name, to, explicit   string
+		contacts             []CoexistenceWebhookContact
+		wantUser, wantParent string
+	}{
+		{"other_phone", "12025550110", "", []CoexistenceWebhookContact{other}, "", ""},
+		{"same_formatted_phone", "12025550110", "", []CoexistenceWebhookContact{other, own}, "US.same", ""},
+		{"unbound_singleton", "12025550110", "", []CoexistenceWebhookContact{missing}, "US.unbound", ""},
+		{"unbound_not_promoted_to_singleton", "12025550110", "", []CoexistenceWebhookContact{missing, other}, "", ""},
+		{"no_envelope_phone", "", "", []CoexistenceWebhookContact{other}, "US.other", ""},
+		{"bsuid_address", "US.original", "", []CoexistenceWebhookContact{other}, "US.original", ""},
+		{"explicit_bsuid_not_replaced", "12025550110", "US.explicit", []CoexistenceWebhookContact{other}, "US.explicit", ""},
+		{"mismatching_phone_cannot_supply_parent", "12025550110", "US.explicit", []CoexistenceWebhookContact{{WaID: other.WaID, UserID: "US.explicit", ParentUserID: "US.ENT.other"}}, "US.explicit", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			before := append([]CoexistenceWebhookContact(nil), tc.contacts...)
+			m := CoexistenceMessage{IncomingTextMessage: IncomingTextMessage{Type: "edit", To: tc.to, ToUserID: tc.explicit}}
+			result := coexistenceMessageContactIdentity(m, models.DirectionOutgoing, coexistenceContactIdentity{}, coexistenceEditRecipientContacts(m.To, tc.contacts))
+			require.Equal(t, tc.wantUser, result.UserID)
+			require.Equal(t, tc.wantParent, result.ParentUserID)
+			require.Equal(t, before, tc.contacts)
+		})
+	}
+}
+
 func TestMergedLegacyProjectionRefusesRetainedExactShadowAmbiguity(t *testing.T) {
 	app, account, target, legacy, original, bsuid := mergedLegacyAliasFixture(t)
 	projection := loadMergedLegacyProjection(t, app.DB, account, original.ID, target.ID, legacy.ID)

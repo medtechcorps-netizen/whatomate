@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -1686,6 +1687,36 @@ func (a *App) persistMessageEchoesBeforeAck(
 	})
 }
 
+// contacts[] belongs to the whole echo change. A different dialable wa_id
+// cannot supply identity for this edit, even when it is the only sidecar.
+func coexistenceEditRecipientContacts(to string, contacts []CoexistenceWebhookContact) []CoexistenceWebhookContact {
+	comparablePhone := func(value string) string {
+		if strings.Trim(normalizeCoexistencePhone(value), "0123456789 ()-.") != "" {
+			return ""
+		}
+		return normalizeIdentityReviewPhone(value)
+	}
+	phone := comparablePhone(to)
+	if phone == "" {
+		return contacts
+	}
+	var scoped []CoexistenceWebhookContact
+	for i, contact := range contacts {
+		if other := comparablePhone(contact.WaID); other != "" && other != phone {
+			if scoped == nil {
+				scoped = slices.Clone(contacts)
+			}
+			// Preserve the original cardinality so filtering cannot turn an
+			// unmatched entry in a multi-contact change into a singleton match.
+			scoped[i] = CoexistenceWebhookContact{}
+		}
+	}
+	if scoped != nil {
+		return scoped
+	}
+	return contacts
+}
+
 func (a *App) persistOneMessageEcho(
 	account *models.WhatsAppAccount,
 	message CoexistenceMessage,
@@ -1699,7 +1730,7 @@ func (a *App) persistOneMessageEcho(
 		err = a.persistCoexistenceEdit(
 			account,
 			message,
-			contacts,
+			coexistenceEditRecipientContacts(message.To, contacts),
 			models.DirectionOutgoing,
 			models.MessageStatusSent,
 			"smb_message_echoes",
