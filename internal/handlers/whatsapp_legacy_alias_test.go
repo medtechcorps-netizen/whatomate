@@ -1725,6 +1725,77 @@ func TestCoexistenceSignedEditScopesRecipientSidecars(t *testing.T) {
 		require.Equal(t, original.ContactID, row.ContactID)
 	}
 
+	t.Run("ordinary_replay_and_new_messages_for_two_recipients", func(t *testing.T) {
+		recipient := testutil.CreateTestContactWith(t, app.DB, account.OrganizationID, testutil.WithPhoneNumber(coexistenceAdmissionTestPhone()))
+		recipientBSUID := "US." + testutil.NewTestGraphObjectID()[:17]
+		shared := []CoexistenceWebhookContact{{WaID: recipient.PhoneNumber, UserID: recipientBSUID}}
+		existing := put(first, account, "wamid.synthetic-"+uuid.NewString())
+		foreignOriginal := put(outside, otherAccount, existing.WhatsAppMessageID)
+		replay := mergedLegacyAliasEvent(t, first.PhoneNumber, existing.WhatsAppMessageID, "replay")
+		newMessage := func(phone string) CoexistenceMessage {
+			return mergedLegacyAliasEvent(t, phone, "wamid.synthetic-"+uuid.NewString(), "replay")
+		}
+		newFirst, newRecipient := newMessage(first.PhoneNumber), newMessage(recipient.PhoneNumber)
+		for attempt := 0; attempt < 2; attempt++ {
+			require.Equal(t, http.StatusOK, submit([]CoexistenceMessage{replay, newFirst, newRecipient}, shared))
+			app.WaitForBackgroundTasks()
+			var rows []models.Message
+			require.NoError(t, app.DB.Where("organization_id = ? AND whats_app_message_id IN ?", account.OrganizationID,
+				[]string{replay.ID, newFirst.ID, newRecipient.ID}).Find(&rows).Error)
+			require.Len(t, rows, 3)
+			for _, row := range rows {
+				switch row.WhatsAppMessageID {
+				case replay.ID:
+					require.Equal(t, existing.ID, row.ID)
+					fallthrough
+				case newFirst.ID:
+					require.Equal(t, first.ID, row.ContactID)
+					require.NotEqual(t, recipientBSUID, row.Metadata["coexistence_user_id"])
+				case newRecipient.ID:
+					require.Equal(t, recipient.ID, row.ContactID)
+					require.Equal(t, recipientBSUID, row.Metadata["coexistence_user_id"])
+				}
+			}
+		}
+		var owners []models.Contact
+		require.NoError(t, app.DB.Where("organization_id = ? AND bs_uid = ?", account.OrganizationID, recipientBSUID).Find(&owners).Error)
+		require.Len(t, owners, 1)
+		require.Equal(t, recipient.ID, owners[0].ID)
+		var originalOwner models.Contact
+		require.NoError(t, app.DB.First(&originalOwner, first.ID).Error)
+		require.Equal(t, first.BSUID, originalOwner.BSUID)
+
+		// A recipient can still be addressed by BSUID or identified by a single
+		// sidecar when its envelope has no comparable phone.
+		for _, tc := range []struct {
+			to       string
+			contacts []CoexistenceWebhookContact
+		}{
+			{recipientBSUID, []CoexistenceWebhookContact{{WaID: first.PhoneNumber, UserID: first.BSUID}}},
+			{"", []CoexistenceWebhookContact{{UserID: recipientBSUID}}},
+		} {
+			msg := newMessage(tc.to)
+			require.Equal(t, http.StatusOK, submit([]CoexistenceMessage{msg}, tc.contacts))
+			app.WaitForBackgroundTasks()
+			var row models.Message
+			require.NoError(t, app.DB.First(&row, "organization_id = ? AND whats_app_message_id = ?", account.OrganizationID, msg.ID).Error)
+			require.Equal(t, recipient.ID, row.ContactID)
+			require.Equal(t, recipientBSUID, row.Metadata["coexistence_user_id"])
+		}
+
+		// A signed, explicit conflicting recipient must still roll back the new sibling.
+		bad := replay
+		bad.ToUserID = recipientBSUID
+		sibling := newMessage(recipient.PhoneNumber)
+		var before, after models.Message
+		require.NoError(t, app.DB.First(&before, existing.ID).Error)
+		require.Equal(t, http.StatusServiceUnavailable, submit([]CoexistenceMessage{sibling, bad}, shared))
+		require.Zero(t, countWAMIDMessages(t, app, *account, sibling.ID))
+		require.NoError(t, app.DB.First(&after, existing.ID).Error)
+		require.Equal(t, before, after)
+		stored(foreignOriginal, "original")
+	})
+
 	// A contradictory explicit BSUID in the second edit must cancel the first.
 	bad := editB
 	bad.ToUserID = first.BSUID
@@ -1782,7 +1853,7 @@ func TestCoexistenceEditRecipientSidecarFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before := append([]CoexistenceWebhookContact(nil), tc.contacts...)
 			m := CoexistenceMessage{IncomingTextMessage: IncomingTextMessage{Type: "edit", To: tc.to, ToUserID: tc.explicit}}
-			result := coexistenceMessageContactIdentity(m, models.DirectionOutgoing, coexistenceContactIdentity{}, coexistenceMutationRecipientContacts(m.To, tc.contacts))
+			result := coexistenceMessageContactIdentity(m, models.DirectionOutgoing, coexistenceContactIdentity{}, coexistenceEchoRecipientContacts(m.To, tc.contacts))
 			require.Equal(t, tc.wantUser, result.UserID)
 			require.Equal(t, tc.wantParent, result.ParentUserID)
 			require.Equal(t, before, tc.contacts)
