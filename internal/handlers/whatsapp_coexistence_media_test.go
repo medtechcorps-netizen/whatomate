@@ -1,7 +1,11 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
+	"crypto/sha256"
+	"encoding/base64"
+	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
@@ -514,6 +518,53 @@ func newCoexistenceMediaFixtureWithPersistence(
 	return app, account, message, provider
 }
 
+func TestHeldWhatsAppMediaChecksum(t *testing.T) {
+	hash := sha256.Sum256([]byte("synthetic review media"))
+	canonical := hex.EncodeToString(hash[:])
+	encoded := base64.StdEncoding.EncodeToString(hash[:])
+	app := &App{}
+	for _, kind := range []string{"image", "document", "video", "sticker"} {
+		t.Run(kind, func(t *testing.T) {
+			payloadFor := func(wire string) (models.JSONB, error) {
+				var message IncomingTextMessage
+				body := fmt.Sprintf(`{"id":"held-wamid","type":%q,%q:{"id":"synthetic-media","sha256":%q}}`, kind, kind, wire)
+				require.NoError(t, json.Unmarshal([]byte(body), &message))
+				payload, media, err := app.stagedWhatsAppIdentityReviewPayload(message, 1)
+				if err == nil {
+					require.True(t, media)
+				}
+				return payload, err
+			}
+			expected, err := payloadFor(canonical)
+			require.NoError(t, err)
+			for _, wire := range []string{encoded, canonical, strings.ToUpper(canonical)} {
+				payload, err := payloadFor(wire)
+				require.NoError(t, err)
+				require.Equal(t, canonical, payload["media_sha256"])
+				require.Equal(t, expected, payload)
+				hold := uuid.New()
+				event := models.InboundEvent{
+					Protocol:     models.WhatsAppIdentityReviewInboundProtocol,
+					EventType:    models.WhatsAppIdentityReviewPendingEvent,
+					ReviewHoldID: &hold,
+					Payload:      payload,
+				}
+				_, revision, _, _, supported := coexistenceStagedMediaRevision(&event)
+				require.True(t, supported)
+				require.Equal(t, payload["media_revision"], revision)
+			}
+			absent, err := payloadFor("")
+			require.NoError(t, err)
+			require.Equal(t, "", absent["media_sha256"])
+			for _, invalid := range []string{"malformed", base64.StdEncoding.EncodeToString(hash[:31]), strings.Repeat("z", 64)} {
+				payload, err := payloadFor(invalid)
+				require.Error(t, err)
+				require.Nil(t, payload)
+			}
+		})
+	}
+}
+
 func stagedIdentityReviewImageMessage(t *testing.T, wamid, mediaID string) IncomingTextMessage {
 	t.Helper()
 	var message IncomingTextMessage
@@ -522,7 +573,7 @@ func stagedIdentityReviewImageMessage(t *testing.T, wamid, mediaID string) Incom
 		uuid.NewString(),
 		wamid,
 		mediaID,
-		strings.Repeat("a", 64),
+		base64.StdEncoding.EncodeToString(bytes.Repeat([]byte{0xaa}, sha256.Size)),
 	)), &message))
 	return message
 }

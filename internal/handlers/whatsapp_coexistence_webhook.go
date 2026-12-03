@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -149,6 +150,10 @@ func (a *App) stagedWhatsAppIdentityReviewPayload(
 	if generation == 0 {
 		return nil, false, errors.New("staged WhatsApp media generation is required")
 	}
+	mediaSHA, err := stagedWhatsAppMediaChecksum(mediaSHA)
+	if err != nil {
+		return nil, false, err
+	}
 	payload["media_id"] = mediaID
 	payload["media_sha256"] = mediaSHA
 	payload["media_generation"] = generation
@@ -159,6 +164,21 @@ func (a *App) stagedWhatsAppIdentityReviewPayload(
 	}
 	payload["media_revision"] = coexistenceStagedMediaRevisionDigest(payload, generation)
 	return payload, true, nil
+}
+
+// Meta sends media checksums as base64 or hex. The held receipt and its
+// hydration revision use one lowercase hex representation of the digest.
+func stagedWhatsAppMediaChecksum(value string) (string, error) {
+	if value == "" || isSHA256Hex(value) {
+		return strings.ToLower(value), nil
+	}
+	if len(value) == base64.StdEncoding.EncodedLen(sha256.Size) {
+		digest, err := base64.StdEncoding.Strict().DecodeString(value)
+		if err == nil && len(digest) == sha256.Size {
+			return hex.EncodeToString(digest), nil
+		}
+	}
+	return "", errors.New("invalid staged WhatsApp media checksum")
 }
 
 func (identity coexistenceContactIdentity) primaryUserID() string {
@@ -1674,8 +1694,8 @@ func (a *App) persistMessageEchoesBeforeAck(
 		return err
 	}
 	return a.withCoexistencePhoneAccount(phoneNumberID, wamids, func(scoped *App, account *models.WhatsAppAccount) error {
-		for _, message := range messages {
-			if err := scoped.persistOneMessageEcho(account, message, contacts); err != nil {
+		for index, message := range messages {
+			if err := scoped.persistOneMessageEcho(account, message, contacts, index+1, len(messages)); err != nil {
 				return err
 			}
 		}
@@ -1687,10 +1707,13 @@ func (a *App) persistOneMessageEcho(
 	account *models.WhatsAppAccount,
 	message CoexistenceMessage,
 	contacts []CoexistenceWebhookContact,
+	position, count int,
 ) error {
-	switch strings.ToLower(strings.TrimSpace(message.Type)) {
+	operation := strings.ToLower(strings.TrimSpace(message.Type))
+	var err error
+	switch operation {
 	case "edit":
-		return a.persistCoexistenceEdit(
+		err = a.persistCoexistenceEdit(
 			account,
 			message,
 			contacts,
@@ -1700,7 +1723,7 @@ func (a *App) persistOneMessageEcho(
 			true,
 		)
 	case "revoke":
-		return a.persistCoexistenceRevoke(
+		err = a.persistCoexistenceRevoke(
 			account,
 			message,
 			contacts,
@@ -1710,8 +1733,9 @@ func (a *App) persistOneMessageEcho(
 			true,
 		)
 	default:
+		operation = "message"
 		direction := coexistenceEchoDirection(message)
-		_, _, err := a.persistCoexistenceMessage(
+		_, _, err = a.persistCoexistenceMessage(
 			account,
 			coexistenceMessageContactIdentity(message, direction, coexistenceContactIdentity{}, contacts),
 			message,
@@ -1720,8 +1744,11 @@ func (a *App) persistOneMessageEcho(
 			models.JSONB{"coexistence_source": "smb_message_echoes"},
 			true,
 		)
-		return err
 	}
+	if err != nil {
+		return fmt.Errorf("coexistence echo batch item %d/%d (%s): %w", position, count, operation, err)
+	}
+	return nil
 }
 
 func (a *App) persistCoexistenceInboundMutationBeforeAck(
