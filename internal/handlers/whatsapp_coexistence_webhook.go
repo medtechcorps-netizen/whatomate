@@ -263,20 +263,20 @@ func (a *App) withCoexistencePhoneAccount(
 	})
 }
 
-// lookupWhatsAppAdmissionWinner is the cross-store first-admission read. Every
-// caller owns the common organization policy row until its surrounding
-// transaction commits, so no competing Message or reserved review receipt can
-// appear between this lookup and the chosen insert.
-func (a *App) lookupWhatsAppAdmissionWinner(
+const ambiguousWhatsAppAdmissionMessage = "ambiguous cross-store WhatsApp admission winner"
+
+// Return the same bounded, unscoped owner sets for both the duplicate check
+// and callers that need the complete original message or review receipt.
+func (a *App) whatsAppAdmissionOwnerQueries(
 	organizationID uuid.UUID,
 	wamid string,
-) (*whatsAppAdmissionWinner, error) {
-	if a == nil || a.DB == nil || organizationID == uuid.Nil || strings.TrimSpace(wamid) == "" {
-		return nil, errors.New("WhatsApp admission lookup is incomplete")
-	}
+) (*gorm.DB, *gorm.DB, error) {
 	wamid = strings.TrimSpace(wamid)
-	var messages []models.Message
-	if err := a.DB.Unscoped().Where(
+	if a == nil || a.DB == nil || organizationID == uuid.Nil || wamid == "" {
+		return nil, nil, errors.New("WhatsApp admission lookup is incomplete")
+	}
+	db := a.DB.Session(&gorm.Session{})
+	messages := db.Unscoped().Model(&models.Message{}).Where(
 		`messages.organization_id = ?
 			AND BTRIM(messages.whats_app_message_id) = ?
 			AND (
@@ -286,21 +286,62 @@ func (a *App) lookupWhatsAppAdmissionWinner(
 		organizationID,
 		wamid,
 		database.WhatsAppWAMIDOwnerMetadataJSON,
-	).Limit(2).Find(&messages).Error; err != nil {
-		return nil, fmt.Errorf("lookup admitted WhatsApp message: %w", err)
-	}
-	var reviews []models.InboundEvent
-	if err := a.DB.Unscoped().Where(
+	).Limit(2)
+	reviews := db.Unscoped().Model(&models.InboundEvent{}).Where(
 		"organization_id = ? AND protocol = ? AND event_type = ? AND BTRIM(provider_event_id) = ?",
 		organizationID,
 		models.WhatsAppIdentityReviewInboundProtocol,
 		models.WhatsAppIdentityReviewPendingEvent,
 		wamid,
-	).Limit(2).Find(&reviews).Error; err != nil {
+	).Limit(2)
+	return messages, reviews, nil
+}
+
+// The authenticated admission transaction already owns the WAMID and workspace
+// policy locks. A single scalar distinguishes a fresh delivery, a replay and
+// ambiguous historical ownership without transferring either stored payload.
+func (a *App) hasWhatsAppAdmissionWinner(organizationID uuid.UUID, wamid string) (bool, error) {
+	messages, reviews, err := a.whatsAppAdmissionOwnerQueries(organizationID, wamid)
+	if err != nil {
+		return false, err
+	}
+	var owners int64
+	result := a.DB.Session(&gorm.Session{}).Raw(`SELECT
+		(SELECT count(*) FROM (?) AS message_owners) +
+		(SELECT count(*) FROM (?) AS review_owners) AS owners`,
+		messages.Select("1"), reviews.Select("1")).Find(&owners)
+	if result.Error != nil {
+		return false, fmt.Errorf("count WhatsApp admission owners: %w", result.Error)
+	}
+	if result.RowsAffected != 1 {
+		return false, errors.New("missing WhatsApp admission owner count")
+	}
+	if owners > 1 {
+		return false, errors.New(ambiguousWhatsAppAdmissionMessage)
+	}
+	return owners == 1, nil
+}
+
+// Every caller owns the common organization policy row until commit so no
+// competing owner can appear between this full-row lookup and the chosen insert.
+func (a *App) lookupWhatsAppAdmissionWinner(
+	organizationID uuid.UUID,
+	wamid string,
+) (*whatsAppAdmissionWinner, error) {
+	messageQuery, reviewQuery, err := a.whatsAppAdmissionOwnerQueries(organizationID, wamid)
+	if err != nil {
+		return nil, err
+	}
+	var messages []models.Message
+	if err := messageQuery.Find(&messages).Error; err != nil {
+		return nil, fmt.Errorf("lookup admitted WhatsApp message: %w", err)
+	}
+	var reviews []models.InboundEvent
+	if err := reviewQuery.Find(&reviews).Error; err != nil {
 		return nil, fmt.Errorf("lookup staged WhatsApp review: %w", err)
 	}
-	if len(messages) > 1 || len(reviews) > 1 || (len(messages) == 1 && len(reviews) == 1) {
-		return nil, errors.New("ambiguous cross-store WhatsApp admission winner")
+	if len(messages)+len(reviews) > 1 {
+		return nil, errors.New(ambiguousWhatsAppAdmissionMessage)
 	}
 	winner := &whatsAppAdmissionWinner{Kind: whatsAppAdmissionWinnerNone}
 	if len(messages) == 1 {
@@ -1347,13 +1388,14 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 
 	// Release bounded, globally accounted tenant discovery before waiting for
 	// the atomic writer+credit grant. Revalidate the account in the tenant below.
-	organizationID, release, admissionErr := a.acquireIncomingMessageOrganization(phoneNumberID)
+	organizationID, permit, admissionErr := a.acquireIncomingMessageOrganization(phoneNumberID)
 	if admissionErr != nil {
 		return nil, false, admissionErr
 	}
-	defer release()
+	defer permit.release()
 
 	err = a.WithCommittedTenantApp(organizationID, func(scoped *App) error {
+		defer permit.prepareIntakeCallbacks(scoped)
 		if lockErr := database.LockWhatsAppWAMIDScopes(scoped.DB, organizationID, message.ID); lockErr != nil {
 			return fmt.Errorf("lock authenticated incoming WhatsApp message admission: %w", lockErr)
 		}
@@ -1399,11 +1441,11 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 		if authorityErr := scoped.prepareWhatsAppMessageAuthority(account); authorityErr != nil {
 			return authorityErr
 		}
-		winner, winnerErr := scoped.lookupWhatsAppAdmissionWinner(organizationID, message.ID)
+		hasWinner, winnerErr := scoped.hasWhatsAppAdmissionWinner(organizationID, message.ID)
 		if winnerErr != nil {
 			return winnerErr
 		}
-		if winner.Kind != whatsAppAdmissionWinnerNone {
+		if hasWinner {
 			// First durable admission wins. Do not re-run classification, contact
 			// mutation, continuation creation, media jobs, Resume, or sends.
 			work = nil

@@ -65,7 +65,7 @@ func TestH1GeneratedTwo_PrimitiveRejectsOtherShapes(t *testing.T) {
 		release, err := g.acquireScopedClass(ctx, nil, 2, tc.priority, func() int { return 10 }, tc.organization, tc.mode, tc.intake)
 		cancel()
 		if release != nil {
-			t.Cleanup(release)
+			t.Cleanup(release.release)
 		}
 		require.Error(t, err, tc.name)
 		require.NotErrorIs(t, err, context.DeadlineExceeded, tc.name+": must reject before waiting")
@@ -475,7 +475,9 @@ func TestH1GeneratedTwo_DedicatedHelperBindsOwnershipBeforeQueueOrSQL(t *testing
 		func() (func(), error) {
 			return execution.acquireInboundContinuationPhase(context.Background(), nil, 2, org.String(), inboundContinuationReader)
 		},
-		func() (func(), error) { return execution.acquireIncomingMessageIntake(marked, org.String()) },
+		func() (func(), error) {
+			return inboundContinuationRelease(execution.acquireIncomingMessageIntake(marked, org.String()))
+		},
 	} {
 		release, err := call()
 		if release != nil {
