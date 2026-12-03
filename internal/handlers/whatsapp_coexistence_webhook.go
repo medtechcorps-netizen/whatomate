@@ -1642,8 +1642,8 @@ func (a *App) persistMessageEchoesBeforeAck(
 		return err
 	}
 	return a.withCoexistencePhoneAccount(phoneNumberID, wamids, func(scoped *App, account *models.WhatsAppAccount) error {
-		for _, message := range messages {
-			if err := scoped.persistOneMessageEcho(account, message, contacts); err != nil {
+		for index, message := range messages {
+			if err := scoped.persistOneMessageEcho(account, message, contacts, index+1, len(messages)); err != nil {
 				return err
 			}
 		}
@@ -1655,10 +1655,13 @@ func (a *App) persistOneMessageEcho(
 	account *models.WhatsAppAccount,
 	message CoexistenceMessage,
 	contacts []CoexistenceWebhookContact,
+	position, count int,
 ) error {
-	switch strings.ToLower(strings.TrimSpace(message.Type)) {
+	operation := strings.ToLower(strings.TrimSpace(message.Type))
+	var err error
+	switch operation {
 	case "edit":
-		return a.persistCoexistenceEdit(
+		err = a.persistCoexistenceEdit(
 			account,
 			message,
 			contacts,
@@ -1668,7 +1671,7 @@ func (a *App) persistOneMessageEcho(
 			true,
 		)
 	case "revoke":
-		return a.persistCoexistenceRevoke(
+		err = a.persistCoexistenceRevoke(
 			account,
 			message,
 			contacts,
@@ -1678,8 +1681,9 @@ func (a *App) persistOneMessageEcho(
 			true,
 		)
 	default:
+		operation = "message"
 		direction := coexistenceEchoDirection(message)
-		_, _, err := a.persistCoexistenceMessage(
+		_, _, err = a.persistCoexistenceMessage(
 			account,
 			coexistenceMessageContactIdentity(message, direction, coexistenceContactIdentity{}, contacts),
 			message,
@@ -1688,8 +1692,11 @@ func (a *App) persistOneMessageEcho(
 			models.JSONB{"coexistence_source": "smb_message_echoes"},
 			true,
 		)
-		return err
 	}
+	if err != nil {
+		return fmt.Errorf("coexistence echo batch item %d/%d (%s): %w", position, count, operation, err)
+	}
+	return nil
 }
 
 func (a *App) persistCoexistenceInboundMutationBeforeAck(
