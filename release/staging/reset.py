@@ -30,7 +30,7 @@ import stage_report
 
 require = setup.require
 MAX_PRIVATE = 2 * 1024 * 1024
-ACTIVE_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
+ACTIVE_STATUSES = setup.ACTIVE_RELEASE_STATUSES
 STEPS = {"db": {"prepared"}, "redeploy": {"database-ready", "fixture-ready"},
          "provision": {"disabled-ready"}, "verify": {"enabled-ready"}, "finalize": {"verified"}}
 AMBIENT_PREFIXES = ("CANARY_", "STAGING_", "WHATOMATE_", "META_RELAY_", "GMAIL_RELAY_", "STUB_", "NODE_")
@@ -129,11 +129,7 @@ def same_material(left, right):
 
 class Runner(setup.Runner):
     def release_idle(self):
-        for status in ACTIVE_STATUSES:
-            value = setup.object_json(self.run(["gh", "api", "--hostname", "github.com",
-                f"repos/{setup.REPOSITORY}/actions/workflows/ship.yml/runs?status={status}&per_page=1"]))
-            require(type(value) is dict and type(value.get("total_count")) is int and value["total_count"] == 0 and
-                    value.get("workflow_runs") == [], "reset-release-active-or-unknown")
+        super().release_idle("reset-release-active-or-unknown")
 
     def ci(self, head):
         ship.require_ci_green(setup.LocalGh(self), head)
@@ -448,12 +444,9 @@ class Reset:
         self.finish("complete", kit)
 
     def execute(self, command, **options):
-        # Canonical parent must already be owner-only. Exclusive local lock is
-        # only for this adapter; a killed process leaves it for reconciliation.
+        # The owner restore command shares this lock. A killed process leaves it for reconciliation.
         read_private(self.source, self.runner)
-        descriptor = os.open(self.lock_path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-        os.close(descriptor)
-        try:
+        with setup.maintenance_lock(self.lock_path):
             if command == "prepare":
                 self.prepare(maintenance_window=options.get("maintenance_window"))
             else:
@@ -464,8 +457,6 @@ class Reset:
                             empty_database=options.get("empty_database"), owned_valkey_clean=options.get("owned_valkey_clean"))
                 else:
                     getattr(self, command)(kit)
-        finally:
-            self.lock_path.unlink()
 
 
 def main(argv=None):

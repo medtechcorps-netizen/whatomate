@@ -3132,14 +3132,15 @@ func (a *App) persistIncomingMessageBeforeAck(
 	}
 
 	if a.rlsEnabled() && !a.hasTenantScope() {
-		organizationID, release, admissionErr := a.acquireIncomingMessageOrganization(phoneNumberID)
+		organizationID, permit, admissionErr := a.acquireIncomingMessageOrganization(phoneNumberID)
 		if admissionErr != nil {
 			return nil, false, admissionErr
 		}
-		defer release()
+		defer permit.release()
 		// persistIncomingMessageForAccount revalidates the phone binding within
 		// this discovered tenant; it never retargets another tenant after waiting.
 		err = a.WithTenantApp(organizationID, func(scoped *App) error {
+			defer permit.prepareIntakeCallbacks(scoped)
 			var scopedErr error
 			work, duplicate, scopedErr = scoped.persistIncomingMessageForAccount(
 				phoneNumberID,
