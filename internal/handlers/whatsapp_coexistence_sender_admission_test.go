@@ -1600,3 +1600,28 @@ func TestLegacyWhatsAppMirrorAfterCommitRetriesRetryableAbort(t *testing.T) {
 	assert.EqualValues(t, 1, countCoexistenceAdmissionRows(t, app.DB, &models.InboxConversation{},
 		"organization_id = ? AND contact_id = ?", organizationID, work.Persisted.ContactID))
 }
+
+func TestCoexistenceEchoBatchFailureContext(t *testing.T) {
+	const privateValue = "fixture-private-value"
+	for _, tc := range []struct {
+		messageType string
+		operation   string
+		cause       string
+	}{
+		{"text", "message", "coexistence message account is required"},
+		{"  EDIT ", "edit", "coexistence edit is missing original_message_id"},
+		{" RevOke ", "revoke", "coexistence revoke is missing original_message_id"},
+		{privateValue, "message", "coexistence message account is required"},
+	} {
+		t.Run(tc.messageType, func(t *testing.T) {
+			message := CoexistenceMessage{IncomingTextMessage: IncomingTextMessage{Type: tc.messageType, To: privateValue, ID: privateValue}}
+			err := (&App{}).persistOneMessageEcho(nil, message, nil, 2, 3)
+			require.EqualError(t, err, "coexistence echo batch item 2/3 ("+tc.operation+"): "+tc.cause)
+			require.EqualError(t, errors.Unwrap(err), tc.cause)
+		})
+	}
+
+	// Batch validation happens before any item has entered persistence.
+	err := (&App{}).persistMessageEchoesBeforeAck("", nil, nil)
+	require.EqualError(t, err, "coexistence webhook phone number ID is required")
+}
