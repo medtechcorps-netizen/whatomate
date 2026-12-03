@@ -5399,6 +5399,69 @@ func TestWhatsAppIdentityReviewPhoneConflictPersistsVisibleSuppressedWinner(t *t
 		account.OrganizationID,
 	).Count(&holdCount).Error)
 	assert.EqualValues(t, 1, holdCount)
+
+	quoted := inboundContinuationTextMessage(t, "wamid.review-quote-"+uuid.NewString(), inbound.From, "reply to the held message")
+	quoted.FromUserID = inbound.FromUserID
+	quoted.Context = &struct {
+		From string `json:"from"`
+		ID   string `json:"id"`
+	}{From: "synthetic-quote-author", ID: inbound.ID}
+	deliverQuote := func() (*persistedIncomingMessage, bool, error) {
+		return app.persistAuthenticatedIncomingMessageBeforeAck(
+			account.PhoneID, quoted, "Direct owner", strings.Repeat("c", sha256.Size*2),
+		)
+	}
+	// The original message retains its held route and completed continuation.
+	// Only the authenticated sender of this delivery can corroborate them.
+	quotedWork, quoteDuplicate, quoteErr := deliverQuote()
+	require.NoError(t, quoteErr)
+	require.False(t, quoteDuplicate)
+	require.NotNil(t, quotedWork)
+	quotedID := quotedWork.Persisted.ID
+	assertCommittedQuote := func() {
+		t.Helper()
+		var messages []models.Message
+		require.NoError(t, app.DB.Where("organization_id = ? AND whats_app_message_id = ?", account.OrganizationID, quoted.ID).Find(&messages).Error)
+		require.Len(t, messages, 1)
+		assert.Equal(t, quotedID, messages[0].ID)
+		assert.Equal(t, direct.ID, messages[0].ContactID)
+		assert.True(t, messages[0].IsReply)
+		require.NotNil(t, messages[0].ReplyToMessageID)
+		assert.Equal(t, beforeMessage.ID, *messages[0].ReplyToMessageID)
+		var jobs []models.ScheduledJob
+		require.NoError(t, app.DB.Where("organization_id = ? AND kind = ? AND aggregate_id = ?", account.OrganizationID, inboundContinuationJobKind, quotedID).Find(&jobs).Error)
+		require.Len(t, jobs, 1)
+		stored, proofErr := validateInboundContinuationJobProof(&jobs[0], account, quotedID, quoted.ID)
+		require.NoError(t, proofErr)
+		assert.Equal(t, quoted.From, stored.From)
+		assert.Equal(t, quoted.FromUserID, stored.FromUserID)
+		require.NotNil(t, stored.Context)
+		assert.Equal(t, inbound.ID, stored.Context.ID)
+	}
+	assertCommittedQuote()
+	quotedWork, quoteDuplicate, quoteErr = deliverQuote()
+	require.NoError(t, quoteErr)
+	require.True(t, quoteDuplicate)
+	require.Nil(t, quotedWork)
+	assertCommittedQuote()
+
+	// A different delivery cannot reuse a target whose continuation was changed.
+	require.NoError(t, app.DB.Model(&models.ScheduledJob{}).Where(
+		"id = ? AND organization_id = ?", job.ID, account.OrganizationID,
+	).Update("payload", tamperedPayload).Error)
+	quoted.ID = "wamid.review-quote-withheld-" + uuid.NewString()
+	withheld, quoteDuplicate, quoteErr := deliverQuote()
+	require.ErrorContains(t, quoteErr, "resolve incoming reply target: WhatsApp reviewed continuation selector proof changed")
+	require.Nil(t, withheld)
+	require.False(t, quoteDuplicate)
+	require.NoError(t, app.DB.Model(&models.Message{}).Where(
+		"organization_id = ? AND whats_app_message_id = ?", account.OrganizationID, quoted.ID,
+	).Count(&messageCount).Error)
+	require.Zero(t, messageCount)
+	require.NoError(t, app.DB.Model(&models.ScheduledJob{}).Where(
+		"organization_id = ? AND kind = ? AND payload->>'wamid' = ?", account.OrganizationID, inboundContinuationJobKind, quoted.ID,
+	).Count(&continuationCount).Error)
+	require.Zero(t, continuationCount)
 }
 
 func TestWhatsAppIdentityReviewAmbiguityStagesContactFreeAndKeepsCrossStoreWinner(t *testing.T) {

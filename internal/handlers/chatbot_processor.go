@@ -230,6 +230,9 @@ type whatsAppMessageLookup struct {
 	// Only the committed continuation-validation phase sets this. It may repair
 	// an already proven display name, but must not learn a contact selector.
 	continuationValidation bool
+	// A signed inbound reply supplies its sender only for the target's durable
+	// identity-review route and its continuation. Ordinary quote lookup remains contact-scoped.
+	reviewedQuoteSender *coexistenceContactIdentity
 }
 
 type whatsAppMessageResolution struct {
@@ -399,7 +402,11 @@ func (a *App) resolveWhatsAppMessage(account *models.WhatsAppAccount, lookup wha
 		// revive, repair, or otherwise modify its soft-deleted first owner.
 		return nil, errWhatsAppMessageOwnerDeleted
 	}
-	reviewRouted, err := a.validatePersistedWhatsAppIdentityReviewRoute(account, &message, lookup.Identity)
+	reviewIdentity := lookup.Identity
+	if lookup.reviewedQuoteSender != nil {
+		reviewIdentity = *lookup.reviewedQuoteSender
+	}
+	reviewRouted, err := a.validatePersistedWhatsAppIdentityReviewRoute(account, &message, reviewIdentity)
 	if err != nil {
 		return nil, err
 	}
@@ -497,9 +504,9 @@ func (a *App) resolveWhatsAppMessage(account *models.WhatsAppAccount, lookup wha
 			}, false); err != nil {
 				return nil, err
 			}
-		} else if normalizeIdentityReviewPhone(inbound.From) != normalizeIdentityReviewPhone(lookup.Identity.Phone) ||
-			strings.TrimSpace(inbound.FromUserID) != strings.TrimSpace(lookup.Identity.primaryUserID()) ||
-			strings.TrimSpace(inbound.FromParentUserID) != strings.TrimSpace(lookup.Identity.ParentUserID) {
+		} else if normalizeIdentityReviewPhone(inbound.From) != normalizeIdentityReviewPhone(reviewIdentity.Phone) ||
+			strings.TrimSpace(inbound.FromUserID) != strings.TrimSpace(reviewIdentity.primaryUserID()) ||
+			strings.TrimSpace(inbound.FromParentUserID) != strings.TrimSpace(reviewIdentity.ParentUserID) {
 			return nil, errors.New("WhatsApp reviewed continuation selector proof changed")
 		}
 		if result.Continuation != nil {
@@ -3200,6 +3207,7 @@ func (a *App) persistIncomingMessageForAccount(
 		profileName,
 		account,
 		nil,
+		nil,
 	)
 }
 
@@ -3220,6 +3228,7 @@ func (a *App) persistIncomingMessageForAccountWithAdmission(
 	profileName string,
 	account *models.WhatsAppAccount,
 	admission *incomingMessageAdmissionPolicy,
+	verifiedQuoteSender *coexistenceContactIdentity,
 ) (*persistedIncomingMessage, bool, error) {
 	if a == nil || a.DB == nil || strings.TrimSpace(phoneNumberID) == "" || strings.TrimSpace(msg.ID) == "" {
 		return nil, false, errors.New("incoming message account and WAMID are required")
@@ -3237,6 +3246,7 @@ func (a *App) persistIncomingMessageForAccountWithAdmission(
 				profileName,
 				account,
 				admission,
+				verifiedQuoteSender,
 			)
 			return err
 		})
@@ -3401,7 +3411,7 @@ func (a *App) persistIncomingMessageForAccountWithAdmission(
 		replyToWAMID = msg.Context.ID
 	}
 	message, err := a.persistIncomingMessageWithFlow(account, contact, msg.ID, extracted.Type,
-		extracted.Text, extracted.Media, replyToWAMID, extracted.FlowResponseData)
+		extracted.Text, extracted.Media, replyToWAMID, verifiedQuoteSender, extracted.FlowResponseData)
 	duplicate := errors.Is(err, errIncomingMessageAlreadyProcessed)
 	if err != nil && !duplicate {
 		return nil, false, err
@@ -4124,6 +4134,7 @@ func (a *App) saveIncomingMessageWithFlow(account *models.WhatsAppAccount, conta
 		content,
 		mediaInfo,
 		replyToWAMID,
+		nil,
 		flowResponseData,
 	)
 	if err != nil {
@@ -4143,7 +4154,7 @@ func (a *App) saveIncomingMessageWithFlow(account *models.WhatsAppAccount, conta
 // persistIncomingMessageWithFlow commits the normalized message and its
 // lifecycle/outbox fact but performs no provider or WebSocket work. Callers can
 // therefore place an acknowledgement boundary immediately after this returns.
-func (a *App) persistIncomingMessageWithFlow(account *models.WhatsAppAccount, contact *models.Contact, whatsappMsgID, msgType, content string, mediaInfo *MediaInfo, replyToWAMID string, flowResponseData map[string]any) (*models.Message, error) {
+func (a *App) persistIncomingMessageWithFlow(account *models.WhatsAppAccount, contact *models.Contact, whatsappMsgID, msgType, content string, mediaInfo *MediaInfo, replyToWAMID string, verifiedQuoteSender *coexistenceContactIdentity, flowResponseData map[string]any) (*models.Message, error) {
 	if account == nil || contact == nil || account.OrganizationID != contact.OrganizationID || strings.TrimSpace(whatsappMsgID) == "" {
 		return nil, errors.New("cannot save incoming message without account, contact and WAMID")
 	}
@@ -4216,7 +4227,7 @@ func (a *App) persistIncomingMessageWithFlow(account *models.WhatsAppAccount, co
 			// read-only target lookup: never acquire Conversation after Contact.
 			if strings.TrimSpace(replyToWAMID) != "" {
 				reply, replyErr := scoped.resolveWhatsAppMessage(account, whatsAppMessageLookup{
-					WAMID: replyToWAMID, ContactID: canonicalContact.ID,
+					WAMID: replyToWAMID, ContactID: canonicalContact.ID, reviewedQuoteSender: verifiedQuoteSender,
 				})
 				if replyErr == nil && newMessage {
 					message.IsReply, message.ReplyToMessageID = true, &reply.Message.ID
