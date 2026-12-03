@@ -1463,16 +1463,16 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 			return errors.New("authenticated incoming account is missing or ambiguous")
 		}
 		account := &accounts[0]
-		if !account.IsSMB {
+		persist := func(policy *incomingMessageAdmissionPolicy) error {
+			sender := coexistenceContactIdentity{Phone: message.From, UserID: message.FromUserID, ParentUserID: message.FromParentUserID}
 			var persistErr error
 			work, duplicate, persistErr = scoped.persistIncomingMessageForAccountWithAdmission(
-				phoneNumberID,
-				message,
-				profileName,
-				account,
-				nil,
+				phoneNumberID, message, profileName, account, policy, &sender,
 			)
 			return persistErr
+		}
+		if !account.IsSMB {
+			return persist(nil)
 		}
 
 		if lockErr := lockIncomingOrganizationPolicyScope(scoped.DB, organizationID); lockErr != nil {
@@ -1568,8 +1568,7 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 			return phoneErr
 		}
 		if phonePolicy != nil {
-			work, duplicate, phoneErr = scoped.persistIncomingMessageForAccountWithAdmission(phoneNumberID, message, profileName, account, phonePolicy)
-			return phoneErr
+			return persist(phonePolicy)
 		}
 		if admission.Blocked {
 			// A sender with no identity question (nobody in the tenant matches
@@ -1608,15 +1607,7 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 				policy.IdentityReviewRouteMode = incomingIdentityReviewRouteReviewedFuture
 				policy.IdentityReviewSelectorHash = selectorDigest
 			}
-			var persistErr error
-			work, duplicate, persistErr = scoped.persistIncomingMessageForAccountWithAdmission(
-				phoneNumberID,
-				message,
-				profileName,
-				account,
-				policy,
-			)
-			return persistErr
+			return persist(policy)
 		}
 
 		hold, _, holdErr := scoped.CreateOrReuseWhatsAppIdentityReviewHold(scoped.DB, &claim)
@@ -1636,23 +1627,15 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 				*hold.StoredHold.DecisionTargetContactID == visibleTarget {
 				routeMode = incomingIdentityReviewRouteReviewedFuture
 			}
-			var persistErr error
-			work, duplicate, persistErr = scoped.persistIncomingMessageForAccountWithAdmission(
-				phoneNumberID,
-				message,
-				profileName,
-				account,
-				&incomingMessageAdmissionPolicy{
-					CanonicalContactID:         visibleTarget,
-					SuppressAutomaticAI:        true,
-					SuppressionReason:          "whatsapp_identity_review:" + strings.TrimSpace(admission.Reason),
-					IdentityReviewHoldID:       hold.HoldID,
-					IdentityReviewReason:       strings.TrimSpace(admission.Reason),
-					IdentityReviewRouteMode:    routeMode,
-					IdentityReviewSelectorHash: selectorDigest,
-				},
-			)
-			return persistErr
+			return persist(&incomingMessageAdmissionPolicy{
+				CanonicalContactID:         visibleTarget,
+				SuppressAutomaticAI:        true,
+				SuppressionReason:          "whatsapp_identity_review:" + strings.TrimSpace(admission.Reason),
+				IdentityReviewHoldID:       hold.HoldID,
+				IdentityReviewReason:       strings.TrimSpace(admission.Reason),
+				IdentityReviewRouteMode:    routeMode,
+				IdentityReviewSelectorHash: selectorDigest,
+			})
 		}
 		_, _, stageErr := scoped.persistWhatsAppIdentityReviewEvent(
 			account,
