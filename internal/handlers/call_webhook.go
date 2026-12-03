@@ -364,7 +364,7 @@ func (a *App) resolveCallWebhookOrganizationID(phoneNumberID string) (uuid.UUID,
 	if a.tenantOrgID != uuid.Nil {
 		return a.tenantOrgID, nil
 	}
-	account, err := a.getWhatsAppAccountCached(phoneNumberID)
+	account, err := a.whatsAppWebhookAccount(phoneNumberID)
 	if err != nil {
 		return uuid.Nil, err
 	}
@@ -708,7 +708,7 @@ func (a *App) processCallPermissionReply(phoneNumberID, fromPhone string, reply 
 		return
 	}
 
-	account, err := a.getWhatsAppAccountCached(phoneNumberID)
+	account, err := a.whatsAppWebhookAccount(phoneNumberID)
 	if err != nil {
 		a.Log.Error("Failed to find account for call permission reply", "error", err)
 		return

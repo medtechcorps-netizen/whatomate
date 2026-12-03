@@ -2,11 +2,176 @@ package handlers
 
 import (
 	"context"
+	"encoding/json"
+	"net/http"
+	"net/http/httptest"
+	"strings"
+	"sync"
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/shridarpatil/whatomate/internal/config"
+	"github.com/shridarpatil/whatomate/internal/models"
+	"github.com/shridarpatil/whatomate/pkg/whatsapp"
+	"github.com/shridarpatil/whatomate/test/testutil"
 	"github.com/stretchr/testify/require"
 )
+
+func TestH1MediaFetchGrantsOneIntakeBeforeStorage(t *testing.T) {
+	for _, outcome := range []string{"stored", "cancel-drain"} {
+		t.Run(outcome, func(t *testing.T) {
+			organization := uuid.New()
+			provider := &coexistenceMediaServer{token: "synthetic"}
+			fetching, resume := make(chan struct{}), make(chan struct{})
+			var once sync.Once
+			releaseFetch := func() { once.Do(func() { close(resume) }) }
+			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+				if strings.HasPrefix(r.URL.Path, "/cdn/") {
+					close(fetching)
+					select {
+					case <-resume:
+					case <-r.Context().Done():
+						return
+					}
+				}
+				provider.handler(w, r)
+			}))
+			defer server.Close()
+			defer releaseFetch()
+			provider.baseURL = server.URL
+			store := newBlockingCoexistenceMediaStore()
+			defer store.release()
+			app := &App{Config: &config.Config{}, Log: testutil.NopLogger(), ObjectStore: store}
+			app.Config.Storage.Type = "s3"
+			app.WhatsApp = whatsapp.NewWithBaseURL(app.Log, server.URL)
+			account := &models.WhatsAppAccount{OrganizationID: organization, AccessToken: provider.token, APIVersion: "v21.0"}
+			var incoming IncomingTextMessage
+			require.NoError(t, json.Unmarshal([]byte(`{"type":"image","image":{"id":"attachment","mime_type":"image/jpeg"}}`), &incoming))
+			extracted := app.extractMessageContentForPersistence(incoming)
+			gate := &app.continuationAdmission
+			maximum := func() int { return 20 }
+			ctx, cancel := context.WithCancel(context.Background())
+			defer cancel()
+			writer, err := gate.acquireScopedClass(ctx, nil, 1, inboundContinuationPerformPriority, maximum,
+				organization.String(), inboundContinuationWriter, false)
+			require.NoError(t, err)
+			defer writer.release()
+			done := make(chan error, 1)
+			go func() { done <- app.hydrateExtractedIncomingMedia(ctx, incoming, account, &extracted, writer) }()
+			select {
+			case <-fetching:
+			case err := <-done:
+				t.Fatalf("missing attachment GET: %v", err)
+			case <-time.After(3 * time.Second):
+				t.Fatal("attachment GET did not start")
+			}
+			otherMedia := h1OrgAcquireAsync(t, gate, ctx, nil, 1, inboundContinuationPerformPriority,
+				maximum, organization.String(), inboundContinuationWriter)
+			reader := h1OrgAcquireAsync(t, gate, ctx, nil, 1, inboundContinuationPerformPriority,
+				maximum, organization.String(), inboundContinuationReader)
+			h1CapacityWaitQueue(t, gate, 1, 2)
+			wait, stop := context.WithTimeout(ctx, time.Second)
+			intake, err := gate.acquireIntake(wait, nil, maximum, organization.String())
+			stop()
+			require.NoError(t, err, "intake must progress during the read-only provider fetch")
+			defer intake.release()
+			otherWorkspace, err := gate.acquireScoped(ctx, nil, 1, inboundContinuationPerformPriority,
+				maximum, uuid.NewString(), inboundContinuationWriter)
+			require.NoError(t, err)
+			h1CapacityWaitQueue(t, gate, 3, 2)
+			otherWorkspace()
+			late := h1IntakeAsync(t, gate, ctx, nil, maximum, organization.String())
+			h1CapacityWaitQueue(t, gate, 2, 3)
+			// Even a replay retains its borrowed writer until return. Its
+			// post-commit hook must never detach the media writer's ownership.
+			intake.finishIntakeWrite(outcome == "stored")
+			if outcome == "cancel-drain" {
+				cancel()
+			}
+			releaseFetch()
+			if outcome == "stored" {
+				require.Eventually(t, func() bool {
+					gate.mu.Lock()
+					defer gate.mu.Unlock()
+					return gate.phases[organization.String()].mediaFetchState == mediaFetchDraining
+				}, 2*time.Second, time.Millisecond, "the GET must finish while intake still owns its turn")
+				select {
+				case <-store.putStarted:
+					t.Fatal("storage started before the borrowed intake finished")
+				case <-done:
+					t.Fatal("transfer ended before the borrowed intake finished")
+				default:
+				}
+				intake.release()
+				select {
+				case <-store.putStarted:
+				case <-time.After(3 * time.Second):
+					t.Fatal("storage did not resume after draining intake")
+				}
+				h1OrgBlocked(t, otherMedia)
+				h1OrgBlocked(t, reader)
+				h1OrgBlocked(t, late)
+				store.release()
+			}
+			select {
+			case err := <-done:
+				if outcome == "stored" {
+					require.NoError(t, err)
+					require.True(t, isTenantObjectKey(organization, extracted.Media.MediaURL))
+					require.EqualValues(t, 1, provider.downloadCalls.Load())
+				} else {
+					require.ErrorIs(t, err, context.Canceled)
+					require.ErrorIs(t, err, errIncomingMediaWriter)
+					require.Empty(t, extracted.Media.MediaURL)
+					select {
+					case <-store.putStarted:
+						t.Fatal("canceled drain must stop before creating an object")
+					default:
+					}
+				}
+			case <-time.After(3 * time.Second):
+				t.Fatal("transfer did not finish")
+			}
+			cancel()
+			intake.release()
+			writer.release()
+			h1OrgEmpty(t, gate)
+		})
+	}
+}
+
+func TestH1MediaFetchKeepsPermitIdentityAndPoolLimit(t *testing.T) {
+	ctx := context.Background()
+	maximum := func() int { return 4 }
+	var gate inboundContinuationAdmission
+	org := uuid.NewString()
+	writer, err := gate.acquireScopedClass(ctx, nil, 1, inboundContinuationFreshPriority, maximum,
+		org, inboundContinuationWriter, false)
+	require.NoError(t, err)
+	defer writer.release()
+	forbidden := func() ([]byte, error) { t.Fatal("an ineligible writer reached the provider"); return nil, nil }
+	_, err = writer.fetchMedia(ctx, uuid.NewString(), forbidden)
+	require.ErrorIs(t, err, errIncomingMediaWriter)
+	_, err = writer.fetchMedia(ctx, org, func() ([]byte, error) {
+		_, nested := writer.fetchMedia(ctx, org, forbidden)
+		require.ErrorIs(t, nested, errIncomingMediaWriter)
+		wait, cancel := context.WithTimeout(ctx, 50*time.Millisecond)
+		defer cancel()
+		_, refused := gate.acquireIntake(wait, nil, maximum, org)
+		require.ErrorIs(t, refused, context.DeadlineExceeded)
+		return nil, nil
+	})
+	require.NoError(t, err)
+	writer.release()
+	_, err = writer.fetchMedia(ctx, org, forbidden)
+	require.ErrorIs(t, err, errIncomingMediaWriter)
+	intake, err := gate.acquireIntake(ctx, nil, maximum, org)
+	require.NoError(t, err)
+	defer intake.release()
+	_, err = intake.fetchMedia(ctx, org, forbidden)
+	require.ErrorIs(t, err, errIncomingMediaWriter)
+}
 
 // Intake and ordinary helpers share the same grant/ownership oracle. Queue
 // inspection establishes ordering only; tests never change scheduler state.

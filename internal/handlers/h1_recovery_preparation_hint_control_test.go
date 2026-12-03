@@ -286,10 +286,10 @@ func TestH1RecoveryReader_PoolAndCompatibilityPolicy(t *testing.T) {
 			require.Equal(t, inboundContinuationWriter, p.inboundRecoveryPreparationMode())
 			ctx, cancel := context.WithTimeout(context.Background(), 15*time.Second)
 			defer cancel()
-			release, actual, err := p.acquirePreparationCapacity(ctx, f.works[0].OrganizationID, p.inboundRecoveryPreparationMode())
+			permit, actual, err := p.acquirePreparationCapacity(ctx, f.works[0].OrganizationID, p.inboundRecoveryPreparationMode())
 			require.NoError(t, err)
 			require.Equal(t, inboundContinuationUnscoped, actual)
-			release()
+			permit.release()
 			if route == "custom" {
 				require.NoError(t, p.RunOnce(ctx))
 				require.EqualValues(t, 1, calls.Load())

@@ -39,7 +39,9 @@ func TestH1ReaderPreparation_WriterFallbackBeginsAfterReaderSQLAndBeforeMedia(t 
 			var err error
 			if route == "media" {
 				work.Extracted.Media = &MediaInfo{MediaURL: "synthetic-media-id", MediaMimeType: "image/jpeg"}
-				_, err = x.prepareIncomingContinuation(ctx, &work, acquireWriter)
+				_, err = x.prepareIncomingContinuation(ctx, &work, func() (*inboundContinuationPermit, error) {
+					return nil, acquireWriter()
+				})
 			} else {
 				_, _, err = x.getOrCreatePreparedIncomingSessionWithWriter(work.OrganizationID, work.Contact.ID,
 					work.Account.Name, work.Message.From, 30, acquireWriter)

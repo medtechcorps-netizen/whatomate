@@ -41,6 +41,9 @@ type inboundContinuationOrganizationPhase struct {
 	applyQueued  [3]int
 	firstNormal  int
 	intakeQueued int
+	// One pre-ACK writer may use this otherwise idle writer turn while an
+	// attachment is fetched. The grant consumes the offer immediately.
+	mediaFetchState int
 	// nil is unsealed; an empty nonnil map is an exhausted intake snapshot.
 	intakeCohort map[*inboundContinuationAdmissionWaiter]struct{}
 }
@@ -58,6 +61,13 @@ const (
 )
 
 var errInboundContinuationAdmissionStopped = errors.New("inbound continuation admission stopped")
+
+const (
+	mediaFetchIdle = iota
+	mediaFetchOpen
+	mediaFetchBorrowed
+	mediaFetchDraining
+)
 
 const (
 	inboundContinuationUnscoped = iota
@@ -243,7 +253,11 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 		head := g.headLocked()
 		if head == waiter && fits {
 			overlapsCallbacks := intake && g.intakeCallbacks[organization]
-			if intake && !overlapsCallbacks {
+			overlapsMedia := intake && g.phases[organization].mediaFetchState == mediaFetchOpen
+			if overlapsMedia {
+				g.phases[organization].mediaFetchState = mediaFetchBorrowed
+			}
+			if intake && !overlapsCallbacks && !overlapsMedia {
 				phase := g.phases[organization]
 				if len(phase.intakeCohort) == 0 {
 					// Seal only on actual intake service. An empty writer turn may
@@ -267,7 +281,7 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 				phase := g.phases[organization]
 				phase.activeMode = mode
 				phase.active++
-				if priority != inboundContinuationApplyPriority && !overlapsCallbacks {
+				if priority != inboundContinuationApplyPriority && !overlapsCallbacks && !overlapsMedia {
 					phase.fixed = true
 					if !intake && phase.normalGrants < phase.limit {
 						phase.normalGrants++
@@ -276,7 +290,9 @@ func (g *inboundContinuationAdmission) acquireScopedClass(ctx context.Context, s
 			}
 			g.notifyLocked()
 			g.mu.Unlock()
-			return &inboundContinuationPermit{gate: g, organization: organization, weight: weight, overlapsCallbacks: overlapsCallbacks}, nil
+			return &inboundContinuationPermit{gate: g, organization: organization, weight: weight,
+				overlapsCallbacks: overlapsCallbacks, overlapsMedia: overlapsMedia,
+				preparationWriter: !intake && mode == inboundContinuationWriter && weight == 1}, nil
 		}
 		changed := g.changed
 		g.mu.Unlock()
@@ -299,6 +315,8 @@ type inboundContinuationPermit struct {
 	callbackOrganization string
 	weight               int
 	overlapsCallbacks    bool
+	overlapsMedia        bool
+	preparationWriter    bool
 }
 
 func inboundContinuationRelease(permit *inboundContinuationPermit, err error) (func(), error) {
@@ -329,6 +347,11 @@ func (p *inboundContinuationPermit) finishIntakeWrite(ordered bool) {
 	}
 	g.mu.Lock()
 	defer g.mu.Unlock()
+	if p.overlapsMedia {
+		// Retain this writer through its complete projection/reload. Its final
+		// release wakes the fetch without admitting another intake in its place.
+		return
+	}
 	for ordered && p.organization != "" && g.intakeCallbacks[p.organization] {
 		changed := g.changed
 		g.mu.Unlock()
@@ -353,6 +376,72 @@ func (p *inboundContinuationPermit) finishIntakeWrite(ordered bool) {
 		g.refreshPhasesLocked()
 		g.notifyLocked()
 	}
+}
+
+// A failed or already-completed preparation may still own its initial permit.
+// Heartbeat drain and the lease-guarded terminal write need its SQL credit,
+// but no longer perform workspace preparation or change message ownership.
+func (p *inboundContinuationPermit) finishPreparation() {
+	g := p.gate
+	if g == nil {
+		return
+	}
+	g.mu.Lock()
+	defer g.mu.Unlock()
+	if p.organization != "" {
+		p.leaveOrganizationLocked()
+		g.refreshPhasesLocked()
+		g.notifyLocked()
+	}
+}
+
+var errIncomingMediaWriter = errors.New("incoming media preparation writer unavailable")
+
+// The existing one-credit writer remains charged and excludes all other
+// continuation effects. Only one pre-ACK intake can overlap the two Graph
+// GETs. Close that opportunity and drain it before any storage or SQL write.
+func (p *inboundContinuationPermit) fetchMedia(ctx context.Context, organization string, fetch func() ([]byte, error)) (data []byte, err error) {
+	if p == nil {
+		return fetch() // ordinary callers without continuation scheduling
+	}
+	g := p.gate
+	if g == nil {
+		return nil, errIncomingMediaWriter
+	}
+	g.mu.Lock()
+	phase := g.phases[organization]
+	if !p.preparationWriter || p.organization != organization || p.weight != 1 || phase == nil ||
+		phase.active != 1 || phase.activeMode != inboundContinuationWriter || phase.mediaFetchState != mediaFetchIdle ||
+		g.intakeCallbacks[organization] {
+		g.mu.Unlock()
+		return nil, errIncomingMediaWriter
+	}
+	phase.mediaFetchState = mediaFetchOpen
+	g.notifyLocked()
+	g.mu.Unlock()
+	defer func() {
+		drain, cancel := context.WithTimeout(ctx, 20*time.Second)
+		defer cancel()
+		g.mu.Lock()
+		defer g.mu.Unlock()
+		borrowed := phase.mediaFetchState == mediaFetchBorrowed
+		phase.mediaFetchState = mediaFetchDraining
+		defer func() { phase.mediaFetchState = mediaFetchIdle }()
+		for phase.active > 1 && drain.Err() == nil {
+			changed := g.changed
+			g.mu.Unlock()
+			select {
+			case <-changed:
+			case <-drain.Done():
+			}
+			g.mu.Lock()
+		}
+		if borrowed && drain.Err() != nil {
+			data = nil
+			err = fmt.Errorf("wedge guard: drain incoming media writer: %w: %w", errIncomingMediaWriter, drain.Err())
+		}
+	}()
+	return fetch()
 }
 
 func (p *inboundContinuationPermit) release() {
@@ -495,6 +584,9 @@ func (g *inboundContinuationAdmission) eligibleLocked(waiter *inboundContinuatio
 		return true
 	}
 	phase := g.phases[waiter.organization]
+	if phase != nil && phase.mediaFetchState == mediaFetchOpen {
+		return waiter.intake
+	}
 	if g.intakeCallbacks[waiter.organization] {
 		// Recovery, model work and apply retain the original writer fence
 		// until the message has its inbox link. Only another pre-ACK intake

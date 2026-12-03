@@ -16,6 +16,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5/pgconn"
 	"github.com/shridarpatil/whatomate/internal/access"
 	channelapi "github.com/shridarpatil/whatomate/internal/channel"
 	"github.com/shridarpatil/whatomate/internal/contactutil"
@@ -747,6 +748,9 @@ func (a *App) SendOutgoingMessage(ctx context.Context, req OutgoingMessageReques
 					}
 					return
 				}
+				if delivery.settledDuringReceiptWait != nil {
+					return
+				}
 				finalErr := delivery.sendErr
 				if delivery.policyErr != nil {
 					finalErr = delivery.policyErr
@@ -789,6 +793,9 @@ func (a *App) SendOutgoingMessage(ctx context.Context, req OutgoingMessageReques
 				)
 			}
 			return nil, deliveryErr
+		}
+		if delivery.settledDuringReceiptWait != nil {
+			return delivery.settledDuringReceiptWait, nil
 		}
 		finalErr := delivery.sendErr
 		if delivery.policyErr != nil {
@@ -835,11 +842,12 @@ func (a *App) SendOutgoingMessage(ctx context.Context, req OutgoingMessageReques
 }
 
 type outgoingDeliveryResult struct {
-	contact           models.Contact
-	whatsAppMessageID string
-	sendErr           error
-	policyErr         error
-	providerAttempted bool
+	settledDuringReceiptWait *models.Message
+	contact                  models.Contact
+	whatsAppMessageID        string
+	sendErr                  error
+	policyErr                error
+	providerAttempted        bool
 }
 
 // deliverOutgoingMessage linearizes the final policy decision and provider
@@ -1012,7 +1020,11 @@ func (a *App) deliverOutgoingMessage(
 		outgoingDeliveryRecoveryTimeout,
 	)
 	defer cancelRecovery()
-	if recoveryErr := a.recoverOutgoingDeliveryResult(recoveryContext, msg, &result); recoveryErr != nil {
+	// The detached worker and the staff Inbox route run after their request
+	// transactions finish. Synchronous automation can still hold a policy
+	// fence that an echo needs in order to release this same receipt.
+	canWaitForReceipt := a == a.rootApp() && (opts.Async || req.legacyWhatsAppReply != nil)
+	if recoveryErr := a.recoverOutgoingDeliveryResult(recoveryContext, msg, &result, canWaitForReceipt); recoveryErr != nil {
 		return result, fmt.Errorf(
 			"persist provider-attempt result after transaction failure: %w (original error: %v)",
 			recoveryErr,
@@ -1397,51 +1409,70 @@ func (a *App) recoverOutgoingDeliveryResult(
 	ctx context.Context,
 	pendingMessage *models.Message,
 	result *outgoingDeliveryResult,
+	canWaitForReceipt bool,
 ) error {
-	return a.outgoingTenantTransaction(
-		ctx,
-		pendingMessage.OrganizationID,
-		func(tx *gorm.DB) error {
-			// Assigning the WAMID makes the message owner trigger take the
-			// organization row FOR SHARE NOWAIT. The provider transaction fails
-			// there whenever a policy fence (for example a Coexistence admission
-			// waiting for the shadow that transaction held across Meta) owns the
-			// row. Wait for it here, before any other lock, so the captured result
-			// is recorded rather than lost to the same NOWAIT. Residual: the wait
-			// is bounded by outgoingDeliveryRecoveryTimeout (10 s), while a fence
-			// holder can itself wait up to the 30 s Meta timeout for a shadow that
-			// another reply holds across Meta. Recovery then times out and the
-			// Meta-accepted reply stays pending without its WAMID, as it did
-			// before this wait existed.
-			if err := channelapi.LockLegacyMetaOrganization(tx, pendingMessage.OrganizationID); err != nil {
+	var busyReceipt string
+	settle := func(tx *gorm.DB) error {
+		if busyReceipt != "" {
+			// Match inbound admission order. This transaction owns no account,
+			// organization or message row while it waits for the provider ID.
+			if err := database.LockWhatsAppWAMIDScopes(tx, pendingMessage.OrganizationID, busyReceipt); err != nil {
 				return err
 			}
-			var message models.Message
-			if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
-				Where(
-					"id = ? AND organization_id = ?",
-					pendingMessage.ID,
-					pendingMessage.OrganizationID,
-				).
-				First(&message).Error; err != nil {
-				return err
-			}
-			if message.Status != models.MessageStatusPending {
-				result.whatsAppMessageID = message.WhatsAppMessageID
-				if message.Status == models.MessageStatusFailed && message.ErrorMessage != "" {
-					result.sendErr = errors.New(message.ErrorMessage)
-				}
+		}
+		// The owner trigger takes the organization row FOR SHARE NOWAIT.
+		// Wait for it before the pending message row. An inbound admission
+		// may still hold the organization after the provider transaction
+		// released its shadow. Both waits share the recovery deadline.
+		if err := channelapi.LockLegacyMetaOrganization(tx, pendingMessage.OrganizationID); err != nil {
+			return err
+		}
+		var message models.Message
+		if err := tx.Clauses(clause.Locking{Strength: "UPDATE"}).
+			Where(
+				"id = ? AND organization_id = ?",
+				pendingMessage.ID,
+				pendingMessage.OrganizationID,
+			).
+			First(&message).Error; err != nil {
+			return err
+		}
+		if message.Status != models.MessageStatusPending {
+			if busyReceipt != "" {
+				// Our previous UPDATE rolled back with the row still pending.
+				// Another transaction settled it. Return its exact status and
+				// leave the winner's notifications to that transaction.
+				result.settledDuringReceiptWait = &message
 				return nil
 			}
-			return persistOutgoingDeliveryResult(
-				tx,
-				&message,
-				result.contact.ID,
-				result.whatsAppMessageID,
-				result.sendErr,
-			)
-		},
-	)
+			result.whatsAppMessageID = message.WhatsAppMessageID
+			if message.Status == models.MessageStatusFailed && message.ErrorMessage != "" {
+				result.sendErr = errors.New(message.ErrorMessage)
+			}
+			return nil
+		}
+		err := persistOutgoingDeliveryResult(
+			tx,
+			&message,
+			result.contact.ID,
+			result.whatsAppMessageID,
+			result.sendErr,
+		)
+		var pgErr *pgconn.PgError
+		if canWaitForReceipt && result.whatsAppMessageID != "" &&
+			errors.As(err, &pgErr) && pgErr.Code == "55P03" &&
+			pgErr.Message == "WhatsApp WAMID admission is busy; retry the complete transaction" {
+			busyReceipt = result.whatsAppMessageID
+		}
+		return err
+	}
+	err := a.outgoingTenantTransaction(ctx, pendingMessage.OrganizationID, settle)
+	if err != nil && busyReceipt != "" && ctx.Err() == nil {
+		// Only a definitively refused pending-row UPDATE reaches this retry.
+		// Reuse the recovery deadline and captured provider result.
+		return a.outgoingTenantTransaction(ctx, pendingMessage.OrganizationID, settle)
+	}
+	return err
 }
 
 // settleOutgoingFailureBeforeProvider owns the known-no-provider failure
