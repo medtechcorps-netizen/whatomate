@@ -67,7 +67,7 @@ def validate_reseller(r):
 
 
 def vocabulary(runner):
-    raw = runner.run(["git", "show", "4ce26e21a7ec0bc7cf5080cfe253a35bd347b882:internal/models/roles.go"])
+    raw = runner.run(["git", "show", "8aeccfee136fc85b41f0978ffe0925f93b2c8999:internal/models/roles.go"])
     require(sha(raw) == "91712a392a05252f83177178eeb2888f45efce53c6f3887d743369b7a59b36af")
     roles = raw.decode("utf-8")
     constants = dict(re.findall(r'^\s*((?:Resource|Action)\w+)\s*=\s*"([^"]+)"', roles, re.M))
