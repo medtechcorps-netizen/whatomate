@@ -10,6 +10,8 @@ from __future__ import annotations
 import argparse
 import base64
 import copy
+from contextlib import contextmanager
+from datetime import timedelta
 import hashlib
 import ipaddress
 import json
@@ -31,9 +33,14 @@ import release_record
 import schema_change
 import do_app
 import ship_common
+import stage_contract
+import stage_fixture
+import stage_restore_contract
+import stage_restore_overlay
 
 REPOSITORY = "medtechcorps-netizen/whatomate"
 CONTEXT = "rereply-staging"
+ACTIVE_RELEASE_STATUSES = ("queued", "in_progress", "waiting", "pending", "requested")
 MIN_PRODUCT_SHA = "cfcc085b11f87cbffa887f1ad7390f1ca6ba0f6b"
 AMBIENT = ("DIGITALOCEAN_ACCESS_TOKEN", "DIGITALOCEAN_TOKEN", "DIGITALOCEAN_CONTEXT",
            "DO_ACCESS_TOKEN", "DO_TOKEN", "DOCTL_CONTEXT", "DOCTL_CONFIG", "DOCTL_API_URL", "DOCTL_ACCESS_TOKEN")
@@ -85,6 +92,89 @@ def one(value):
         value = value[0]
     require(isinstance(value, dict), "provider-shape")
     return value
+
+
+restore_spec = stage_restore_overlay.restore_spec
+
+
+def read_restore_input(path, limit, runner):
+    path = private_path(path, runner.root)
+    require(path.is_file(), "restore-audit-file")
+    check_private_state(path, runner)
+    with path.open("rb") as stream:
+        raw = stream.read(limit + 1)
+    require(0 < len(raw) <= limit, "restore-audit-file-size")
+    return raw
+
+
+def read_fork_audit(path, pin, started_at, runner):
+    require(isinstance(pin, str) and SHA.fullmatch(pin), "restore-audit-pin")
+    raw = read_restore_input(path, 8 * 1024 * 1024, runner)
+    require(hashlib.sha256(raw).hexdigest() == pin, "restore-audit-file-pin")
+    require(isinstance(started_at, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}T[0-9]{2}:[0-9]{2}:[0-9]{2}Z", started_at),
+            "restore-audit-start-time")
+    return object_json(raw), pin, started_at
+
+
+def verify_fork_audit(audit, source, restored):
+    """Bind an independently pinned, contemporaneous HTTP archive to both inventory reads."""
+    document, pin, started_at = audit
+    endpoint = "https://api.digitalocean.com/v2/databases"
+    def timestamp(value):
+        try:
+            return stage_restore_contract.provider_instant(value)
+        except (ValueError, OverflowError):
+            raise Refused("restore-audit-timestamp") from None
+
+    def body(content):
+        require(content["mimeType"].split(";", 1)[0].strip().lower() == "application/json",
+                "restore-audit-json")
+        raw = content["text"]
+        if content.get("encoding") == "base64":
+            raw = base64.b64decode(raw, validate=True)
+        else:
+            require("encoding" not in content, "restore-audit-encoding")
+        return object_json(raw)
+
+    def identity(observed, live):
+        require(all(observed[key] == live[key] for key in ("id", "name", "engine", "region", "private_network_uuid"))
+                and str(observed["version"]) == str(live["version"]) == "17"
+                and timestamp(observed["created_at"]) == timestamp(live["created_at"]), "restore-audit-cluster")
+        return timestamp(observed["created_at"])
+
+    try:
+        entries = document["log"]["entries"]
+        require(document["log"]["version"] == "1.2" and type(entries) is list and 2 <= len(entries) <= 64, "restore-audit-har")
+        source_reads, creates = [], []
+        for entry in entries:
+            req = entry["request"]
+            if req["method"] == "GET" and req["url"] == endpoint + "/" + source["id"]:
+                source_reads.append(entry)
+            if req["method"] not in ("GET", "HEAD", "OPTIONS"):
+                require(req["method"] == "POST" and req["url"] == endpoint, "restore-audit-exchange")
+                creates.append(entry)
+        require(len(source_reads) == len(creates) == 1, "restore-audit-exchange")
+        read, create = source_reads[0], creates[0]
+        require(read["response"]["status"] == 200 and create["response"]["status"] == 201, "restore-audit-status")
+        original = body(read["response"]["content"])["database"]
+        accepted = body(create["response"]["content"])["database"]
+        request = body(create["request"]["postData"])
+        original_created, restored_created = identity(original, source), identity(accepted, restored)
+        require(request["name"] == restored["name"] and all(request[key] == accepted[key] == original[key]
+                for key in ("engine", "version", "region", "private_network_uuid")), "restore-audit-target")
+        restore = request["backup_restore"]
+        require(set(restore) == {"database_name", "backup_created_at"} and restore["database_name"] == source["name"],
+                "restore-audit-source")
+        start = timestamp(started_at)
+        expected_point = (start[0] - timedelta(hours=1), 0)
+        recovery = expected_point[0].strftime("%Y-%m-%dT%H:%M:%SZ")
+        require(timestamp(restore["backup_created_at"]) == expected_point and original_created <= expected_point
+                and start <= restored_created and start <= timestamp(read["startedDateTime"]) <= timestamp(create["startedDateTime"]),
+                "restore-audit-time")
+    except (KeyError, TypeError, ValueError, AttributeError, OverflowError, RecursionError):
+        raise Refused("restore-audit-shape") from None
+    return {"evidence": "pinned-fork-http-archive", "fork_har_sha256": pin, "drill_started_at": started_at,
+            "recovery_point": recovery, "fork_requested_at": create["startedDateTime"], "restored_created_at": restored["created_at"]}
 
 
 def private_path(path, root=ROOT):
@@ -263,6 +353,16 @@ def normalize_doctl_config(path, team_sha256, runner):
             temporary.unlink()
 
 
+@contextmanager
+def maintenance_lock(path):
+    descriptor = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
+    os.close(descriptor)
+    try:
+        yield
+    finally:
+        path.unlink()
+
+
 class Runner:
     def __init__(self, root=ROOT):
         self.root = root
@@ -283,6 +383,13 @@ class Runner:
 
     def git(self, *args):
         return self.run(["git", *args]).decode().strip()
+
+    def release_idle(self, reason="staging-release-active-or-unknown"):
+        for status in ACTIVE_RELEASE_STATUSES:
+            value = object_json(self.run(["gh", "api", "--hostname", "github.com",
+                f"repos/{REPOSITORY}/actions/workflows/ship.yml/runs?status={status}&per_page=1"]))
+            require(type(value) is dict and type(value.get("total_count")) is int and value["total_count"] == 0 and
+                    value.get("workflow_runs") == [], reason)
 
     def do(self, config, *args, input=None):
         raw = self.run(["doctl", "--config", str(config), "--context", CONTEXT,
@@ -321,9 +428,10 @@ class Setup:
             check_private_state(self.state_path, runner)
         self.state = object_json(self.state_path.read_bytes()) if self.state_path.exists() else None
         self.production = object_json((runner.root / "release/deployment/ship-target.json").read_bytes())
+        self.staging_pins = object_json((runner.root / "release/deployment/ship-target-staging.json").read_bytes())
         self.template = object_json((runner.root / "release/staging/app-spec.template.yaml").read_bytes())
 
-    def preflight(self):
+    def preflight(self, *, reconciling=None):
         require(not any(name in os.environ for name in AMBIENT), "ambient-digitalocean-credential")
         check_doctl_config(self.config)
         r, t = self.runner, self.target
@@ -347,6 +455,7 @@ class Setup:
         require(all(isinstance(c, dict) and isinstance(c.get("name"), str) and
                     digest(c["name"]) != self.production["postgres"]["cluster_name_sha256"] for c in clusters), "production-cluster-visible")
         self.apps = apps
+        self.cluster_inventory = clusters
         self.clusters = {}
         for key, engine, name in (("postgres_id", "pg", "rereply-staging-pg"),
                                   ("valkey_id", "valkey", "rereply-staging-valkey")):
@@ -360,7 +469,8 @@ class Setup:
             self.clusters[key] = cluster
         if self.state:
             require(self.state.get("schema_version") == 1 and self.state.get("target") == t, "private-target-drift")
-            require(not self.state.get("pending_operation"), "operation-needs-reconciliation")
+            pending = self.state.get("pending_operation")
+            require(not pending or pending == reconciling, "operation-needs-reconciliation")
         return head
 
     def verify_images(self):
@@ -409,6 +519,36 @@ class Setup:
         self.state.pop("pending_operation", None)
         save_private(self.state_path, self.state)
 
+    def postgres_endpoint(self, cluster_id, *, private):
+        args = ["databases", "connection", cluster_id]
+        if private:
+            args.append("--private")
+        connection = one(self.runner.do(self.config, *args))
+        host, port = connection.get("host"), connection.get("port")
+        require(connection.get("ssl") is True and isinstance(host, str) and host, "database-connection")
+        try:
+            address = ipaddress.ip_address(host)
+        except ValueError:
+            host = host.removesuffix(".")
+            require(len(host) <= 253 and all(re.fullmatch(r"[A-Za-z0-9](?:[A-Za-z0-9-]{0,61}[A-Za-z0-9])?", label)
+                                            for label in host.split(".")), "database-connection")
+        else:
+            require("%" not in host, "database-connection")
+            host = f"[{address}]" if address.version == 6 else str(address)
+        if isinstance(port, str) and re.fullmatch(r"[0-9]{1,5}", port):
+            port = int(port)
+        require(type(port) is int and 0 < port <= 65535, "database-connection")
+        return f"{host.lower()}:{port}"
+
+    def postgres_urls(self, cluster_id, endpoint):
+        urls = {}
+        for user in ("doadmin", "rereply_app"):
+            credential = one(self.runner.do(self.config, "databases", "user", "get", cluster_id, user))
+            require(credential.get("name") == user and isinstance(credential.get("password"), str) and credential["password"], "database-user")
+            password = urllib.parse.quote(credential["password"], safe="")
+            urls[user] = f"postgresql://{user}:{password}@{endpoint}/rereply?sslmode=require"
+        return urls
+
     def db(self, operator_ip):
         require(self.state is None, "bootstrap-state-exists")
         try:
@@ -421,18 +561,9 @@ class Setup:
             allowed = any(rule["type"] == "ip_addr" and address in ipaddress.ip_network(rule["value"], strict=False) for rule in rules)
             require(allowed, "add-operator-ip-in-database-console")
         generated = {name: secrets.token_urlsafe(36) for name in SECRET_NAMES}
-        pg_public, pg_private = {}, {}
-        for private, output in ((False, pg_public), (True, pg_private)):
-            command = ["databases", "connection", self.target["postgres_id"]]
-            if private:
-                command.append("--private")
-            connection = one(self.runner.do(self.config, *command))
-            require(connection.get("ssl") is True and isinstance(connection.get("host"), str), "database-connection")
-            for user in ("doadmin", "rereply_app"):
-                credential = one(self.runner.do(self.config, "databases", "user", "get", self.target["postgres_id"], user))
-                require(credential.get("name") == user and isinstance(credential.get("password"), str) and credential["password"], "database-user")
-                output[user] = "postgresql://{}:{}@{}:{}/rereply?sslmode=require".format(
-                    user, urllib.parse.quote(credential["password"], safe=""), connection["host"], int(connection["port"]))
+        pg = self.target["postgres_id"]
+        pg_public = self.postgres_urls(pg, self.postgres_endpoint(pg, private=False))
+        pg_private = self.postgres_urls(pg, self.postgres_endpoint(pg, private=True))
         valkey = one(self.runner.do(self.config, "databases", "connection", self.target["valkey_id"], "--private"))
         require(isinstance(valkey.get("uri"), str) and valkey["uri"].startswith("rediss://"), "valkey-tls-required")
         self.state = {"schema_version": 1, "target": self.target, "images": self.images, "product": self.latest._asdict(),
@@ -460,7 +591,7 @@ class Setup:
                   "default_admin": {"email": self.state["canary"]["admin_email"], "password": self.state["secrets"]["admin_password"], "full_name": "Synthetic staging administrator"}}
         return "\n".join("[" + section + "]\n" + "\n".join(key + " = " + json.dumps(value) for key, value in entries.items()) for section, entries in values.items())
 
-    def build_spec(self):
+    def build_spec(self, product_images=None):
         s, t = self.state, self.target
         require(s and s.get("database_verified"), "database-not-verified")
         values = {**s["secrets"], "vpc_id": t["vpc_id"], "pg_name": self.clusters["postgres_id"]["name"],
@@ -482,7 +613,8 @@ class Setup:
                 return [fill(item) for item in value]
             return value
         spec = fill(self.template)
-        refs = {key: ship_common.IMAGE_REPOSITORY[key] + "@" + value for key, value in s["product"]["images"].items()}
+        images = s["product"]["images"] if product_images is None else product_images
+        refs = {key: ship_common.IMAGE_REPOSITORY[key] + "@" + value for key, value in images.items()}
         refs["graph-stub"] = self.images["graph-stub"]
         for component in spec["services"] + spec["jobs"]:
             kind = {"omnitech-web": "web", "rereply-rls-migrate": "web"}.get(component["name"], component["name"])
@@ -552,6 +684,152 @@ class Setup:
                     require(type(internal_ports) is list and internal_ports == item["internal_ports"] == [], "staging-service-drift")
                     require(live.get("http_port") == item["http_port"] and live.get("protocol", "HTTP") == "HTTP" and
                             (live.get("health_check") or {}).get("http_path") == item["health_check"]["http_path"] and not live.get("run_command"), "staging-service-drift")
+
+    def restore_inventory(self, restored_id, app_id):
+        t = self.target
+        by_id = {cluster.get("id"): cluster for cluster in self.cluster_inventory}
+        require(len(self.cluster_inventory) == 3 and set(by_id) == {t["postgres_id"], t["valkey_id"], restored_id}
+                and len({cluster["name"] for cluster in by_id.values()}) == 3, "restore-cluster-inventory")
+        restored = by_id[restored_id]
+        require(restored.get("engine") == "pg" and str(restored.get("version")) == "17" and
+                restored.get("status") == "online" and restored.get("region") == "sgp1" and
+                restored.get("private_network_uuid") == t["vpc_id"] and
+                re.fullmatch(r"[a-z0-9](?:[a-z0-9-]*[a-z0-9])?", restored["name"]), "restore-postgres-shape")
+        require([app.get("id") for app in self.apps] == [app_id], "restore-app-inventory")
+        for cluster_id in by_id:
+            rules = self.firewall(cluster_id)
+            require([(rule["type"], rule["value"]) for rule in rules] == [("app", app_id)], "restore-firewall")
+        return restored
+
+    def restore_observation(self, app_id, *, ordinary_target=None):
+        """Compare the live and exact active specs, including provider secret representations."""
+        app = one(self.runner.do(self.config, "apps", "get", app_id))
+        require(app.get("id") == app_id and not any(app.get(key) for key in (
+                "pending_deployment", "in_progress_deployment", "pinned_deployment")), "restore-app-transition")
+        origin = stage_contract.stage_origin(app.get("default_ingress"), self.production["default_ingress_sha256"])
+        require(digest(origin) == self.state.get("origin_sha256"), "restore-app-origin")
+        active = app.get("active_deployment") or {}
+        require(canonical_uuid(active.get("id")) and active.get("phase") == "ACTIVE", "restore-active-deployment")
+        dep = one(self.runner.do(self.config, "apps", "get-deployment", app_id, active["id"]))
+        require(dep.get("id") == active["id"] and dep.get("phase") == "ACTIVE", "restore-active-deployment")
+        spec = app.get("spec")
+        images = stage_contract.image_set(spec)
+        if ordinary_target is None:
+            before = stage_contract.projection(spec)
+            expected = stage_contract.projection(self.build_spec(product_images=images))
+            require(ship_common.canonical_payload_bytes(before) == ship_common.canonical_payload_bytes(expected),
+                    "restore-source-template")
+        else:
+            stage_contract.validate_spec(spec, ordinary_target, self.template, images)
+        material = stage_contract.spec_fingerprint(spec)
+        require(material == stage_contract.spec_fingerprint(dep.get("spec")), "restore-active-spec-drift")
+        if "spec" in active:
+            require(material == stage_contract.spec_fingerprint(active["spec"]), "restore-active-spec-drift")
+        require(do_app.migration_succeeded(dep, job_name="rereply-rls-migrate", web_digest=images["web"]),
+                "restore-source-migration")
+        return spec, images, (active["id"], material, app.get("updated_at"))
+
+    def restore_plan(self, team_hash, restored_id, *, fork_audit=None, proposed_stage_target=None, component_preflight=None,
+                     owner_components=False):
+        require(component_preflight is None or (fork_audit and proposed_stage_target), "restore-component-preflight-arguments")
+        require(not owner_components or (fork_audit and proposed_stage_target and component_preflight is None),
+                "restore-owner-component-arguments")
+        plan, binding, logical = self.restore_material(team_hash, restored_id, fork_audit=fork_audit,
+                                                       proposed_stage_target=proposed_stage_target)
+        if component_preflight is not None or owner_components:
+            try:
+                if owner_components:
+                    receipt = stage_restore_overlay.owner_preflight(plan["protected_preflight"])
+                    pin = ship_common.sha256_value(receipt)
+                else:
+                    path, pin = component_preflight
+                    receipt = ship_common.loads_strict(read_restore_input(path, 16384, self.runner),
+                                                       code="input-invalid:restore-component-receipt")
+                require(type(receipt) is dict and type(receipt.get("component_session_target")) is dict,
+                        "restore-component-preflight-receipt")
+                submitted = stage_restore_overlay.apply_commands(logical, receipt["component_session_target"])
+                proposal = stage_restore_overlay.review_proposal(binding, plan["protected_preflight"], receipt, pin, logical,
+                                                                submitted, owner=owner_components)
+            except ship_common.ReleaseError as exc:
+                raise Refused(exc.code) from None
+            plan["component_command_proposal"] = proposal
+            plan["component_command_proposal_sha256"] = ship_common.sha256_value(proposal)
+        return plan
+
+    def restore_material(self, team_hash, restored_id, *, fork_audit=None, proposed_stage_target=None):
+        """Only the plan is public. The intended update stays in process memory."""
+        try:
+            pins = stage_contract.validate_pins(self.staging_pins, self.production)
+            require(team_hash == pins["team_uuid_sha256"] == self.target.get("team_sha256"), "restore-team")
+            state = self.state or {}
+            app_id = state.get("app_id")
+            require(canonical_uuid(app_id) and digest(app_id) == pins["app_id_sha256"], "restore-app-id")
+            require(canonical_uuid(restored_id) and restored_id not in (app_id, self.target.get("postgres_id"),
+                    self.target.get("valkey_id"), self.target.get("vpc_id")), "restore-cluster-id")
+            head = self.preflight()
+            restored = self.restore_inventory(restored_id, app_id)
+            restored_name = restored["name"]
+            audit = read_fork_audit(*fork_audit, self.runner) if fork_audit else None
+            pitr = verify_fork_audit(audit, self.clusters["postgres_id"], restored) if audit else None
+            require(state.get("images") == self.images, "staging-image-change-requires-review")
+            self.verify_images()
+            spec, images, observation = self.restore_observation(app_id)
+            target_hashes = {}
+            if proposed_stage_target:
+                require(pitr, "restore-target-needs-fork-audit")
+                current = stage_fixture.export_target(state, pins, self.production, self.template)
+                stage_contract.validate_spec(spec, current, self.template, images)
+                expected = {**current, "postgres_id": restored_id, "postgres_name": restored_name}
+                candidate = object_json(read_restore_input(proposed_stage_target, 1024 * 1024, self.runner))
+                require(ship_common.canonical_payload_bytes(candidate) == ship_common.canonical_payload_bytes(expected),
+                        "restore-proposed-stage-target")
+                target_hashes = {"current_stage_target_sha256": ship_common.sha256_value(current),
+                                 "proposed_stage_target_sha256": ship_common.sha256_value(candidate)}
+            source_id = self.target["postgres_id"]
+            source_endpoint = self.postgres_endpoint(source_id, private=True)
+            restored_endpoint = self.postgres_endpoint(restored_id, private=True)
+            require(source_endpoint != restored_endpoint, "restore-endpoint-alias")
+            urls = self.postgres_urls(restored_id, restored_endpoint)
+            planned = restore_spec(spec, restored_name, urls)
+            require(head == self.preflight(), "restore-inventory-changed")
+            again = self.restore_inventory(restored_id, app_id)
+            require(restored_name == again["name"], "restore-inventory-changed")
+            if audit:
+                require(pitr == verify_fork_audit(audit, self.clusters["postgres_id"], again), "restore-inventory-changed")
+            require(observation == self.restore_observation(app_id)[2], "restore-observation-changed")
+            plan = {"schema_version": 1, "mode": "restore-switch-plan", "source_sha": head,
+                    "team_sha256": team_hash, "app_id_sha256": digest(app_id),
+                    "deployment_id_sha256": digest(observation[0]), "source_postgres_id_sha256": digest(source_id),
+                    "restored_postgres_id_sha256": digest(restored_id), "restored_name_sha256": digest(restored_name),
+                    "valkey_id_sha256": digest(self.target["valkey_id"]), "images": images,
+                    "before_public_spec_sha256": ship_common.sha256_value(stage_contract.projection(spec)),
+                    "planned_public_spec_sha256": ship_common.sha256_value(stage_contract.projection(planned)),
+                    "database_components": ["staging-runtime", "staging-owner"], "secret_url_slots": 3,
+                    "protected_stage_eligible": False, "provider_writes": 0,
+                    "outstanding": ["pitr-source-and-time-evidence", "reviewed-stage-target-handoff",
+                                    "journaled-update-and-recovery", "protected-stage-and-crm-13"]}
+            if pitr:
+                plan["pitr"] = pitr
+                plan["outstanding"].remove("pitr-source-and-time-evidence")
+                plan["handoff"] = {"team_sha256": team_hash, "app_id_sha256": digest(app_id),
+                    "current_deployment_sha256": digest(observation[0]), "vpc_id_sha256": digest(self.target["vpc_id"]),
+                    "postgres_id_sha256": digest(restored_id), "postgres_name_sha256": digest(restored_name),
+                    "retained_postgres_id_sha256": digest(source_id), "valkey_id_sha256": digest(self.target["valkey_id"]),
+                    "proposed_stage_target_verified": bool(target_hashes), **target_hashes}
+            binding = None
+            if target_hashes:
+                require(isinstance(observation[2], str) and observation[2], "restore-app-update-time")
+                binding = {"plan": copy.deepcopy(plan), "source_spec": observation[1],
+                           "source_updated": digest(observation[2]), "target_spec": stage_contract.spec_fingerprint(planned),
+                           "owner_state": ship_common.sha256_value(state)}
+                plan["review_sha256"] = ship_common.sha256_value(binding)
+                require((source_endpoint, restored_endpoint) == (self.postgres_endpoint(source_id, private=True),
+                        self.postgres_endpoint(restored_id, private=True)), "restore-endpoint-changed")
+                plan["protected_preflight"] = stage_restore_contract.fingerprints(binding, observation[2], source_endpoint, restored_endpoint)
+                plan["protected_preflight_sha256"] = ship_common.sha256_value(plan["protected_preflight"])
+            return plan, binding, planned
+        except ship_common.ReleaseError as exc:
+            raise Refused(exc.code) from None
 
     def app(self, redeploy=False):
         require(self.state and self.state.get("database_verified"), "database-not-verified")
@@ -645,23 +923,126 @@ class Setup:
 
 def main(argv=None):
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("command", choices=("normalize-config", "db", "app", "redeploy"))
+    parser.add_argument("command", choices=("normalize-config", "db", "app", "redeploy", "restore-switch"))
     parser.add_argument("--doctl-config", type=Path, default=Path.home() / "rereply-staging/doctl.yaml")
     parser.add_argument("--team-sha256")
     parser.add_argument("--target", type=Path)
     parser.add_argument("--images", type=Path)
     parser.add_argument("--private-file", type=Path)
     parser.add_argument("--operator-ip")
+    operation = parser.add_mutually_exclusive_group()
+    operation.add_argument("--plan", action="store_true", help="observe the proposed restore switch")
+    operation.add_argument("--prepare-reviewed", metavar="REVIEW_SHA256", help="reserve the private restore review")
+    operation.add_argument("--submit-reviewed", metavar="REVIEW_SHA256", help="submit the approved staging switch once")
+    operation.add_argument("--reconcile-reviewed", metavar="REVIEW_SHA256", help="observe that switch and its provider response")
+    operation.add_argument("--close-original-reviewed", metavar="REVIEW_SHA256",
+                           help="close the local journal after the original ordinary staging target is restored")
+    parser.add_argument("--owner-components", action="store_true", help="plan the two staged commands using the owner profile")
+    parser.add_argument("--component-proposal-sha256")
+    parser.add_argument("--exclusive-maintenance-window", action="store_true")
+    parser.add_argument("--observed-stage-target", type=Path,
+                        help="verify the existing acknowledged private stage target during reconciliation or closeout")
+    parser.add_argument("--compare-synthetic-contact", nargs=3, metavar=("BASELINE", "BASELINE_SHA256", "RESTORED"),
+                        help="compare the original and restored synthetic contact observations during target verification")
+    parser.add_argument("--write-stage-target", type=Path,
+                        help="save the acknowledged ordinary staging target to a new private file")
+    parser.add_argument("--restored-postgres-id")
+    parser.add_argument("--fork-har", type=Path)
+    parser.add_argument("--fork-har-sha256")
+    parser.add_argument("--drill-started-at")
+    parser.add_argument("--proposed-stage-target", type=Path)
+    parser.add_argument("--component-preflight-receipt", type=Path,
+                        help="propose component commands from a matching completed protected preflight")
+    parser.add_argument("--component-preflight-receipt-sha256",
+                        help="independently authenticated canonical digest of that protected receipt")
     args = parser.parse_args(argv)
     try:
+        audit = (args.fork_har, args.fork_har_sha256, args.drill_started_at)
+        require(all(v is None for v in audit) or (args.command == "restore-switch" and all(audit)),
+                "restore-audit-arguments")
+        require(not args.proposed_stage_target or all(audit), "restore-audit-arguments")
+        component_preflight = (args.component_preflight_receipt, args.component_preflight_receipt_sha256)
+        reviewed = args.prepare_reviewed or args.submit_reviewed or args.reconcile_reviewed or args.close_original_reviewed
+        require(not args.observed_stage_target or (not args.write_stage_target and
+                (args.close_original_reviewed or args.reconcile_reviewed)), "restore-owner-component-arguments")
+        require(not args.compare_synthetic_contact or (args.reconcile_reviewed and args.observed_stage_target),
+                "restore-contact-arguments")
+        require(not args.write_stage_target or args.reconcile_reviewed, "restore-owner-component-arguments")
+        require(not args.owner_components or (args.command == "restore-switch" and args.plan
+                and args.proposed_stage_target and not any(component_preflight)), "restore-owner-component-arguments")
+        require(not reviewed or (args.command == "restore-switch" and not any(component_preflight)
+                and bool(args.proposed_stage_target) == bool(args.prepare_reviewed or args.submit_reviewed)), "restore-owner-component-arguments")
+        require(bool(args.submit_reviewed) == bool(args.component_proposal_sha256)
+                and bool(args.submit_reviewed or args.close_original_reviewed) == args.exclusive_maintenance_window,
+                "restore-owner-component-arguments")
+        require(all(value is None for value in component_preflight) or
+                (args.command == "restore-switch" and args.plan and args.proposed_stage_target and all(component_preflight)),
+                "restore-component-preflight-arguments")
+        if args.command == "restore-switch":
+            require((args.plan or reviewed) and args.restored_postgres_id and args.team_sha256 and args.target and
+                    args.images and args.private_file and not args.operator_ip, "restore-plan-arguments")
+        else:
+            require(not args.plan and args.restored_postgres_id is None, "unexpected-restore-arguments")
         if args.command == "normalize-config":
             require(not any((args.target, args.images, args.private_file, args.operator_ip)), "normalization-arguments")
             normalize_doctl_config(args.doctl_config, args.team_sha256, Runner())
             print("staging-config: normalized")
             return 0
-        require(args.target and args.images and args.private_file and args.team_sha256 is None, "setup-arguments")
+        require(args.target and args.images and args.private_file and (args.command == "restore-switch" or
+                args.team_sha256 is None), "setup-arguments")
         state = private_path(args.private_file)
         setup = Setup(Runner(), private_path(args.doctl_config), object_json(args.target.read_bytes()), object_json(args.images.read_bytes()), state)
+        if args.command == "restore-switch":
+            if reviewed:
+                import restore_switch
+                switch = restore_switch.Switch(setup, args.team_sha256, args.restored_postgres_id, reviewed)
+                options = dict(fork_audit=audit, proposed_stage_target=args.proposed_stage_target)
+                if args.prepare_reviewed:
+                    result = switch.prepare(**options)
+                elif args.submit_reviewed:
+                    result = switch.submit_owner_component(None, None, args.component_proposal_sha256,
+                        maintenance_window=args.exclusive_maintenance_window, **options)
+                elif args.close_original_reviewed:
+                    require(not any(audit), "restore-owner-component-arguments")
+                    result = switch.close_original(maintenance_window=args.exclusive_maintenance_window,
+                                                   observed_stage_target=args.observed_stage_target)
+                else:
+                    require(not any(audit), "restore-owner-component-arguments")
+                    result = switch.reconcile()
+                    stage_target = args.write_stage_target or args.observed_stage_target
+                    if stage_target:
+                        if "ordinary_stage_restore" not in result:
+                            print(json.dumps(switch.report(result["status"]), sort_keys=True))
+                            raise Refused("restore-target-not-acknowledged")
+                        dest = private_path(stage_target, setup.runner.root)
+                        require(dest.parent == state.parent, "restore-target-private-directory")
+                        original = dict(setup.state)
+                        require(original.pop("pending_operation", None) == switch.marker
+                                and ship_common.sha256_value(original) == switch.read(switch.journal)["owner_state"],
+                                "restore-owner-target-changed")
+                        source = stage_fixture.export_target(original, setup.staging_pins, setup.production, setup.template)
+                        handoff = result["ordinary_stage_restore"]
+                        require(ship_common.sha256_value(source) == handoff["fingerprints"]["original_target_sha256"],
+                                "restore-owner-target-changed")
+                        envelope = {"schema_version": 1, "profile": "staging-restore",
+                                    "source_target": source, "restore": handoff}
+                        if args.write_stage_target:
+                            stage_fixture.publish_private(dest, envelope)
+                            result["private_stage_target_written"] = True
+                        else:
+                            require(read_restore_input(dest, 2 * 1024 * 1024, setup.runner) ==
+                                    ship_common.canonical_file_bytes(envelope), "restore-stage-target-mismatch")
+                            result["private_stage_target_verified"] = True
+                            if args.compare_synthetic_contact:
+                                result["restored_contact"] = switch.compare_contact(handoff, *args.compare_synthetic_contact)
+                print(json.dumps(result, sort_keys=True))
+                return 0 if result["status"] in ("prepared", "response-recorded", "acknowledged-exact-target-active",
+                                                "closed-on-original-target") else 2
+            print(json.dumps(setup.restore_plan(args.team_sha256, args.restored_postgres_id,
+                         fork_audit=audit if args.fork_har else None, proposed_stage_target=args.proposed_stage_target,
+                         component_preflight=component_preflight if args.component_preflight_receipt else None,
+                         owner_components=args.owner_components), sort_keys=True))
+            return 0
         setup.preflight()
         setup.verify_images()
         if args.command == "db":
@@ -687,4 +1068,6 @@ def main(argv=None):
 
 
 if __name__ == "__main__":
+    sys.path.insert(0, str(Path(__file__).resolve().parent))
+    sys.modules["setup"] = sys.modules[__name__]
     sys.exit(main())

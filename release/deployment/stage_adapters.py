@@ -23,6 +23,15 @@ require = contract.require
 STAGING_SIGNER = ".github/workflows/staging-images.yml"
 
 
+def verify_product_signatures(gh, images, source, bootstrap):
+    release_record.verify_images(gh, images, source, bootstrap)
+    if images != bootstrap["images"]:
+        for component in common.COMPONENTS:
+            gh.verify_image(common.IMAGE_REPOSITORY[component], images[component],
+                signer_workflow=release_record.SHIP_SIGNER, signer_digest=source, source_digest=source,
+                predicate_type=release_record.SPDX_PREDICATE)
+
+
 class Adapters:
     def __init__(self, ctx, control):
         # Pure checks first; make_adapters itself performs no network or file I/O.
@@ -95,13 +104,7 @@ class Adapters:
         require(expected_source is None or source == expected_source, "attestation-unverified:stage-source")
         # A previous staging build must be an ancestor of this dispatched main.
         release_record.require_no_downgrade(self.ctx.repo_dir, source, self.control["sha"])
-        gh = self.ctx.gh()
-        release_record.verify_images(gh, images, source, bootstrap)
-        if images != bootstrap["images"]:
-            for component in common.COMPONENTS:
-                gh.verify_image(common.IMAGE_REPOSITORY[component], images[component],
-                    signer_workflow=release_record.SHIP_SIGNER, signer_digest=source, source_digest=source,
-                    predicate_type=release_record.SPDX_PREDICATE)
+        verify_product_signatures(self.ctx.gh(), images, source, bootstrap)
         return source
 
     def verify_staging(self, binding):

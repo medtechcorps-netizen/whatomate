@@ -240,6 +240,15 @@ class StageLane:
     def inventory(self, client):
         contract.validate_inventory(**client.inventory(), target=self.target, pins=self.pins, production=self.production)
 
+    def validate_observed_spec(self, spec, images):
+        contract.validate_spec(spec, self.target, self.template, images)
+
+    def candidate_spec(self, before, images):
+        return contract.set_images(before, images)
+
+    def previous_spec(self, current, images):
+        return contract.set_images(current, images)
+
     def verify_product_images(self, images, expected_source=None):
         source = self.verify_products(copy.deepcopy(images), expected_source)
         common.require_sha1(source, "attestation-unverified:stage-product")
@@ -265,8 +274,8 @@ class StageLane:
         deployment = do_app.deployment_object(client.get_deployment(identity))
         require(deployment.get("id") == identity and deployment.get("phase") == "ACTIVE", "cas-changed:stage-deployment")
         images = contract.image_set(app.get("spec"))
-        contract.validate_spec(app["spec"], self.target, self.template, images)
-        contract.validate_spec(deployment.get("spec"), self.target, self.template, images)
+        self.validate_observed_spec(app["spec"], images)
+        self.validate_observed_spec(deployment.get("spec"), images)
         fingerprint = contract.spec_fingerprint(app["spec"])
         require(fingerprint == contract.spec_fingerprint(deployment["spec"]), "cas-changed:stage-live-active")
         do_app.migration_succeeded(deployment, job_name=common.PRE_DEPLOY_JOB, web_digest=images["web"])
@@ -578,7 +587,7 @@ class StageLane:
         self.inventory(reader)
         before = self.stable(reader)
         previous_source = self.verify_product_images(before.images)
-        desired = contract.set_images(before.spec, candidate["images"])
+        desired = self.candidate_spec(before.spec, candidate["images"])
         if drill == "bad-image":
             desired = contract.bad_image_spec(desired, self.target, mode="stage", drill=drill)
         self.checkpoint = "candidate-pre-put-cas"
@@ -641,7 +650,7 @@ class StageLane:
         current = self.stable(reader)
         require(common.sha256_text(current.deployment_id) == receipt["candidate_deployment_sha256"] and
                 current.spec_sha256 == receipt["after_spec_sha256"] and current.images == receipt["candidate_images"], "rollback-precondition-failed:stage-receipt-state")
-        prior_spec = contract.set_images(current.spec, receipt["previous_images"])
+        prior_spec = self.previous_spec(current.spec, receipt["previous_images"])
         require(contract.spec_fingerprint(prior_spec) == receipt["before_spec_sha256"], "rollback-precondition-failed:stage-prior-spec")
         # Cross-job rollback never needs the old raw ID: current is the sole
         # permitted ACTIVE baseline, and its ID is excluded during reconciliation.
@@ -696,6 +705,12 @@ def main(argv=None, env=None, deps=None, *, adapter_factory=None, pins_path=None
         require(len(token) >= 20 and not any(ch.isspace() for ch in token), "target-invalid:token")
         out.add_mask(token)
         target = common.loads_strict(target_raw, code="target-invalid:staging-target")
+        owner_restore = None
+        if type(target) is dict and target.get("profile") == "staging-restore":
+            common.exact_keys(target, {"schema_version", "profile", "source_target", "restore"}, "target-invalid:staging-target")
+            common.exact_int(target["schema_version"], "target-invalid:staging-target", 1, 1)
+            require(type(target["restore"]) is dict, "target-invalid:staging-target")
+            owner_restore, target = target["restore"], target["source_target"]
         production = common.load_json(dependencies.target_path, "target-invalid:production")
         pins = common.load_json(pins_path or dependencies.repo_dir / "release/deployment/ship-target-staging.json", "target-invalid:staging-pins")
         # The public template is formatted JSON; validate_target binds its
@@ -706,6 +721,7 @@ def main(argv=None, env=None, deps=None, *, adapter_factory=None, pins_path=None
         ctx = ship.Context(environment, dependencies, out)
         candidate = ship.decode_candidate(environment, control, ctx.now())
         candidate_hash = environment["CANDIDATE_SHA256"]
+        receipt = None
         if arguments.command == "rollback":
             receipt = contract.decode_receipt(environment.get("STAGE_RECEIPT_B64"), environment.get("STAGE_RECEIPT_SHA256"),
                 run_id=control["run_id"], candidate_sha256=candidate_hash, origin=target["origin"],
@@ -720,11 +736,16 @@ def main(argv=None, env=None, deps=None, *, adapter_factory=None, pins_path=None
         checkpoint = "adapter-initialization"
         adapters = adapter_factory(ctx, control)
         checkpoint = "lane-initialization"
-        lane = StageLane(target=target, pins=pins, production=production, template=template, env=environment,
+        lane_args = dict(target=target, pins=pins, production=production, template=template, env=environment,
             client_factory=lambda *, allow_put: StageClient(target, token,
                 expected_app_id_sha256=pins["app_id_sha256"], allow_put=allow_put, opener=dependencies.opener),
             verify_products=adapters.verify_products, verify_staging=adapters.verify_staging, verify_plan=adapters.verify_plan,
             request=dependencies.https_request, sleeper=dependencies.sleeper, poll_limit=dependencies.poll_limit)
+        if owner_restore is not None:
+            import stage_restore_transition
+            lane = stage_restore_transition.make_owner_lane(ctx, control, token, arguments.command, receipt, owner_restore, **lane_args)
+        else:
+            lane = StageLane(**lane_args)
         checkpoint = "lane"
         if arguments.command == "deploy":
             outcome = lane.deploy(candidate, candidate_sha256=candidate_hash, run_id=control["run_id"], drill=drill)

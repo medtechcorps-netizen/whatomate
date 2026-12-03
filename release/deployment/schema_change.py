@@ -2823,6 +2823,14 @@ _CI_CAMPAIGN_STATES = (
 )
 
 
+# Directory and Campaign source fingerprints for the patched Booking Go dependencies.
+# The two registry documents and four introduced paths match the original pair.
+_CI_CAMPAIGN_PATCHED_SOURCES = (
+    "f32e145a4ce5ac7ebabf42fe44c69960fcad4ff256991eef56e367971a5b360c",
+    "154d8799819f2f9730e8307800e55d1e439a89dd5084ec9f35ddf4bbf70f86a5",
+)
+
+
 def _ci_inventory_source_digest(repo: _Repository, revision: str) -> str:
     # Include the other-platform fallback and module graph as well as all
     # production Go files. The raw Git records bind path, mode and blob OID.
@@ -2863,11 +2871,20 @@ def _ci_campaign_inventory_closure(repo: _Repository, base: str, head: str) -> N
            and sorted([*before["closure_files"], *_CI_CAMPAIGN_DATA_FILES]) == after["closure_files"]
            and {k: v for k, v in before.items() if k not in ("closure_files", "closure_sha256")}
            == {k: v for k, v in after.items() if k not in ("closure_files", "closure_sha256")})
-    _ci_reviewed_inventory_transition(repo, base, head, _CI_CAMPAIGN_STATES, _CI_CAMPAIGN_MIGRATION_FILES)
+    # Select the complete pair once. Every commit, including both sides of a
+    # merge, must use that pair for the existing history checks below.
+    base_source = _ci_inventory_source_digest(repo, base)
+    states = _CI_CAMPAIGN_STATES
+    if base_source == _CI_CAMPAIGN_PATCHED_SOURCES[0]:
+        states = tuple((registry, migration, source) for (registry, migration, _), source
+                       in zip(states, _CI_CAMPAIGN_PATCHED_SOURCES, strict=True))
+    _ci_reviewed_inventory_transition(repo, base, head, states, _CI_CAMPAIGN_MIGRATION_FILES,
+                                      base_source=base_source)
 
 
 def _ci_reviewed_inventory_transition(repo: _Repository, base: str, head: str,
-                                      states: tuple[tuple[str, str, str], ...], added_files: tuple[str, ...]) -> None:
+                                      states: tuple[tuple[str, str, str], ...], added_files: tuple[str, ...],
+                                      *, base_source: str | None = None) -> None:
     def state(revision: str) -> int:
         registry = repo.blob(revision, REGISTRY)
         migration = repo.blob(revision, MIGRATION_PATH)
@@ -2875,7 +2892,8 @@ def _ci_reviewed_inventory_transition(repo: _Repository, base: str, head: str,
         documents = (hashlib.sha256(registry).hexdigest(), hashlib.sha256(migration).hexdigest())
         for index, (expected_registry, expected_migration, expected_source) in enumerate(states):
             if documents == (expected_registry, expected_migration):
-                _valid(_ci_inventory_source_digest(repo, revision) == expected_source)
+                source = base_source if revision == base and base_source is not None else _ci_inventory_source_digest(repo, revision)
+                _valid(source == expected_source)
                 return index
         raise _Invalid()
 

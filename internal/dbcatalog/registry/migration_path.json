@@ -12,6 +12,7 @@
     "cmd/whatomate/catalog_snapshot.go",
     "cmd/whatomate/main.go",
     "cmd/whatomate/migration_plan.go",
+    "cmd/whatomate/staging_restore_sessions.go",
     "internal/access/reseller.go",
     "internal/assignment/assigner.go",
     "internal/assignment/cache.go",
@@ -255,5 +256,5 @@
     "pkg/whatsapp/types.go",
     "pkg/whatsapp/webhook.go"
   ],
-  "closure_sha256": "55782fe64520e29994b19b9c3b57d35fd491f8268b849872e6ede28d2687da96"
+  "closure_sha256": "02a8f62276913501de6ba06ab8deda669c1b38627596957ff72f2d7eb0c4f7ba"
 }
