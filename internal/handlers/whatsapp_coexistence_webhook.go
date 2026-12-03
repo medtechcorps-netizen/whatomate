@@ -1688,8 +1688,8 @@ func (a *App) persistMessageEchoesBeforeAck(
 }
 
 // contacts[] belongs to the whole echo change. A different dialable wa_id
-// cannot supply identity for this edit, even when it is the only sidecar.
-func coexistenceEditRecipientContacts(to string, contacts []CoexistenceWebhookContact) []CoexistenceWebhookContact {
+// cannot supply recipient identity for an edit or revoke, even when it is the only sidecar.
+func coexistenceMutationRecipientContacts(to string, contacts []CoexistenceWebhookContact) []CoexistenceWebhookContact {
 	comparablePhone := func(value string) string {
 		if strings.Trim(normalizeCoexistencePhone(value), "0123456789 ()-.") != "" {
 			return ""
@@ -1730,7 +1730,7 @@ func (a *App) persistOneMessageEcho(
 		err = a.persistCoexistenceEdit(
 			account,
 			message,
-			coexistenceEditRecipientContacts(message.To, contacts),
+			coexistenceMutationRecipientContacts(message.To, contacts),
 			models.DirectionOutgoing,
 			models.MessageStatusSent,
 			"smb_message_echoes",
@@ -1740,7 +1740,7 @@ func (a *App) persistOneMessageEcho(
 		err = a.persistCoexistenceRevoke(
 			account,
 			message,
-			contacts,
+			coexistenceMutationRecipientContacts(message.To, contacts),
 			models.DirectionOutgoing,
 			models.MessageStatusSent,
 			"smb_message_echoes",

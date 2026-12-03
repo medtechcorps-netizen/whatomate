@@ -1747,6 +1747,18 @@ func TestCoexistenceSignedEditScopesRecipientSidecars(t *testing.T) {
 	require.NoError(t, app.DB.First(&afterB, second.ID).Error)
 	require.Equal(t, first.BSUID, afterA.BSUID)
 	require.Equal(t, secondBSUID, afterB.BSUID)
+
+	t.Run("business_revokes_both_outgoing_messages", func(t *testing.T) {
+		revokeA := mergedLegacyAliasEvent(t, first.PhoneNumber, a.WhatsAppMessageID, "revoke")
+		revokeB := mergedLegacyAliasEvent(t, second.PhoneNumber, b.WhatsAppMessageID, "revoke")
+		for attempt := 0; attempt < 2; attempt++ {
+			require.Equal(t, http.StatusOK, submit([]CoexistenceMessage{revokeA, revokeB}, sidecar))
+			app.WaitForBackgroundTasks()
+			stored(a, "[Message deleted from WhatsApp Business App]")
+			stored(b, "[Message deleted from WhatsApp Business App]")
+			stored(foreign, "original")
+		}
+	})
 }
 
 func TestCoexistenceEditRecipientSidecarFallback(t *testing.T) {
@@ -1770,7 +1782,7 @@ func TestCoexistenceEditRecipientSidecarFallback(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			before := append([]CoexistenceWebhookContact(nil), tc.contacts...)
 			m := CoexistenceMessage{IncomingTextMessage: IncomingTextMessage{Type: "edit", To: tc.to, ToUserID: tc.explicit}}
-			result := coexistenceMessageContactIdentity(m, models.DirectionOutgoing, coexistenceContactIdentity{}, coexistenceEditRecipientContacts(m.To, tc.contacts))
+			result := coexistenceMessageContactIdentity(m, models.DirectionOutgoing, coexistenceContactIdentity{}, coexistenceMutationRecipientContacts(m.To, tc.contacts))
 			require.Equal(t, tc.wantUser, result.UserID)
 			require.Equal(t, tc.wantParent, result.ParentUserID)
 			require.Equal(t, before, tc.contacts)
