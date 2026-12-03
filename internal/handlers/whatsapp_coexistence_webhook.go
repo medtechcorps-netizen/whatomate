@@ -2,11 +2,13 @@ package handlers
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
 	"fmt"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -149,6 +151,10 @@ func (a *App) stagedWhatsAppIdentityReviewPayload(
 	if generation == 0 {
 		return nil, false, errors.New("staged WhatsApp media generation is required")
 	}
+	mediaSHA, err := stagedWhatsAppMediaChecksum(mediaSHA)
+	if err != nil {
+		return nil, false, err
+	}
 	payload["media_id"] = mediaID
 	payload["media_sha256"] = mediaSHA
 	payload["media_generation"] = generation
@@ -159,6 +165,21 @@ func (a *App) stagedWhatsAppIdentityReviewPayload(
 	}
 	payload["media_revision"] = coexistenceStagedMediaRevisionDigest(payload, generation)
 	return payload, true, nil
+}
+
+// Meta sends media checksums as base64 or hex. The held receipt and its
+// hydration revision use one lowercase hex representation of the digest.
+func stagedWhatsAppMediaChecksum(value string) (string, error) {
+	if value == "" || isSHA256Hex(value) {
+		return strings.ToLower(value), nil
+	}
+	if len(value) == base64.StdEncoding.EncodedLen(sha256.Size) {
+		digest, err := base64.StdEncoding.Strict().DecodeString(value)
+		if err == nil && len(digest) == sha256.Size {
+			return hex.EncodeToString(digest), nil
+		}
+	}
+	return "", errors.New("invalid staged WhatsApp media checksum")
 }
 
 func (identity coexistenceContactIdentity) primaryUserID() string {
@@ -1443,16 +1464,16 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 			return errors.New("authenticated incoming account is missing or ambiguous")
 		}
 		account := &accounts[0]
-		if !account.IsSMB {
+		persist := func(policy *incomingMessageAdmissionPolicy) error {
+			sender := coexistenceContactIdentity{Phone: message.From, UserID: message.FromUserID, ParentUserID: message.FromParentUserID}
 			var persistErr error
 			work, duplicate, persistErr = scoped.persistIncomingMessageForAccountWithAdmission(
-				phoneNumberID,
-				message,
-				profileName,
-				account,
-				nil,
+				phoneNumberID, message, profileName, account, policy, &sender,
 			)
 			return persistErr
+		}
+		if !account.IsSMB {
+			return persist(nil)
 		}
 
 		if lockErr := lockIncomingOrganizationPolicyScope(scoped.DB, organizationID); lockErr != nil {
@@ -1548,8 +1569,7 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 			return phoneErr
 		}
 		if phonePolicy != nil {
-			work, duplicate, phoneErr = scoped.persistIncomingMessageForAccountWithAdmission(phoneNumberID, message, profileName, account, phonePolicy)
-			return phoneErr
+			return persist(phonePolicy)
 		}
 		if admission.Blocked {
 			// A sender with no identity question (nobody in the tenant matches
@@ -1588,15 +1608,7 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 				policy.IdentityReviewRouteMode = incomingIdentityReviewRouteReviewedFuture
 				policy.IdentityReviewSelectorHash = selectorDigest
 			}
-			var persistErr error
-			work, duplicate, persistErr = scoped.persistIncomingMessageForAccountWithAdmission(
-				phoneNumberID,
-				message,
-				profileName,
-				account,
-				policy,
-			)
-			return persistErr
+			return persist(policy)
 		}
 
 		hold, _, holdErr := scoped.CreateOrReuseWhatsAppIdentityReviewHold(scoped.DB, &claim)
@@ -1616,23 +1628,15 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 				*hold.StoredHold.DecisionTargetContactID == visibleTarget {
 				routeMode = incomingIdentityReviewRouteReviewedFuture
 			}
-			var persistErr error
-			work, duplicate, persistErr = scoped.persistIncomingMessageForAccountWithAdmission(
-				phoneNumberID,
-				message,
-				profileName,
-				account,
-				&incomingMessageAdmissionPolicy{
-					CanonicalContactID:         visibleTarget,
-					SuppressAutomaticAI:        true,
-					SuppressionReason:          "whatsapp_identity_review:" + strings.TrimSpace(admission.Reason),
-					IdentityReviewHoldID:       hold.HoldID,
-					IdentityReviewReason:       strings.TrimSpace(admission.Reason),
-					IdentityReviewRouteMode:    routeMode,
-					IdentityReviewSelectorHash: selectorDigest,
-				},
-			)
-			return persistErr
+			return persist(&incomingMessageAdmissionPolicy{
+				CanonicalContactID:         visibleTarget,
+				SuppressAutomaticAI:        true,
+				SuppressionReason:          "whatsapp_identity_review:" + strings.TrimSpace(admission.Reason),
+				IdentityReviewHoldID:       hold.HoldID,
+				IdentityReviewReason:       strings.TrimSpace(admission.Reason),
+				IdentityReviewRouteMode:    routeMode,
+				IdentityReviewSelectorHash: selectorDigest,
+			})
 		}
 		_, _, stageErr := scoped.persistWhatsAppIdentityReviewEvent(
 			account,
@@ -1674,8 +1678,8 @@ func (a *App) persistMessageEchoesBeforeAck(
 		return err
 	}
 	return a.withCoexistencePhoneAccount(phoneNumberID, wamids, func(scoped *App, account *models.WhatsAppAccount) error {
-		for _, message := range messages {
-			if err := scoped.persistOneMessageEcho(account, message, contacts); err != nil {
+		for index, message := range messages {
+			if err := scoped.persistOneMessageEcho(account, message, contacts, index+1, len(messages)); err != nil {
 				return err
 			}
 		}
@@ -1683,24 +1687,57 @@ func (a *App) persistMessageEchoesBeforeAck(
 	})
 }
 
+// contacts[] belongs to the whole echo change. A different dialable wa_id
+// cannot supply identity for this edit, even when it is the only sidecar.
+func coexistenceEditRecipientContacts(to string, contacts []CoexistenceWebhookContact) []CoexistenceWebhookContact {
+	comparablePhone := func(value string) string {
+		if strings.Trim(normalizeCoexistencePhone(value), "0123456789 ()-.") != "" {
+			return ""
+		}
+		return normalizeIdentityReviewPhone(value)
+	}
+	phone := comparablePhone(to)
+	if phone == "" {
+		return contacts
+	}
+	var scoped []CoexistenceWebhookContact
+	for i, contact := range contacts {
+		if other := comparablePhone(contact.WaID); other != "" && other != phone {
+			if scoped == nil {
+				scoped = slices.Clone(contacts)
+			}
+			// Preserve the original cardinality so filtering cannot turn an
+			// unmatched entry in a multi-contact change into a singleton match.
+			scoped[i] = CoexistenceWebhookContact{}
+		}
+	}
+	if scoped != nil {
+		return scoped
+	}
+	return contacts
+}
+
 func (a *App) persistOneMessageEcho(
 	account *models.WhatsAppAccount,
 	message CoexistenceMessage,
 	contacts []CoexistenceWebhookContact,
+	position, count int,
 ) error {
-	switch strings.ToLower(strings.TrimSpace(message.Type)) {
+	operation := strings.ToLower(strings.TrimSpace(message.Type))
+	var err error
+	switch operation {
 	case "edit":
-		return a.persistCoexistenceEdit(
+		err = a.persistCoexistenceEdit(
 			account,
 			message,
-			contacts,
+			coexistenceEditRecipientContacts(message.To, contacts),
 			models.DirectionOutgoing,
 			models.MessageStatusSent,
 			"smb_message_echoes",
 			true,
 		)
 	case "revoke":
-		return a.persistCoexistenceRevoke(
+		err = a.persistCoexistenceRevoke(
 			account,
 			message,
 			contacts,
@@ -1710,8 +1747,9 @@ func (a *App) persistOneMessageEcho(
 			true,
 		)
 	default:
+		operation = "message"
 		direction := coexistenceEchoDirection(message)
-		_, _, err := a.persistCoexistenceMessage(
+		_, _, err = a.persistCoexistenceMessage(
 			account,
 			coexistenceMessageContactIdentity(message, direction, coexistenceContactIdentity{}, contacts),
 			message,
@@ -1720,8 +1758,11 @@ func (a *App) persistOneMessageEcho(
 			models.JSONB{"coexistence_source": "smb_message_echoes"},
 			true,
 		)
-		return err
 	}
+	if err != nil {
+		return fmt.Errorf("coexistence echo batch item %d/%d (%s): %w", position, count, operation, err)
+	}
+	return nil
 }
 
 func (a *App) persistCoexistenceInboundMutationBeforeAck(
