@@ -11,9 +11,85 @@ import (
 	"testing"
 	"time"
 
+	"github.com/google/uuid"
+	"github.com/jackc/pgx/v5"
+	"github.com/jackc/pgx/v5/stdlib"
+	"github.com/shridarpatil/whatomate/internal/config"
 	"github.com/shridarpatil/whatomate/internal/models"
 	"github.com/stretchr/testify/require"
+	"gorm.io/driver/postgres"
+	"gorm.io/gorm"
 )
+
+// Fail the first preparation checkout and pause the separate failure-record
+// checkout before pgx opens any socket. The worker still owns one SQL credit.
+func TestH1PreparationSettlementReleasesOrganizationAndKeepsCredit(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		mode int
+	}{{"reader", inboundContinuationReader}, {"writer", inboundContinuationWriter}} {
+		t.Run(tc.name, func(t *testing.T) {
+			org := uuid.New()
+			errPrepare := errors.New("synthetic preparation checkout failure")
+			errSettle := errors.New("synthetic terminal checkout failure")
+			started, resume := make(chan struct{}), make(chan struct{})
+			var calls atomic.Int32
+			cfg, err := pgx.ParseConfig("host=localhost port=1 user=test dbname=test sslmode=disable")
+			require.NoError(t, err)
+			pool := stdlib.OpenDB(*cfg, stdlib.OptionBeforeConnect(func(ctx context.Context, _ *pgx.ConnConfig) error {
+				switch calls.Add(1) {
+				case 1:
+					return errPrepare
+				case 2:
+					close(started)
+					select {
+					case <-ctx.Done():
+						return ctx.Err()
+					case <-resume:
+					}
+				}
+				return errSettle
+			}))
+			defer pool.Close()
+			pool.SetMaxOpenConns(20)
+			db, err := gorm.Open(postgres.New(postgres.Config{Conn: pool}), &gorm.Config{DisableAutomaticPing: true})
+			require.NoError(t, err)
+			app := &App{DB: db, Config: &config.Config{}}
+			app.Config.Database.RLSEnabled = true
+			processor := NewInboundContinuationProcessor(app, time.Second)
+			ctx := context.Background()
+			permit, actualMode, err := processor.acquirePreparationCapacity(ctx, org, tc.mode)
+			require.NoError(t, err)
+			job := &models.ScheduledJob{BaseModel: models.BaseModel{ID: uuid.New()}}
+			done := make(chan error, 1)
+			go func() {
+				done <- processor.processClaimed(app.markInboundContinuationContext(ctx), org, job, permit, actualMode)
+			}()
+			defer func() {
+				close(resume)
+				select {
+				case err := <-done:
+					require.ErrorIs(t, err, errPrepare)
+					require.ErrorIs(t, err, errSettle)
+				case <-time.After(3 * time.Second):
+					t.Error("terminal bookkeeping did not return")
+				}
+				h1CapacityWaitQueue(t, &app.continuationAdmission, 0, 0)
+			}()
+			select {
+			case <-started:
+			case <-time.After(3 * time.Second):
+				t.Fatal("worker did not enter its terminal database checkout")
+			}
+			wait, cancel := context.WithTimeout(ctx, time.Second)
+			defer cancel()
+			intake, err := app.acquireIncomingMessageIntake(wait, org.String())
+			require.NoError(t, err, "a finished preparation must release the workspace before settling its job")
+			defer intake.release()
+			h1CapacityWaitQueue(t, &app.continuationAdmission, 2, 0)
+		})
+	}
+}
 
 type h1CapacityAdmissionResult struct {
 	release func()

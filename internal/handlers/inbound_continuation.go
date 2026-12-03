@@ -249,7 +249,7 @@ func (p *InboundContinuationProcessor) RunOnce(ctx context.Context) error {
 				break
 			}
 			mode := p.inboundRecoveryPreparationMode()
-			release, preparationMode, admitErr := p.acquirePreparationCapacity(ctx, organizationID, mode)
+			permit, preparationMode, admitErr := p.acquirePreparationCapacity(ctx, organizationID, mode)
 			if admitErr != nil {
 				runErrors = append(runErrors, admitErr)
 				remaining = 0
@@ -258,18 +258,18 @@ func (p *InboundContinuationProcessor) RunOnce(ctx context.Context) error {
 			worker := p.claimWorker()
 			job, claimErr := worker.claim(ctx, organizationID, nil)
 			if claimErr != nil {
-				release()
+				permit.release()
 				runErrors = append(runErrors, claimErr)
 				continue
 			}
 			if job == nil {
-				release()
+				permit.release()
 				continue
 			}
 			madeProgress = true
 			remaining--
 			if p.process != nil || !p.app.rlsEnabled() {
-				if err := worker.processClaimed(p.app.markInboundContinuationContext(ctx), organizationID, job, release, preparationMode); err != nil {
+				if err := worker.processClaimed(p.app.markInboundContinuationContext(ctx), organizationID, job, permit, preparationMode); err != nil {
 					runErrors = append(runErrors, err)
 				}
 				continue
@@ -277,7 +277,7 @@ func (p *InboundContinuationProcessor) RunOnce(ctx context.Context) error {
 			running.Add(1)
 			go func() {
 				defer running.Done()
-				if err := worker.processClaimed(p.app.markInboundContinuationContext(ctx), organizationID, job, release, preparationMode); err != nil {
+				if err := worker.processClaimed(p.app.markInboundContinuationContext(ctx), organizationID, job, permit, preparationMode); err != nil {
 					errorsCh <- err
 				}
 			}()
@@ -331,17 +331,17 @@ func (p *InboundContinuationProcessor) ProcessMessage(
 		// including dynamic tiny-pool refusal, without marking the claim context.
 		preparationCtx = p.app.markInboundContinuationContext(ctx)
 	}
-	release, preparationMode, err := p.acquirePreparationCapacity(preparationCtx, organizationID, preparationMode)
+	permit, preparationMode, err := p.acquirePreparationCapacity(preparationCtx, organizationID, preparationMode)
 	if err != nil {
 		return err
 	}
 	worker := p.claimWorker()
 	job, err := worker.claim(ctx, organizationID, &messageID)
 	if err != nil || job == nil {
-		release()
+		permit.release()
 		return err
 	}
-	return worker.processClaimed(p.app.markInboundContinuationContext(ctx), organizationID, job, release, preparationMode)
+	return worker.processClaimed(p.app.markInboundContinuationContext(ctx), organizationID, job, permit, preparationMode)
 }
 
 // Ordinary recovery claims and validates under Reader1 when the pool supports
@@ -350,13 +350,13 @@ func (p *InboundContinuationProcessor) ProcessMessage(
 // Both release preparation before ordinary model admission unless the actual
 // reader can safely be retained. Custom callbacks retain generic admission.
 // RunOnce still enqueues tenants serially and claims at most one bounded batch.
-func (p *InboundContinuationProcessor) acquirePreparationCapacity(ctx context.Context, organizationID uuid.UUID, mode int) (func(), int, error) {
+func (p *InboundContinuationProcessor) acquirePreparationCapacity(ctx context.Context, organizationID uuid.UUID, mode int) (*inboundContinuationPermit, int, error) {
+	organization := organizationID.String()
 	if p.process != nil || !p.app.rlsEnabled() {
-		release, err := p.app.acquireInboundContinuationCapacity(ctx, p.stopCh, 1)
-		return release, inboundContinuationUnscoped, err
+		organization, mode = "", inboundContinuationUnscoped
 	}
-	release, err := p.app.acquireInboundContinuationPhase(ctx, p.stopCh, 1, organizationID.String(), mode)
-	return release, mode, err
+	permit, err := p.app.acquireInboundContinuationPhaseClass(ctx, p.stopCh, 1, p.app.inboundContinuationPhasePriority(ctx, 1), organization, mode, false)
+	return permit, mode, err
 }
 
 func (p *InboundContinuationProcessor) listOrganizations(
@@ -492,15 +492,16 @@ func (p *InboundContinuationProcessor) processClaimed(
 	ctx context.Context,
 	organizationID uuid.UUID,
 	job *models.ScheduledJob,
-	releasePreparation func(),
+	preparation *inboundContinuationPermit,
 	preparationMode int,
 ) (resultErr error) {
-	defer releasePreparation()
+	defer preparation.release()
 	if job == nil {
 		return nil
 	}
 	defer func() {
 		if recovered := recover(); recovered != nil {
+			preparation.finishPreparation()
 			resultErr = p.fail(
 				context.Background(),
 				organizationID,
@@ -591,7 +592,7 @@ func (p *InboundContinuationProcessor) processClaimed(
 			return err
 		})
 		if scopeErr == nil && !alreadyCompleted {
-			continuationErr = p.processPreparedIncoming(processCtx, ownershipCtx, executionApp, work, job, releasePreparation, preparationMode)
+			continuationErr = p.processPreparedIncoming(processCtx, ownershipCtx, executionApp, work, job, preparation, preparationMode)
 			if inboundContinuationStoppedByPolicy(continuationErr) {
 				continuationErr = executionApp.WithTenantApp(organizationID, func(scoped *App) error {
 					return scoped.markInboundContinuationCompleted(work.Persisted.ID)
@@ -600,7 +601,7 @@ func (p *InboundContinuationProcessor) processClaimed(
 		}
 	}
 	if scopeErr == nil && (p.process != nil || !p.app.rlsEnabled()) {
-		releasePreparation()
+		preparation.release()
 		releaseApply, admissionErr := p.app.acquireInboundContinuationCapacity(processCtx, p.stopCh, 3)
 		if admissionErr != nil {
 			scopeErr = admissionErr
@@ -656,6 +657,7 @@ func (p *InboundContinuationProcessor) processClaimed(
 			})
 		}
 	}
+	preparation.finishPreparation()
 	cancelProcess()
 	cancelOwnership()
 	heartbeatErr := <-heartbeatDone

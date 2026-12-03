@@ -946,8 +946,7 @@ func (a *App) processIncomingMessageFull(phoneNumberID string, msg IncomingTextM
 		"profile_name", profileName,
 	)
 
-	// Find the WhatsApp account by phone_number_id (use cache)
-	account, err := a.getWhatsAppAccountCached(phoneNumberID)
+	account, err := a.whatsAppWebhookAccount(phoneNumberID)
 	if err != nil {
 		a.Log.Error("WhatsApp account not found", "phone_id", phoneNumberID, "error", err)
 		return
@@ -969,11 +968,7 @@ func (a *App) processIncomingMessageFull(phoneNumberID string, msg IncomingTextM
 		a.Log.Error("Failed to persist incoming message", "from", msg.From, "error", err)
 		return
 	}
-	if duplicate {
-		a.startPersistedIncomingMessageContinuation(work)
-		return
-	}
-	a.startPersistedIncomingMessageContinuation(work)
+	a.startPersistedIncomingMessageContinuation(work, duplicate)
 }
 
 // continuePersistedIncomingMessage performs work that is intentionally outside
@@ -1009,7 +1004,7 @@ func (a *App) continuePersistedIncomingMessage(
 		return fmt.Errorf("resolve inbound continuation contact: %w", err)
 	}
 
-	if err := a.hydratePersistedIncomingMedia(ctx, work, account); err != nil {
+	if err := a.hydratePersistedIncomingMedia(ctx, work, account, nil); err != nil {
 		return err
 	}
 	if work.Persisted.Metadata[coexistenceMediaRevokedMetadataKey] == true {
@@ -3051,9 +3046,10 @@ func (a *App) hydrateExtractedIncomingMedia(
 	msg IncomingTextMessage,
 	account *models.WhatsAppAccount,
 	extracted *ExtractedMessage,
-) {
+	writer *inboundContinuationPermit,
+) error {
 	if account == nil || extracted == nil || extracted.Media == nil {
-		return
+		return nil
 	}
 
 	var mediaID, mimeType, label string
@@ -3069,30 +3065,36 @@ func (a *App) hydrateExtractedIncomingMedia(
 	case msg.Type == "sticker" && msg.Sticker != nil:
 		mediaID, mimeType, label = msg.Sticker.ID, msg.Sticker.MimeType, "sticker"
 	default:
-		return
+		return nil
 	}
 	if mediaID == "" {
-		return
+		return nil
 	}
 
 	waAccount := a.toWhatsAppAccount(account)
-	localPath, err := a.DownloadAndSaveMedia(
+	localPath, err := a.downloadAndSaveMedia(
 		ctx,
 		account.OrganizationID,
 		mediaID,
 		mimeType,
 		waAccount,
+		uuid.NewString(),
+		writer,
 	)
 	if err != nil {
+		if errors.Is(err, errIncomingMediaWriter) {
+			return err
+		}
 		a.Log.Error(
 			"Failed to hydrate incoming media",
 			"error", err,
 			"media_id", mediaID,
 			"media_type", label,
 		)
-		return
+		return nil
 	}
 	extracted.Media.MediaURL = localPath
+	return nil
 }
 
 // MediaInfo holds media-related information for an incoming message
@@ -3290,7 +3292,7 @@ func (a *App) persistIncomingMessageForAccountWithAdmission(
 	if err := a.prepareWhatsAppMessageAuthority(account); err != nil {
 		return nil, false, err
 	}
-	winner, err := a.lookupWhatsAppAdmissionWinner(
+	winner, err := a.lookupWhatsAppAdmissionOwner(
 		account.OrganizationID,
 		msg.ID,
 	)
@@ -3302,7 +3304,7 @@ func (a *App) persistIncomingMessageForAccountWithAdmission(
 		// winner. It is a successful provider replay with no continuation.
 		return nil, true, nil
 	}
-	if winner.Kind == whatsAppAdmissionWinnerMessage && winner.Message != nil && winner.Message.DeletedAt.Valid {
+	if winner.Kind == whatsAppAdmissionWinnerMessage && winner.Deleted {
 		// A soft-deleted Message remains the immutable first WAMID owner. A
 		// provider replay is successful but cannot revive the row, its contact,
 		// or its continuation side effects.
@@ -3536,6 +3538,7 @@ func (a *App) hydratePersistedIncomingMedia(
 	ctx context.Context,
 	work *persistedIncomingMessage,
 	account *models.WhatsAppAccount,
+	writer *inboundContinuationPermit,
 ) error {
 	if work == nil || work.Extracted.Media == nil {
 		return nil
@@ -3593,7 +3596,9 @@ func (a *App) hydratePersistedIncomingMedia(
 	hydrated := work.Extracted
 	hydratedMedia := *work.Extracted.Media
 	hydrated.Media = &hydratedMedia
-	a.hydrateExtractedIncomingMedia(ctx, work.Message, &currentAccount, &hydrated)
+	if err := a.hydrateExtractedIncomingMedia(ctx, work.Message, &currentAccount, &hydrated, writer); err != nil {
+		return err
+	}
 	if hydrated.Media.MediaURL == "" {
 		return nil
 	}

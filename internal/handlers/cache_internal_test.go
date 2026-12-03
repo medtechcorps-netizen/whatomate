@@ -799,3 +799,48 @@ func TestWhatsAppAccountCacheRuntimeRoleRLSChecksCurrentOwner(t *testing.T) {
 	require.NoError(t, runtimeDB.Model(&models.WhatsAppAccount{}).Count(&unscoped).Error)
 	assert.Zero(t, unscoped, "the root runtime connection must retain no tenant setting")
 }
+
+func TestWebhookAccountReadsOnlyLiveScopedSigningIdentity(t *testing.T) {
+	org := uuid.New()
+	for _, tc := range []struct {
+		name    string
+		matches int
+	}{
+		{"one current account", 1},
+		{"no current account", 0},
+		{"ambiguous phone", 2},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			db := dryRunPostgres(t)
+			queries := 0
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("test:webhook_account_projection", func(query *gorm.DB) {
+				queries++
+				assert.Equal(t, []string{"id", "organization_id", "phone_id", "name", "app_id", "app_secret"}, query.Statement.Selects)
+				assert.Contains(t, query.Statement.SQL.String(), "BTRIM(phone_id) = BTRIM(")
+				assert.Contains(t, query.Statement.SQL.String(), "deleted_at IS NULL")
+				assert.Contains(t, query.Statement.SQL.String(), "organization_id = ")
+				assert.Equal(t, []any{"phone", org, 2}, query.Statement.Vars)
+				rows := query.Statement.Dest.(*[]models.WhatsAppAccount)
+				for i := 0; i < tc.matches; i++ {
+					*rows = append(*rows, models.WhatsAppAccount{BaseModel: models.BaseModel{ID: uuid.New()}, OrganizationID: org, PhoneID: "  phone  "})
+				}
+			}))
+			app := &App{DB: db, tenantOrgID: org, expectedAccountOrganizationID: org}
+			account, err := app.whatsAppWebhookAccount("  phone ")
+			assert.Equal(t, 1, queries)
+			if tc.matches != 1 {
+				require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+				require.Nil(t, account)
+			} else {
+				require.NoError(t, err)
+				assert.Equal(t, "phone", account.PhoneID)
+				assert.Equal(t, org, account.OrganizationID)
+			}
+			app.expectedAccountOrganizationID = uuid.New()
+			account, err = app.whatsAppWebhookAccount("phone")
+			require.ErrorIs(t, err, gorm.ErrRecordNotFound)
+			require.Nil(t, account)
+			assert.Equal(t, 1, queries, "a conflicting receiver cannot read signing credentials")
+		})
+	}
+}
