@@ -2,6 +2,7 @@ package handlers
 
 import (
 	"crypto/sha256"
+	"encoding/base64"
 	"encoding/hex"
 	"encoding/json"
 	"errors"
@@ -149,6 +150,10 @@ func (a *App) stagedWhatsAppIdentityReviewPayload(
 	if generation == 0 {
 		return nil, false, errors.New("staged WhatsApp media generation is required")
 	}
+	mediaSHA, err := stagedWhatsAppMediaChecksum(mediaSHA)
+	if err != nil {
+		return nil, false, err
+	}
 	payload["media_id"] = mediaID
 	payload["media_sha256"] = mediaSHA
 	payload["media_generation"] = generation
@@ -159,6 +164,21 @@ func (a *App) stagedWhatsAppIdentityReviewPayload(
 	}
 	payload["media_revision"] = coexistenceStagedMediaRevisionDigest(payload, generation)
 	return payload, true, nil
+}
+
+// Meta sends media checksums as base64 or hex. The held receipt and its
+// hydration revision use one lowercase hex representation of the digest.
+func stagedWhatsAppMediaChecksum(value string) (string, error) {
+	if value == "" || isSHA256Hex(value) {
+		return strings.ToLower(value), nil
+	}
+	if len(value) == base64.StdEncoding.EncodedLen(sha256.Size) {
+		digest, err := base64.StdEncoding.Strict().DecodeString(value)
+		if err == nil && len(digest) == sha256.Size {
+			return hex.EncodeToString(digest), nil
+		}
+	}
+	return "", errors.New("invalid staged WhatsApp media checksum")
 }
 
 func (identity coexistenceContactIdentity) primaryUserID() string {
