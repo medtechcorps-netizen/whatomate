@@ -256,5 +256,5 @@
     "pkg/whatsapp/types.go",
     "pkg/whatsapp/webhook.go"
   ],
-  "closure_sha256": "ad5e0ec25afea645c0d9889a610a53df05b96a9178fc2b4e92fb1561d80d596a"
+  "closure_sha256": "29dacddb78abc1531a23f6b82be64f7b1609442c1dd751901e11ea5f8e0421be"
 }
