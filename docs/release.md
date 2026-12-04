@@ -667,6 +667,14 @@ Environment `production` holds two secrets, read by one step only:
 Committed public hashes in `release/deployment/ship-target.json` bind both
 values before any network call.
 
+The public target also declares the production web liveness probe and database
+capacity. The web probe calls `/ready` on the service port after 60 seconds,
+then every 10 seconds with a 5-second timeout. Its success and failure
+thresholds are 1 and 12. The web process allows 20 open database connections
+and 5 idle. The managed PostgreSQL cluster uses `db-s-1vcpu-2gb`.
+Dry-run, promotion and rollback check these settings against the provider
+readbacks. A capacity mismatch stops the release before its first app update.
+
 ## Coexistence with the old release lanes
 
 Disable the Release workflow during any old-model train (Actions > Release >

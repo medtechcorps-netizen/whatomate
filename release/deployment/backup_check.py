@@ -30,6 +30,7 @@ def validate_cluster(
     expected_name_sha256: str,
     expected_version: str,
     expected_region: str,
+    expected_size_slug: str,
 ) -> None:
     if type(value) is not dict or type(value.get("database")) is not dict:
         common.fail("provider-invalid:database")
@@ -46,6 +47,8 @@ def validate_cluster(
             common.fail("topology-differs:postgres-cluster-version")
         if database.get("region") != expected_region:
             common.fail("topology-differs:postgres-cluster-region")
+        if database.get("size") != expected_size_slug:
+            common.fail("topology-differs:postgres-cluster-size")
         name = database.get("name")
         if type(name) is not str or not name or common.sha256_text(name) != expected_name_sha256:
             common.fail("target-invalid:postgres-cluster")
@@ -91,5 +94,6 @@ def check(client: Any, *, target: Mapping[str, Any], now: dt.datetime) -> dict[s
         expected_name_sha256=postgres["cluster_name_sha256"],
         expected_version=postgres["version"],
         expected_region=postgres["region"],
+        expected_size_slug=postgres["size_slug"],
     )
     return fresh_backup(client.get_backups(), now)

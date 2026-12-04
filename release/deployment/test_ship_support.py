@@ -74,21 +74,11 @@ def canonical(value: Any) -> bytes:
 
 
 def make_target() -> dict[str, Any]:
-    return {
-        "schema_version": 1,
-        "app_name": "rereply",
-        "region": "sgp",
-        "app_id_sha256": sha256_text(APP_ID),
-        "default_ingress_sha256": sha256_text(INGRESS),
-        "vpc_id_sha256": sha256_text(VPC_ID),
-        "postgres": {"cluster_name_sha256": sha256_text(CLUSTER_NAME), "version": "17", "region": "sgp1"},
-        "services": {
-            "omnitech-web": {"http_port": 8080, "health_path": "/ready"},
-            "meta-relay": {"http_port": 8081, "health_path": "/readyz"},
-            "gmail-relay": {"http_port": 8082, "health_path": "/readyz"},
-        },
-        "pre_deploy_job": {"name": "rereply-rls-migrate", "run_command": "./rereply rls-migrate -config config.toml"},
-    }
+    target = common.load_json(Path(__file__).with_name("ship-target.json"), "target-invalid:ship-target")
+    target.update(app_id_sha256=sha256_text(APP_ID), default_ingress_sha256=sha256_text(INGRESS),
+                  vpc_id_sha256=sha256_text(VPC_ID))
+    target["postgres"]["cluster_name_sha256"] = sha256_text(CLUSTER_NAME)
+    return target
 
 
 def image_selector(component: str, value: str) -> dict[str, str]:
@@ -114,9 +104,13 @@ def make_spec(images: Mapping[str, str] = LIVE) -> dict[str, Any]:
                 "name": "omnitech-web",
                 "http_port": 8080,
                 "health_check": {"http_path": "/ready"},
+                "liveness_health_check": {"http_path": "/ready", "initial_delay_seconds": 60, "period_seconds": 10,
+                                          "timeout_seconds": 5, "success_threshold": 1, "failure_threshold": 12},
                 "instance_count": 1,
                 "image": image_selector("web", images["web"]),
-                "envs": [{"key": "WEB_ONLY", "value": "web-value", "scope": "RUN_TIME"}],
+                "envs": [{"key": "WEB_ONLY", "value": "web-value", "scope": "RUN_TIME"},
+                         {"key": "WHATOMATE_DATABASE__MAX_OPEN_CONNS", "value": "20", "scope": "RUN_TIME"},
+                         {"key": "WHATOMATE_DATABASE__MAX_IDLE_CONNS", "value": "5", "scope": "RUN_TIME"}],
             },
             {
                 "name": "meta-relay",
@@ -285,7 +279,7 @@ class FakeDO:
             "version": "17",
             "region": "sgp1",
             "status": "online",
-            "size": "db-s-1vcpu-1gb",
+            "size": "db-s-1vcpu-2gb",
             "num_nodes": 1,
             "created_at": "2026-01-01T00:00:00Z",
             "connection": {

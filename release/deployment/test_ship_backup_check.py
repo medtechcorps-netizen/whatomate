@@ -103,7 +103,7 @@ class ClusterBindingTests(unittest.TestCase):
     def test_malformed_envelope(self) -> None:
         with self.assertRaisesRegex(common.ReleaseError, "^provider-invalid:database$"):
             backup_check.validate_cluster({"databases": []}, expected_id=support.PG_ID, expected_name_sha256="0" * 64,
-                                          expected_version="17", expected_region="sgp1")
+                                          expected_version="17", expected_region="sgp1", expected_size_slug="db-s-1vcpu-2gb")
 
 
 if __name__ == "__main__":
