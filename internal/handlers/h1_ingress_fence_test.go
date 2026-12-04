@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	channelapi "github.com/shridarpatil/whatomate/internal/channel"
 	"github.com/shridarpatil/whatomate/internal/database"
 	"github.com/shridarpatil/whatomate/internal/models"
 	"github.com/shridarpatil/whatomate/test/testutil"
@@ -133,17 +134,204 @@ func h1IngressCounts(t *testing.T, shared *gorm.DB, org uuid.UUID) map[string]in
 	return counts
 }
 
+func TestH1IngressFence_WAMIDQueryDeadlineStaysLocal(t *testing.T) {
+	for _, early := range []bool{false, true} {
+		t.Run(fmt.Sprintf("shorter-parent-%t", early), func(t *testing.T) {
+			org := uuid.New()
+			account := models.WhatsAppAccount{OrganizationID: org}
+			message := IncomingTextMessage{ID: "wamid.synthetic-fence"}
+			db := dryRunPostgres(t)
+			parent := context.Background()
+			if early {
+				var cancel context.CancelFunc
+				parent, cancel = context.WithTimeout(parent, 2*time.Second)
+				defer cancel()
+			}
+			db = db.WithContext(parent)
+			// Mark this dry-run GORM session as the caller's existing transaction.
+			db.Statement.ConnPool = &sql.Tx{}
+			require.NoError(t, db.Callback().Query().Before("gorm:query").Register("fixture:account", func(tx *gorm.DB) {
+				rows := tx.Statement.Dest.(*[]models.WhatsAppAccount)
+				*rows = []models.WhatsAppAccount{account}
+			}))
+			var queryCtx context.Context
+			stopped := errors.New("stop at the real WAMID fence")
+			require.NoError(t, db.Callback().Raw().Before("gorm:raw").Register("fixture:wamid", func(tx *gorm.DB) {
+				require.Contains(t, tx.Statement.SQL.String(), "pg_advisory_xact_lock")
+				require.Equal(t, []any{database.WhatsAppIdentityReviewWAMIDFenceKey(org, message.ID)}, tx.Statement.Vars)
+				queryCtx = tx.Statement.Context
+				_ = tx.AddError(stopped)
+			}))
+			start := time.Now()
+			app := &App{DB: db, tenantOrgID: org}
+			_, _, err := app.persistIncomingMessageForAccountWithAdmission("synthetic-phone", message, "", nil, nil, nil)
+			require.ErrorIs(t, err, stopped)
+			require.NotNil(t, queryCtx)
+			deadline, bounded := queryCtx.Deadline()
+			require.True(t, bounded, "the workspace writer must not wait indefinitely for a WAMID holder")
+			if early {
+				original, _ := parent.Deadline()
+				require.Equal(t, original, deadline)
+			} else {
+				require.False(t, deadline.Before(start.Add(20*time.Second)))
+				require.False(t, deadline.After(time.Now().Add(20*time.Second)))
+			}
+			require.ErrorIs(t, queryCtx.Err(), context.Canceled)
+			require.NoError(t, parent.Err(), "releasing a fence timer must not cancel the owning transaction")
+		})
+	}
+}
+
+func TestH1IngressFence_AccountAuthorityLockContext(t *testing.T) {
+	for _, mode := range []string{"incoming", "shorter-parent", "lock-error", "other-caller"} {
+		t.Run(mode, func(t *testing.T) {
+			account := models.WhatsAppAccount{BaseModel: models.BaseModel{ID: uuid.New()}, OrganizationID: uuid.New(), PhoneID: "synthetic-phone"}
+			parent := context.Background()
+			if mode == "shorter-parent" {
+				var cancel context.CancelFunc
+				parent, cancel = context.WithTimeout(parent, 5*time.Second)
+				defer cancel()
+			}
+			db := dryRunPostgres(t).WithContext(parent)
+			db.Statement.ConnPool = &sql.Tx{}
+			app := &App{DB: db, tenantOrgID: account.OrganizationID}
+			var contexts []context.Context
+			var tables []string
+			require.NoError(t, db.Callback().Query().After("gorm:query").Register("fixture:authority-lock", func(tx *gorm.DB) {
+				require.Contains(t, tx.Statement.SQL.String(), "FOR SHARE")
+				contexts = append(contexts, tx.Statement.Context)
+				tables = append(tables, tx.Statement.Table)
+				if row, ok := tx.Statement.Dest.(*models.WhatsAppAccount); ok {
+					if mode == "lock-error" {
+						_ = tx.AddError(context.DeadlineExceeded)
+						return
+					}
+					*row = account
+					tx.RowsAffected = 1
+				}
+			}))
+			start := time.Now()
+			var err error
+			if mode == "other-caller" {
+				err = app.prepareWhatsAppMessageAuthority(&account)
+			} else {
+				err = app.prepareWhatsAppMessageAuthorityWithin(&account, incomingFenceWait)
+			}
+			require.Equal(t, []string{"channel_accounts", "whatsapp_accounts"}, tables)
+			require.True(t, contexts[0] == contexts[1], "one budget covers both locks")
+			deadline, bounded := contexts[0].Deadline()
+			if mode == "other-caller" {
+				require.False(t, bounded)
+			} else {
+				require.True(t, bounded, "incoming account row waits must release workspace capacity")
+				if mode == "shorter-parent" {
+					parentDeadline, _ := parent.Deadline()
+					require.Equal(t, parentDeadline, deadline)
+				} else {
+					require.False(t, deadline.Before(start.Add(incomingFenceWait)))
+					require.False(t, deadline.After(time.Now().Add(incomingFenceWait)))
+				}
+				require.ErrorIs(t, contexts[0].Err(), context.Canceled)
+			}
+			authority, _ := app.DB.Statement.Context.Value(whatsAppMessageAuthorityKey{}).(*whatsAppMessageAuthority)
+			if mode == "lock-error" {
+				require.ErrorIs(t, err, context.DeadlineExceeded)
+				require.Nil(t, authority)
+			} else {
+				require.NoError(t, err)
+				require.NotNil(t, authority)
+				require.Equal(t, account.ID, authority.account.ID)
+				require.Same(t, db.Statement.ConnPool, authority.pool)
+			}
+			require.NoError(t, app.DB.Statement.Context.Err())
+			actualDeadline, actualBound := app.DB.Statement.Context.Deadline()
+			parentDeadline, parentBound := parent.Deadline()
+			require.Equal(t, parentBound, actualBound)
+			require.Equal(t, parentDeadline, actualDeadline)
+		})
+	}
+}
+
 func TestH1IngressFence_AuthenticatedTimeoutRollsBackAndReplays(t *testing.T) {
-	for _, route := range []string{"classic", "coexistence"} {
+	for _, route := range []string{"classic", "coexistence", "coexistence-wamid", "classic-account", "coexistence-shadow"} {
 		t.Run(route, func(t *testing.T) {
-			app, shared, pool, account := h1IngressFixture(t, route == "coexistence")
-			body := coexistenceAdmissionInboundBody(account, "wamid.h1-ingress-"+uuid.NewString(),
+			app, shared, pool, account := h1IngressFixture(t, strings.HasPrefix(route, "coexistence"))
+			wamid := "wamid.h1-ingress-" + uuid.NewString()
+			body := coexistenceAdmissionInboundBody(account, wamid,
 				coexistenceAdmissionTestPhone(), "US."+testutil.NewTestGraphObjectID()[:20], "Synthetic ingress")
 			before := h1IngressCounts(t, shared, account.OrganizationID)
-			release := h1IngressHoldAIGuard(t, shared, account.OrganizationID)
+			var release func()
+			independentAccount := account
+			var accountHolderPID int
+			var shadowBefore models.ChannelAccount
+			if route == "coexistence-shadow" {
+				// Pre-existing mirror owns only this shadow row. Admission takes
+				// its policy fence first, then must bound the actual shadow wait.
+				require.NoError(t, shared.Transaction(func(tx *gorm.DB) error {
+					if err := database.LockOrganizationPolicyScope(tx, account.OrganizationID); err != nil {
+						return err
+					}
+					_, err := channelapi.EnsureLegacyMetaWhatsAppAccount(tx, channelapi.LegacyMetaAccountRef{
+						ID: account.ID, OrganizationID: account.OrganizationID, Name: account.Name, Status: account.Status,
+					})
+					return err
+				}))
+				require.NoError(t, shared.Where("organization_id=? AND external_account_id=?",
+					account.OrganizationID, "legacy-account:"+account.ID.String()).First(&shadowBefore).Error)
+			}
+			if route == "coexistence-wamid" || route == "classic-account" || route == "coexistence-shadow" {
+				holder := shared.Begin()
+				require.NoError(t, holder.Error)
+				var once sync.Once
+				release = func() { once.Do(func() { _ = holder.Rollback().Error }) }
+				t.Cleanup(release)
+				if route == "classic-account" || route == "coexistence-shadow" {
+					// Same tenant/account row lock as ordinary subscription recovery.
+					if route == "classic-account" {
+						require.NoError(t, holder.Raw(`SELECT pg_backend_pid() FROM whatsapp_accounts
+							WHERE id=? AND organization_id=? FOR UPDATE`, account.ID, account.OrganizationID).Scan(&accountHolderPID).Error)
+					} else {
+						require.NoError(t, holder.Raw(`SELECT pg_backend_pid() FROM channel_accounts
+							WHERE id=? AND organization_id=? FOR UPDATE`, shadowBefore.ID, account.OrganizationID).Scan(&accountHolderPID).Error)
+					}
+					require.Positive(t, accountHolderPID)
+					independentAccount.ID = uuid.New()
+					independentAccount.Name = "independent-" + independentAccount.ID.String()
+					independentAccount.PhoneID = testutil.NewTestGraphObjectID()
+					independentAccount.BusinessID = testutil.NewTestGraphObjectID()
+					independentAccount.IsSMB = false
+					require.NoError(t, shared.Create(&independentAccount).Error)
+				} else {
+					require.NoError(t, database.LockWhatsAppWAMIDScopes(holder, account.OrganizationID, wamid))
+				}
+			} else {
+				release = h1IngressHoldAIGuard(t, shared, account.OrganizationID)
+			}
 			started := time.Now()
 			done := h1IngressSignedAsync(t, app, body, release)
-			h1IngressWaiters(t, shared, 1)
+			if route == "classic-account" || route == "coexistence-shadow" {
+				queryPattern := "%whatsapp_accounts%FOR SHARE%"
+				if route == "coexistence-shadow" {
+					queryPattern = "%channel_accounts%FOR UPDATE%"
+				}
+				require.Eventually(t, func() bool {
+					var blocked bool
+					err := shared.Raw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
+						WHERE application_name='h1_pool_bound_test' AND wait_event_type='Lock'
+						AND ? = ANY(pg_blocking_pids(pid)) AND query LIKE ?)`,
+						accountHolderPID, queryPattern).Scan(&blocked).Error
+					return err == nil && blocked
+				}, 8*time.Second, 25*time.Millisecond, "authenticated intake must wait on the exact row holder")
+			} else {
+				h1IngressWaiters(t, shared, 1)
+			}
+			if route == "coexistence-wamid" || route == "classic-account" || route == "coexistence-shadow" {
+				h1CapacityWaitQueue(t, &app.continuationAdmission, 1, 0)
+				stats := pool.Stats()
+				require.Equal(t, 1, stats.InUse)
+				require.Greater(t, stats.MaxOpenConnections, stats.InUse,
+					"the intake is blocked on its SQL lock with spare database capacity")
+			}
 			var result h1IngressHTTPResult
 			select {
 			case result = <-done:
@@ -163,7 +351,23 @@ func TestH1IngressFence_AuthenticatedTimeoutRollsBackAndReplays(t *testing.T) {
 			assert.GreaterOrEqual(t, time.Since(started), 19*time.Second, "real production deadline was exercised")
 			assert.Less(t, time.Since(started), 28*time.Second)
 			assert.Equal(t, before, h1IngressCounts(t, shared, account.OrganizationID), "failed admission rolls back all tenant writes")
+			if route == "coexistence-shadow" {
+				var shadowAfter models.ChannelAccount
+				require.NoError(t, shared.First(&shadowAfter, "id=? AND organization_id=?", shadowBefore.ID, account.OrganizationID).Error)
+				assert.Equal(t, shadowBefore, shadowAfter, "timeout cannot partially refresh the retained shadow")
+			}
 			require.Eventually(t, func() bool { return pool.Stats().InUse == 0 }, 3*time.Second, 20*time.Millisecond)
+			if route == "coexistence-wamid" || route == "classic-account" || route == "coexistence-shadow" {
+				h1CapacityWaitQueue(t, &app.continuationAdmission, 0, 0)
+				other := coexistenceAdmissionInboundBody(independentAccount, "wamid.independent-"+uuid.NewString(),
+					coexistenceAdmissionTestPhone(), "US."+testutil.NewTestGraphObjectID()[:20], "Independent message")
+				require.Equal(t, http.StatusOK, signedWebhookStatusCode(t, app, other),
+					"another incoming message must commit while the original lock remains held")
+				h1IngressJoin(t, app)
+				afterOther := h1IngressCounts(t, shared, account.OrganizationID)
+				require.Equal(t, before["messages"]+1, afterOther["messages"])
+				before = afterOther
+			}
 			release()
 			require.Equal(t, http.StatusOK, signedWebhookStatusCode(t, app, body), "same WAMID retries successfully")
 			h1IngressJoin(t, app)
@@ -371,4 +575,114 @@ func TestH1IngressFence_CapturedAIResultSurvivesPoolPressure(t *testing.T) {
 		require.True(t, duplicate, "same WAMID is accepted only once after capacity returns")
 	}
 	h1RequireLiveAfterRun(t, env)
+}
+
+func TestIncomingWAMIDBatchUsesOneDeadline(t *testing.T) {
+	org := uuid.New()
+	db := dryRunPostgres(t)
+	var queries []context.Context
+	var keys []any
+	require.NoError(t, db.Callback().Raw().Before("gorm:raw").Register("fixture:ordered_wamids", func(tx *gorm.DB) {
+		queries = append(queries, tx.Statement.Context)
+		keys = append(keys, tx.Statement.Vars...)
+	}))
+	start := time.Now()
+	require.NoError(t, lockIncomingWAMIDScopes(db, org, "b", "a", "b"))
+	require.Equal(t, []any{
+		database.WhatsAppIdentityReviewWAMIDFenceKey(org, "a"),
+		database.WhatsAppIdentityReviewWAMIDFenceKey(org, "b"),
+	}, keys)
+	require.Len(t, queries, 2)
+	firstDeadline, ok := queries[0].Deadline()
+	require.True(t, ok)
+	secondDeadline, ok := queries[1].Deadline()
+	require.True(t, ok)
+	require.Equal(t, firstDeadline, secondDeadline)
+	require.False(t, firstDeadline.Before(start.Add(incomingFenceWait)))
+	require.False(t, firstDeadline.After(time.Now().Add(incomingFenceWait)))
+	require.ErrorIs(t, queries[0].Err(), context.Canceled)
+	require.NoError(t, db.Statement.Context.Err())
+}
+
+func TestCoexistenceBatchPolicyTimeoutRollsBackAndReplays(t *testing.T) {
+	for _, blocked := range []string{"selector", "organization", "second-wamid"} {
+		t.Run(blocked, func(t *testing.T) {
+			app, shared, pool, account := h1IngressFixture(t, true)
+			org := account.OrganizationID
+			before := h1IngressCounts(t, shared, org)
+			prefix := "wamid.coex-batch-" + uuid.NewString()
+			wamids := []string{prefix + "-a", prefix + "-b"}
+			at := time.Now().UTC()
+			body := retryPOSTBody(t, account, []map[string]any{
+				retryPOSTEchoChange(account, retryPOSTEcho(wamids[0], at), retryPOSTEcho(wamids[1], at)),
+			})
+
+			holder := shared.Begin()
+			require.NoError(t, holder.Error)
+			var once sync.Once
+			release := func() { once.Do(func() { _ = holder.Rollback().Error }) }
+			t.Cleanup(release)
+			var pid int
+			require.NoError(t, holder.Raw("SELECT pg_backend_pid()").Scan(&pid).Error)
+			query := "%FOR UPDATE%"
+			switch blocked {
+			case "second-wamid":
+				query = "%pg_advisory_xact_lock%"
+				require.NoError(t, database.LockWhatsAppWAMIDScopes(holder, org, wamids[1]))
+			case "selector":
+				query = "%pg_advisory_xact_lock%"
+				require.NoError(t, holder.Exec("SELECT pg_advisory_xact_lock(hashtextextended(?, 0))",
+					database.WhatsAppIdentityReviewContactSelectorFenceKey(org)).Error)
+			case "organization":
+				require.NoError(t, database.LockOrganizationAIAttemptScope(holder, org))
+			}
+			start := time.Now()
+			done := h1IngressSignedAsync(t, app, body, release)
+			require.Eventually(t, func() bool {
+				var waiting int
+				err := shared.Raw(`SELECT count(*) FROM pg_stat_activity WHERE application_name='h1_pool_bound_test'
+					AND wait_event_type='Lock' AND ? = ANY(pg_blocking_pids(pid)) AND query LIKE ?`, pid, query).Scan(&waiting).Error
+				return err == nil && waiting == 1
+			}, 8*time.Second, 25*time.Millisecond)
+			if blocked == "second-wamid" {
+				var firstAvailable bool
+				require.NoError(t, shared.Raw("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))",
+					database.WhatsAppIdentityReviewWAMIDFenceKey(org, wamids[0])).Scan(&firstAvailable).Error)
+				require.False(t, firstAvailable, "the batch holds its first message while waiting for the second")
+			}
+			select {
+			case got := <-done:
+				require.NoError(t, got.err)
+				require.Equal(t, http.StatusServiceUnavailable, got.status)
+			case <-time.After(time.Until(start.Add(28 * time.Second))):
+				t.Fatal("signed Coexistence batch kept its connection beyond the 20-second fence budget")
+			}
+			require.GreaterOrEqual(t, time.Since(start), 19*time.Second)
+			require.Equal(t, before, h1IngressCounts(t, shared, org))
+			require.Eventually(t, func() bool { return pool.Stats().InUse == 0 }, 3*time.Second, 20*time.Millisecond)
+			// The holder still owns its original lock. The failed batch must
+			// have released every message lock it acquired before timing out.
+			for _, wamid := range wamids {
+				var free bool
+				require.NoError(t, shared.Raw("SELECT pg_try_advisory_xact_lock(hashtextextended(?, 0))",
+					database.WhatsAppIdentityReviewWAMIDFenceKey(org, wamid)).Scan(&free).Error)
+				require.Equal(t, blocked != "second-wamid" || wamid != wamids[1], free)
+			}
+
+			release()
+			require.Equal(t, http.StatusOK, signedWebhookStatusCode(t, app, body))
+			h1IngressJoin(t, app)
+			for _, wamid := range wamids {
+				var owners int64
+				require.NoError(t, shared.Model(&models.Message{}).Where(
+					"organization_id = ? AND whats_app_account = ? AND whats_app_message_id = ?",
+					org, account.Name, wamid).Count(&owners).Error)
+				require.EqualValues(t, 1, owners)
+			}
+			after := h1IngressCounts(t, shared, org)
+			require.Equal(t, http.StatusOK, signedWebhookStatusCode(t, app, body))
+			h1IngressJoin(t, app)
+			require.Equal(t, after, h1IngressCounts(t, shared, org))
+		})
+	}
 }
