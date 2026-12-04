@@ -116,9 +116,12 @@ normal production releases continue.
 
 ## Bootstrap and create the app
 
-Use a clean LF checkout at the current `origin/main`, with Python 3.11+, doctl,
-Docker and authenticated gh available. The tool checks the live GitHub main SHA
-as well as the local ref. Review the two external JSON inputs before running.
+Use a clean LF checkout of the full repository at the current `origin/main`, with
+Python 3.11+, doctl, Docker, Git and authenticated GitHub CLI 2.98.0 on the path.
+The staging tools use the ordinary release reader to verify the signed history,
+product images and source commits. Shallow and partial clones cannot supply its
+source verification. The tool also checks the live GitHub main SHA against the
+local ref. Review the two external JSON inputs before running.
 
 ```powershell
 py release/staging/setup.py db --target C:\private\staging-target.json --images C:\private\staging-images.json --private-file C:\private\rereply-staging\state.json --operator-ip YOUR_CURRENT_IP
