@@ -949,9 +949,9 @@ jobs:
       - production
     if: ${{ !cancelled() && needs.production.result == 'success' && contains(fromJSON('["promote","rollback","promote-without-staging"]'), inputs.mode) }}
     runs-on: ubuntu-24.04
-    # Three source reads each have one 600s deadline; verify retries share it.
+    # Three promote record stages each have one 900s deadline; verify retries share it.
     # The remaining 900s cover setup, attestation and publication.
-    timeout-minutes: 45
+    timeout-minutes: 60
     permissions:
       attestations: write
       contents: write

@@ -25,11 +25,12 @@ def _regular(path, *, directory=False):
 
 def _read(repo_dir, *, gh_binary, git_binary, token, scratch_dir, deadline,
           selected_tag, mode, capture, clock, base_env):
-    # Start before directory/client work. The existing budget caps this source
-    # operation at 600 seconds, including construction and final inventory.
-    budget = transport.OperationBudget(deadline, capture=capture, clock=clock)
+    # Include setup, every signature and Git read, and the final inventory.
+    profile = "promotion-record" if mode == "promotion-record" else "default"
+    budget = transport.OperationBudget(deadline, capture=capture, clock=clock, profile=profile)
     try:
-        if mode not in ('chain', 'rollback') or (mode == 'rollback' and selected_tag is None):
+        if (mode not in ('chain', 'rollback', 'promotion-record') or
+                (mode == 'rollback' and selected_tag is None) or (mode == 'promotion-record' and selected_tag is not None)):
             budget.fail('reader-mode')
         _regular(repo_dir, directory=True)
         _regular(gh_binary)
@@ -61,10 +62,10 @@ def _read(repo_dir, *, gh_binary, git_binary, token, scratch_dir, deadline,
 
 
 def read(repo_dir: Path, *, gh_binary: Path, git_binary: Path, token: str,
-         scratch_dir: Path, deadline: float, selected_tag: str | None = None):
+         scratch_dir: Path, deadline: float, selected_tag: str | None = None, promotion_record: bool = False):
     """Read a fresh complete chain; selection alone grants no rollback policy."""
     return _read(repo_dir, gh_binary=gh_binary, git_binary=git_binary, token=token,
-        scratch_dir=scratch_dir, deadline=deadline, selected_tag=selected_tag, mode='chain',
+        scratch_dir=scratch_dir, deadline=deadline, selected_tag=selected_tag, mode='promotion-record' if promotion_record else 'chain',
         capture=runtime.bounded_command, clock=time.monotonic, base_env=os.environ)
 
 
