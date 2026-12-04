@@ -94,7 +94,14 @@ _APT_FETCH = (rb' [0-9]{1,9}(?:\.[0-9]{1,6})? E: Failed to fetch (https?://\S{1,
 
 def _candidate_vertex(stderr):
     """Locate the first numbered terminal in plain BuildKit stderr. Return closed fields only."""
-    error = re.search(rb'^#([1-9][0-9]{0,3}) ERROR: ', stderr, re.MULTILINE)
+    # Plain progress uses pipes. If output still has color, remove SGR only,
+    # never cursor movement, carriage returns, or arbitrary terminal escapes.
+    if b'\x1b[' in stderr:
+        if stderr.count(b'\x1b[') > 65536:
+            return None
+        stderr = re.sub(rb'\x1b\[[0-9;]{0,32}m', b'', stderr)
+    error = re.search(rb'^#([1-9][0-9]{0,3}) ERROR: '
+                      rb'(?!(?:rpc error: code = Canceled desc = )?context canceled\r?$)', stderr, re.MULTILINE)
     if not error:
         return None
     # A shell's output has a timestamp after the vertex ID. Only an actual
