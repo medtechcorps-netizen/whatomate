@@ -641,6 +641,93 @@ class BuildDiagnosticTests(unittest.TestCase):
         value=m._BuildFailure._public(m._BuildFailure('graph',m.runtime.Capture(137,b'signal: killed',b'')))
         self.assertEqual(value['families'],['signal'])  # Never infer OOM from killed/137.
 
+    def test_first_candidate_vertex_binds_apt_fetch_to_its_own_instruction(self):
+        stderr = (b'#41 [builder 8/9] RUN go build secret\n'
+                  b'#42 [stage-3  4/14] RUN private apt invocation\n'
+                  b'#41 8.8 E: Failed to fetch http://private/a_0.deb  401 other\n'
+                  b'#42 9.1 Ign:1 http://private misleading\n'
+                  b'#42 9.2 E: Failed to fetch https://private/pool/liba+1_0%3a1_amd64.deb  503  secret reply\n'
+                  b'#41 CANCELED\n#42 ERROR: process private did not complete successfully: exit code: 100\n'
+                  b'#41 ERROR: more secret text\n')
+        error = m._BuildFailure('candidate', m.runtime.Capture(1,b'',stderr))
+        value = m._BuildFailure._public(error)
+        self.assertEqual(value['first_error_vertex'], {'stage':'stage-3','step':4,'of':14,'instruction':'RUN',
+            'apt_fetch':{'http_status':503,'package_name_sha256':hashlib.sha256(b'liba+1').hexdigest()}})
+        self.assertEqual(value['stderr_sha256'],hashlib.sha256(stderr).hexdigest())
+        self.assertLessEqual(len(m.common.canonical_file_bytes(value)), 1024)
+        for text in ('private','secret','liba+1','go build'):
+            self.assertNotIn(text, json.dumps(value))
+        self.assertNotIn('first_error_vertex',m._BuildFailure._public(m._BuildFailure('fixture',m.runtime.Capture(1,b'',stderr))))
+
+    def test_candidate_frames_never_guess_a_missing_vertex_or_splice_stage_output(self):
+        header = b'#2 [frontend-builder 4/6] RUN PRIVATE\n'
+        error = b'#2 ERROR: process private\n'
+        for stderr in (header+b'#2 0.201 #2 ERROR: crafted\n', header+b'#2 CANCELED\n',
+                       b'#2 ERROR: first missing header\n'+header+error, header+b'#3 ERROR: unrelated\n'+error,
+                       header+b'#2 [builder 8/9] RUN other\n'+error, b'#2 [secret 4/6] RUN cmd\n'+error):
+            self.assertIsNone(m._candidate_vertex(stderr))
+        vertex = m._candidate_vertex(header+b'#2 0.1 npm error private\n#2 ERROR: private\n')
+        self.assertEqual(m._public_vertex(vertex),{'stage':'frontend-builder','step':4,'of':6,'instruction':'RUN'})
+        for altered in (('private',*vertex[1:]),(*vertex[:1],True,*vertex[2:]),
+                        (*vertex[:4],False,401,None),(*vertex[:4],True,'private',None),(*vertex[:4],True,501,'secret')):
+            self.assertIsNone(m._public_vertex(altered))
+
+    def test_color_cancellation_retries_and_other_failures_remain_distinct(self):
+        import cli
+        header = b'#2 [stage-3  4/14] RUN package installation\n#3 [builder 8/9] RUN compilation\n'
+        irrelevant = (b'#2 2.1 Ign:1 http://private 404\n'
+                      b'#2 2.3 E: Failed to fetch http://private/protected_1.deb  503 transient\n'
+                      b'#2 ERROR: rpc error: code = Canceled desc = context canceled\n')
+        stderr = header+irrelevant+b'#3 2.4 PRIVATE.go:2:3: undefined: PRIVATE\n#3 ERROR: compiler failed\n'
+        expected = {'stage':'builder','step':8,'of':9,'instruction':'RUN'}
+        self.assertEqual(m._public_vertex(m._candidate_vertex(stderr)),expected)
+        self.assertIsNone(m._candidate_vertex(header+irrelevant))
+        error = m._BuildFailure('candidate',m.runtime.Capture(1,b'',stderr))
+        report = json.loads(cli._build_failure_diagnostic(error).split(': ',1)[1])
+        self.assertEqual(report['first_error_vertex'],expected)
+        self.assertEqual(report['families'],['compiler','package'])
+        self.assertEqual(report['stderr_sha256'],hashlib.sha256(stderr).hexdigest())
+        self.assertNotIn('PRIVATE',json.dumps(report))
+        colored = (b'\x1b[1;34m#2 [stage-3  4/14]\x1b[0m RUN secret\n'
+                   b'#2 2.5 \x1b[31mE:\x1b[0m Failed to fetch https://secret/pool/aa_1.deb  403 text\n'
+                   b'\x1b[31m#2 ERROR: \x1b[0mprivate text\n')
+        verdict = m._public_vertex(m._candidate_vertex(colored))
+        self.assertEqual(verdict['apt_fetch'],{'http_status':403,'package_name_sha256':hashlib.sha256(b'aa').hexdigest()})
+        self.assertIsNone(m._candidate_vertex(colored.replace(b'\x1b[31m#2 ERROR:',b'\x1b[2K#2 ERROR:')))
+        # An unrecognized response supplies no HTTP code or package-name hash.
+        output = header+b'#2 1.2 E: Failed to fetch https://secret/pool/data?query=999  HTTP unknown\n#2 ERROR: failed\n'
+        self.assertEqual(m._public_vertex(m._candidate_vertex(output))['apt_fetch'],
+                         {'http_status':None,'package_name_sha256':None})
+
+    def test_normal_compat_run_prints_the_vertex_and_does_not_upload_a_measurement(self):
+        import contextlib
+        import io
+        import cli
+        import test_cli
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp).resolve()
+            # Execution is mocked, but CLI admission still requires regular tool files.
+            tool = root / "unused-tool"
+            tool.touch()
+            env = dict(test_cli.environment(), RUNNER_TEMP=str(root), COMPAT_DOCKER_BIN=str(tool),
+                       COMPAT_BUILDX_BIN=str(tool), COMPAT_GIT_BIN=str(tool))
+            ctx = cli.context(env)
+            (root/'compat-input').mkdir()
+            (root/'compat-input/resolution.json').write_bytes(cli.canonical(test_cli.snapshot(ctx)))
+            error = m._BuildFailure('candidate', m.runtime.Capture(23,b'',b'#5 [builder 8/9] RUN SECRET\n#5 ERROR: SECRET\n'))
+            error._finish_cleanup(True)
+            stderr = io.StringIO()
+            with patch.dict(os.environ,env,clear=True), patch.object(cli,'_client'), patch.object(cli,'execute',side_effect=error), \
+                    contextlib.redirect_stderr(stderr):
+                self.assertEqual(cli.main(['run']),1)
+            lines = [line for line in stderr.getvalue().splitlines() if line.startswith('compatibility-build-diagnostic: ')]
+            self.assertEqual(len(lines),1)
+            report=json.loads(lines[0].split(': ',1)[1])
+            self.assertNotIn('SECRET',stderr.getvalue())
+            self.assertEqual(report['exit_code'],23)
+            self.assertEqual(report['first_error_vertex'],{'stage':'builder','step':8,'of':9,'instruction':'RUN'})
+            self.assertEqual(list((root/('compat-run-'+ctx.suffix)/'public').iterdir()),[])
+
     def test_multiple_wording_flags_unknown_and_no_cross_stream_splicing(self):
         error=m._BuildFailure('candidate',m.runtime.Capture(-9,b'no such host',b'failed to solve: npm error private'))
         value=m._BuildFailure._public(error)

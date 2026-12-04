@@ -242,10 +242,10 @@ func (a *App) withCoexistencePhoneAccount(
 		return fmt.Errorf("resolve coexistence tenant: %w", err)
 	}
 	return a.WithCommittedTenantApp(organizationID, func(scoped *App) error {
-		if err := database.LockWhatsAppWAMIDScopes(scoped.DB, organizationID, wamids...); err != nil {
+		if err := lockIncomingWAMIDScopes(scoped.DB, organizationID, wamids...); err != nil {
 			return fmt.Errorf("lock coexistence WhatsApp message admissions: %w", err)
 		}
-		if err := database.LockOrganizationPolicyScope(scoped.DB, organizationID); err != nil {
+		if err := lockIncomingOrganizationPolicyScope(scoped.DB, organizationID); err != nil {
 			return fmt.Errorf("lock coexistence organization admission: %w", err)
 		}
 		var account models.WhatsAppAccount
@@ -267,18 +267,10 @@ func (a *App) withCoexistencePhoneAccount(
 			)
 			return nil
 		}
-		if _, err := channelapi.EnsureLegacyMetaWhatsAppAccount(scoped.DB, channelapi.LegacyMetaAccountRef{
-			ID:             account.ID,
-			OrganizationID: account.OrganizationID,
-			Name:           account.Name,
-			Status:         account.Status,
-		}); err != nil {
-			return fmt.Errorf("ensure coexistence channel account: %w", err)
-		}
 		// Acquire account/channel authority before history/contact callbacks take
 		// their own locks. Nested persistence calls reuse this transaction token.
-		if err := scoped.prepareWhatsAppMessageAuthority(&account); err != nil {
-			return err
+		if _, err := scoped.prepareIncomingWhatsAppMessageAuthority(&account); err != nil {
+			return fmt.Errorf("prepare coexistence account authority: %w", err)
 		}
 		return fn(scoped, &account)
 	})
@@ -1449,7 +1441,7 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 
 	err = a.WithCommittedTenantApp(organizationID, func(scoped *App) error {
 		defer permit.prepareIntakeCallbacks(scoped)
-		if lockErr := database.LockWhatsAppWAMIDScopes(scoped.DB, organizationID, message.ID); lockErr != nil {
+		if lockErr := lockIncomingWAMIDScopes(scoped.DB, organizationID, message.ID); lockErr != nil {
 			return fmt.Errorf("lock authenticated incoming WhatsApp message admission: %w", lockErr)
 		}
 		var accounts []models.WhatsAppAccount
@@ -1479,20 +1471,9 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 		if lockErr := lockIncomingOrganizationPolicyScope(scoped.DB, organizationID); lockErr != nil {
 			return fmt.Errorf("lock authenticated incoming admission: %w", lockErr)
 		}
-		channelAccount, shadowErr := channelapi.EnsureLegacyMetaWhatsAppAccount(
-			scoped.DB,
-			channelapi.LegacyMetaAccountRef{
-				ID:             account.ID,
-				OrganizationID: account.OrganizationID,
-				Name:           account.Name,
-				Status:         account.Status,
-			},
-		)
-		if shadowErr != nil {
-			return fmt.Errorf("ensure authenticated incoming channel account: %w", shadowErr)
-		}
-		if authorityErr := scoped.prepareWhatsAppMessageAuthority(account); authorityErr != nil {
-			return authorityErr
+		channelAccount, authorityErr := scoped.prepareIncomingWhatsAppMessageAuthority(account)
+		if authorityErr != nil {
+			return fmt.Errorf("prepare authenticated incoming account authority: %w", authorityErr)
 		}
 		hasWinner, winnerErr := scoped.hasWhatsAppAdmissionWinner(organizationID, message.ID)
 		if winnerErr != nil {
