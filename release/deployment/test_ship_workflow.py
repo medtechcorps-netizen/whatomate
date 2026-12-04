@@ -450,7 +450,7 @@ class JobShapeTests(unittest.TestCase):
         # Verify visibility retries share one stage deadline, not six fresh
         # source budgets. The Python caller enforces that absolute deadline.
         self.assertEqual(JOBS["plan"]["timeout-minutes"] * 60, 2400 + 300)
-        self.assertEqual(JOBS["record"]["timeout-minutes"] * 60, 3 * 600 + 900)
+        self.assertEqual(JOBS["record"]["timeout-minutes"] * 60, 3 * ship.ship_flow.record_source_seconds("promote") + 900)
 
 
 class StepContentTests(unittest.TestCase):

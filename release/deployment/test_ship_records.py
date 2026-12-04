@@ -1,7 +1,10 @@
 """Concrete source reader wiring with synthetic command captures only."""
 import unittest
+from pathlib import Path
+from types import SimpleNamespace
 from unittest import mock
 
+import ship_flow as flow
 import ship_records as reader
 import test_record_resolver as fixture
 
@@ -89,6 +92,64 @@ class ReaderTests(unittest.TestCase):
         self.assertIs(type(value), fixture.resolver.ResolvedChain)
         with self.assertRaises(TypeError):
             reader.read(self.repo, facts=value)
+
+    def timed_record(self, mode, elapsed, *, available=900):
+        start = self.clock.now
+        def advance(argv):
+            if argv[0] == str(self.git):
+                self.clock.now = start + elapsed
+        self.world.after = advance
+        ctx = SimpleNamespace(repo_dir=self.repo, work_dir=lambda _: self.root,
+            env={'SHIP_MODE': mode, 'GH_TOKEN': fixture.support.GH_TOKEN, 'SHIP_GH_BIN': str(self.gh)})
+        with mock.patch.object(reader.runtime, 'bounded_command', self.world), \
+             mock.patch.object(reader.time, 'monotonic', self.clock), \
+             mock.patch.object(flow.shutil, 'which', return_value=str(self.git)):
+            return flow.read(ctx, deadline=start + available)
+
+    def test_normal_record_finishes_the_full_history_after_ten_minutes(self):
+        self.add(version=1)
+        latest = self.add()
+        reference = self.read()
+        def commands():
+            # Each read has its own scratch folder. Compare every command, flag and subject.
+            return [[str(Path(*Path(arg).parts[-3:])) if Path(arg).name == 'release-manifest.json' else arg
+                     for arg in argv] for argv, _ in self.world.trace]
+        trace = commands()
+        self.world.trace.clear()
+        actual = self.timed_record('promote', 610)
+        self.assertEqual(actual.chain, reference.chain)
+        self.assertEqual(actual.image_bindings, reference.image_bindings)
+        self.assertEqual(actual.latest.record_sha, latest['sha'])
+        self.assertEqual(commands(), trace)
+
+    def test_normal_record_respects_fifteen_minutes_and_shorter_original_deadline(self):
+        self.add()
+        for available, elapsed in ((1200, 900), (620, 620)):
+            with self.subTest(available=available), self.assertRaises(fixture.common.ReleaseError):
+                self.timed_record('promote', elapsed, available=available)
+
+    def test_only_ordinary_promote_record_gets_the_additional_time(self):
+        self.add()
+        for mode in ('rollback', 'promote-without-staging'):
+            with self.subTest(mode=mode):
+                self.assertEqual(flow.record_source_seconds(mode), 600)
+                with self.assertRaises(fixture.common.ReleaseError):
+                    self.timed_record(mode, 610)
+        self.assertEqual(flow.record_source_seconds('promote'), 900)
+
+    def test_record_profile_cannot_select_a_forward_candidate_or_rollback_target(self):
+        old = self.add()
+        for target, candidate, forward, rollback in ((old['release'],None,False,True),(None,old['sha'],True,False)):
+            with self.subTest(forward=forward):
+                budget = fixture.rt.OperationBudget(self.clock.now + 900, capture=self.world, clock=self.clock,
+                                                     profile='promotion-record')
+                config, work = self.root / ('cfg' + str(forward)), self.root / ('wrk' + str(forward))
+                config.mkdir()
+                work.mkdir()
+                client = fixture.rt.ReleaseGh(self.gh, fixture.support.GH_TOKEN, config, work, budget=budget, base_env={})
+                with mock.patch.object(client, 'capture_snapshot') as snapshot, self.assertRaises(fixture.rt.TransportRefusal):
+                    fixture.resolver._resolve(client, self.repo, self.git, target, candidate, forward=forward, rollback=rollback)
+                snapshot.assert_not_called()
 
 
 if __name__ == '__main__':

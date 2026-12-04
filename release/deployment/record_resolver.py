@@ -856,6 +856,9 @@ def _resolve(client, repo_dir, git_binary, selected_tag, candidate_sha, *, forwa
         raise transport.TransportRefusal("record-chain-invalid:resolver-client")
     budget = client.budget
     try:
+        if budget.profile == "promotion-record" and (selected_tag is not None or candidate_sha is not None or
+                forward or rollback or admission or rollback_proof or nullable_profile or rollback_admission or outage):
+            budget.fail("resolver-profile")
         if budget.profile in ("normal-admission", "compat-forward"):
             expected_admission = budget.profile == "normal-admission"
             if not (forward is True and admission is expected_admission and selected_tag is None
@@ -920,7 +923,7 @@ def _resolve(client, repo_dir, git_binary, selected_tag, candidate_sha, *, forwa
             # contract must win there too, with one consistent SourceFacts.
             required.add(candidate_sha)
             commits.add(candidate_sha)
-        if budget.profile in ("normal-admission", "compat-forward"):
+        if budget.profile in ("normal-admission", "compat-forward", "promotion-record"):
             reader = source_git.ImmutableGit(repo_dir, git_binary,
                 limits=source_git.Limits(seconds=budget.remaining()), capture=budget.capture,
                 clock=budget.clock, profile=budget.profile)

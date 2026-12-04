@@ -28,8 +28,11 @@ import ship_common as common
 
 records = record_resolver.records
 policy = record_resolver.policy
-SOURCE_SECONDS = 600
 PLAN_SECONDS = 2400
+
+
+def record_source_seconds(mode):
+    return ship_records.transport.PROMOTION_RECORD_SECONDS if mode == 'promote' else 600
 
 
 def _need(value, code):
@@ -362,7 +365,7 @@ def rollback_outputs(value, control, *, private=()):
 
 @_fixed
 def read(ctx, *, deadline):
-    return ship_records.read(ctx.repo_dir, **_options(ctx, deadline))
+    return ship_records.read(ctx.repo_dir, promotion_record=ctx.env.get('SHIP_MODE') == 'promote', **_options(ctx, deadline))
 
 
 def _base_matches(manifest, fields):
