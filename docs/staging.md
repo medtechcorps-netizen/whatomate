@@ -21,7 +21,7 @@ No provisioning happens when these files are merged or their unit tests run.
    PostgreSQL 17 cluster `rereply-staging-pg`, and managed Valkey cluster
    `rereply-staging-valkey`, both in that VPC. Choose the smallest suitable sizes.
    Review current prices before purchase. The earlier plan estimated roughly
-   US$55â€“60/month for the app plus the two databases; this is a budget estimate,
+   US$55–60/month for the app plus the two databases; this is a budget estimate,
    not a quote or a spending authorization.
 2. Immediately add your current IP to **both** clusters' trusted sources. Do
    not leave either list empty. In PostgreSQL's console create database `rereply`
