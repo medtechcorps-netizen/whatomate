@@ -17,6 +17,7 @@ import (
 	"time"
 
 	"github.com/google/uuid"
+	channelapi "github.com/shridarpatil/whatomate/internal/channel"
 	"github.com/shridarpatil/whatomate/internal/database"
 	"github.com/shridarpatil/whatomate/internal/models"
 	"github.com/shridarpatil/whatomate/test/testutil"
@@ -252,7 +253,7 @@ func TestH1IngressFence_AccountAuthorityLockContext(t *testing.T) {
 }
 
 func TestH1IngressFence_AuthenticatedTimeoutRollsBackAndReplays(t *testing.T) {
-	for _, route := range []string{"classic", "coexistence", "coexistence-wamid", "classic-account"} {
+	for _, route := range []string{"classic", "coexistence", "coexistence-wamid", "classic-account", "coexistence-shadow"} {
 		t.Run(route, func(t *testing.T) {
 			app, shared, pool, account := h1IngressFixture(t, strings.HasPrefix(route, "coexistence"))
 			wamid := "wamid.h1-ingress-" + uuid.NewString()
@@ -262,21 +263,43 @@ func TestH1IngressFence_AuthenticatedTimeoutRollsBackAndReplays(t *testing.T) {
 			var release func()
 			independentAccount := account
 			var accountHolderPID int
-			if route == "coexistence-wamid" || route == "classic-account" {
+			var shadowBefore models.ChannelAccount
+			if route == "coexistence-shadow" {
+				// Pre-existing mirror owns only this shadow row. Admission takes
+				// its policy fence first, then must bound the actual shadow wait.
+				require.NoError(t, shared.Transaction(func(tx *gorm.DB) error {
+					if err := database.LockOrganizationPolicyScope(tx, account.OrganizationID); err != nil {
+						return err
+					}
+					_, err := channelapi.EnsureLegacyMetaWhatsAppAccount(tx, channelapi.LegacyMetaAccountRef{
+						ID: account.ID, OrganizationID: account.OrganizationID, Name: account.Name, Status: account.Status,
+					})
+					return err
+				}))
+				require.NoError(t, shared.Where("organization_id=? AND external_account_id=?",
+					account.OrganizationID, "legacy-account:"+account.ID.String()).First(&shadowBefore).Error)
+			}
+			if route == "coexistence-wamid" || route == "classic-account" || route == "coexistence-shadow" {
 				holder := shared.Begin()
 				require.NoError(t, holder.Error)
 				var once sync.Once
 				release = func() { once.Do(func() { _ = holder.Rollback().Error }) }
 				t.Cleanup(release)
-				if route == "classic-account" {
+				if route == "classic-account" || route == "coexistence-shadow" {
 					// Same tenant/account row lock as ordinary subscription recovery.
-					require.NoError(t, holder.Raw(`SELECT pg_backend_pid() FROM whatsapp_accounts
-						WHERE id=? AND organization_id=? FOR UPDATE`, account.ID, account.OrganizationID).Scan(&accountHolderPID).Error)
+					if route == "classic-account" {
+						require.NoError(t, holder.Raw(`SELECT pg_backend_pid() FROM whatsapp_accounts
+							WHERE id=? AND organization_id=? FOR UPDATE`, account.ID, account.OrganizationID).Scan(&accountHolderPID).Error)
+					} else {
+						require.NoError(t, holder.Raw(`SELECT pg_backend_pid() FROM channel_accounts
+							WHERE id=? AND organization_id=? FOR UPDATE`, shadowBefore.ID, account.OrganizationID).Scan(&accountHolderPID).Error)
+					}
 					require.Positive(t, accountHolderPID)
 					independentAccount.ID = uuid.New()
 					independentAccount.Name = "independent-" + independentAccount.ID.String()
 					independentAccount.PhoneID = testutil.NewTestGraphObjectID()
 					independentAccount.BusinessID = testutil.NewTestGraphObjectID()
+					independentAccount.IsSMB = false
 					require.NoError(t, shared.Create(&independentAccount).Error)
 				} else {
 					require.NoError(t, database.LockWhatsAppWAMIDScopes(holder, account.OrganizationID, wamid))
@@ -286,19 +309,23 @@ func TestH1IngressFence_AuthenticatedTimeoutRollsBackAndReplays(t *testing.T) {
 			}
 			started := time.Now()
 			done := h1IngressSignedAsync(t, app, body, release)
-			if route == "classic-account" {
+			if route == "classic-account" || route == "coexistence-shadow" {
+				queryPattern := "%whatsapp_accounts%FOR SHARE%"
+				if route == "coexistence-shadow" {
+					queryPattern = "%channel_accounts%FOR UPDATE%"
+				}
 				require.Eventually(t, func() bool {
 					var blocked bool
 					err := shared.Raw(`SELECT EXISTS (SELECT 1 FROM pg_stat_activity
 						WHERE application_name='h1_pool_bound_test' AND wait_event_type='Lock'
-						AND ? = ANY(pg_blocking_pids(pid)) AND query LIKE '%whatsapp_accounts%FOR SHARE%')`,
-						accountHolderPID).Scan(&blocked).Error
+						AND ? = ANY(pg_blocking_pids(pid)) AND query LIKE ?)`,
+						accountHolderPID, queryPattern).Scan(&blocked).Error
 					return err == nil && blocked
-				}, 8*time.Second, 25*time.Millisecond, "authenticated intake must wait on the account owner")
+				}, 8*time.Second, 25*time.Millisecond, "authenticated intake must wait on the exact row holder")
 			} else {
 				h1IngressWaiters(t, shared, 1)
 			}
-			if route == "coexistence-wamid" || route == "classic-account" {
+			if route == "coexistence-wamid" || route == "classic-account" || route == "coexistence-shadow" {
 				h1CapacityWaitQueue(t, &app.continuationAdmission, 1, 0)
 				stats := pool.Stats()
 				require.Equal(t, 1, stats.InUse)
@@ -324,8 +351,13 @@ func TestH1IngressFence_AuthenticatedTimeoutRollsBackAndReplays(t *testing.T) {
 			assert.GreaterOrEqual(t, time.Since(started), 19*time.Second, "real production deadline was exercised")
 			assert.Less(t, time.Since(started), 28*time.Second)
 			assert.Equal(t, before, h1IngressCounts(t, shared, account.OrganizationID), "failed admission rolls back all tenant writes")
+			if route == "coexistence-shadow" {
+				var shadowAfter models.ChannelAccount
+				require.NoError(t, shared.First(&shadowAfter, "id=? AND organization_id=?", shadowBefore.ID, account.OrganizationID).Error)
+				assert.Equal(t, shadowBefore, shadowAfter, "timeout cannot partially refresh the retained shadow")
+			}
 			require.Eventually(t, func() bool { return pool.Stats().InUse == 0 }, 3*time.Second, 20*time.Millisecond)
-			if route == "coexistence-wamid" || route == "classic-account" {
+			if route == "coexistence-wamid" || route == "classic-account" || route == "coexistence-shadow" {
 				h1CapacityWaitQueue(t, &app.continuationAdmission, 0, 0)
 				other := coexistenceAdmissionInboundBody(independentAccount, "wamid.independent-"+uuid.NewString(),
 					coexistenceAdmissionTestPhone(), "US."+testutil.NewTestGraphObjectID()[:20], "Independent message")
