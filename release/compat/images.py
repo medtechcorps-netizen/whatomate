@@ -84,17 +84,69 @@ _BUILD_WORDING = (
 _BUILD_FAMILIES = frozenset(name for name, _ in _BUILD_WORDING)
 
 
+_CANDIDATE_STAGE = rb'(?:frontend-builder|builder|piper-download|stage-3)'
+_CANDIDATE_OP = rb'(?:FROM|WORKDIR|RUN|COPY|ADD)'
+_VERTEX_HEADER = (rb' \[(?:linux/amd64 )?(' + _CANDIDATE_STAGE + rb') +([1-9][0-9]?)/([1-9][0-9]?)\] ('
+                  + _CANDIDATE_OP + rb') ')
+_APT_FETCH = (rb' [0-9]{1,9}(?:\.[0-9]{1,6})? E: Failed to fetch (https?://\S{1,4096})(?=[ \t\r\n]|$)'
+              rb'(?:[ \t]+([45][0-9]{2})(?=[ \t\r\n]|$))?')
+
+
+def _candidate_vertex(stderr):
+    """Locate the first numbered terminal in plain BuildKit stderr. Return closed fields only."""
+    error = re.search(rb'^#([1-9][0-9]{0,3}) ERROR: ', stderr, re.MULTILINE)
+    if not error:
+        return None
+    # A shell's output has a timestamp after the vertex ID. Only an actual
+    # header identifies a step, even when another vertex fails concurrently.
+    prefix = b'^#' + error[1]
+    location = None
+    headers = re.compile(prefix + _VERTEX_HEADER, re.MULTILINE)
+    for frame in headers.finditer(stderr, 0, error.start()):
+        item = frame[1].decode('ascii'), int(frame[2]), int(frame[3]), frame[4].decode('ascii')
+        if item[1] > item[2] or (location is not None and location != item):
+            return None
+        location = item
+    if location is None:
+        return None
+    # Only a final APT fetch error from the same vertex supplies a status or
+    # package fingerprint. Ign/Err retries can succeed later.
+    fetch = re.compile(prefix + _APT_FETCH, re.MULTILINE).search(stderr, 0, error.start())
+    if not fetch:
+        return (*location, False, None, None)
+    package = re.fullmatch(rb'([a-z0-9][a-z0-9+.-]{0,126})_[^/?#]+\.deb', fetch[1].rsplit(b'/', 1)[-1])
+    return (*location, True, int(fetch[2]) if fetch[2] else None, sha(package[1]) if package else None)
+
+
+def _public_vertex(value):
+    if type(value) is not tuple or len(value) != 7:
+        return None
+    stage, step, total, op, fetch, http, package = value
+    if (type(stage) is not str or stage not in ('frontend-builder','builder','piper-download','stage-3')
+            or type(op) is not str or op not in ('FROM','WORKDIR','RUN','COPY','ADD')
+            or type(step) is not int or type(total) is not int or not 1 <= step <= total <= 99
+            or type(fetch) is not bool or (http is not None and (type(http) is not int or not 400 <= http <= 599))
+            or (package is not None and (type(package) is not str or not re.fullmatch('[0-9a-f]{64}',package)))
+            or (not fetch and (http is not None or package is not None))):
+        return None
+    result = {'stage':stage,'step':step,'of':total,'instruction':op}
+    if fetch:
+        result['apt_fetch'] = {'http_status':http,'package_name_sha256':package}
+    return result
+
+
 class _BuildFailure(proof.EvidenceError):
     """Diagnostic carrier for one completed nonzero build, never an admission.
 
     Only primitive bounded facts survive capture. No raw bytes, Capture,
     environment, command or paths are retained by this exception.
     """
-    __slots__ = ('_snapshot', '_cleanup_complete')
+    __slots__ = ('_snapshot', '_cleanup_complete', '_vertex')
 
     def __init__(self, role, value):
         super().__init__('admission-build-failed')
         self._snapshot = None
+        self._vertex = None
         self._cleanup_complete = None
         if (type(role) is not str or role not in ('graph', 'controller', 'fixture', 'candidate')
                 or type(value) is not runtime.Capture or type(value.returncode) is not int
@@ -102,6 +154,8 @@ class _BuildFailure(proof.EvidenceError):
                 or type(value.stdout) is not bytes or type(value.stderr) is not bytes
                 or len(value.stdout) > 16 * runtime.MIB or len(value.stderr) > 16 * runtime.MIB):
             return
+        if role == 'candidate':
+            self._vertex = _candidate_vertex(value.stderr)
         families = set()
         for raw in (value.stdout, value.stderr):
             lowered = raw.lower()
@@ -137,9 +191,13 @@ class _BuildFailure(proof.EvidenceError):
             return None
         if families != tuple(sorted(set(families))) or 'unknown' in families and families != ('unknown',):
             return None
-        return {'version': 1, 'role': role, 'exit_code': code, 'stdout_bytes': out_n, 'stdout_sha256': out_sha,
+        result = {'version': 1, 'role': role, 'exit_code': code, 'stdout_bytes': out_n, 'stdout_sha256': out_sha,
                 'stderr_bytes': err_n, 'stderr_sha256': err_sha, 'families': list(families),
                 'family_scope': 'matched-wording-only', 'cleanup_complete': cleanup}
+        vertex = _public_vertex(_BuildFailure._vertex.__get__(self))
+        if role == 'candidate' and vertex is not None:
+            result['first_error_vertex'] = vertex
+        return result
 
 
 _PROGRESS_STAGES = frozenset(('source-resolution', 'source-inputs', 'engine-check', 'pull',

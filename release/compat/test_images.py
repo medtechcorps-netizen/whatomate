@@ -641,6 +641,37 @@ class BuildDiagnosticTests(unittest.TestCase):
         value=m._BuildFailure._public(m._BuildFailure('graph',m.runtime.Capture(137,b'signal: killed',b'')))
         self.assertEqual(value['families'],['signal'])  # Never infer OOM from killed/137.
 
+    def test_first_candidate_vertex_binds_apt_fetch_to_its_own_instruction(self):
+        stderr = (b'#41 [builder 8/9] RUN go build secret\n'
+                  b'#42 [stage-3  4/14] RUN private apt invocation\n'
+                  b'#41 8.8 E: Failed to fetch http://private/a_0.deb  401 other\n'
+                  b'#42 9.1 Ign:1 http://private misleading\n'
+                  b'#42 9.2 E: Failed to fetch https://private/pool/liba+1_0%3a1_amd64.deb  503  secret reply\n'
+                  b'#41 CANCELED\n#42 ERROR: process private did not complete successfully: exit code: 100\n'
+                  b'#41 ERROR: more secret text\n')
+        error = m._BuildFailure('candidate', m.runtime.Capture(1,b'',stderr))
+        value = m._BuildFailure._public(error)
+        self.assertEqual(value['first_error_vertex'], {'stage':'stage-3','step':4,'of':14,'instruction':'RUN',
+            'apt_fetch':{'http_status':503,'package_name_sha256':hashlib.sha256(b'liba+1').hexdigest()}})
+        self.assertEqual(value['stderr_sha256'],hashlib.sha256(stderr).hexdigest())
+        self.assertLessEqual(len(m.common.canonical_file_bytes(value)), 1024)
+        for text in ('private','secret','liba+1','go build'):
+            self.assertNotIn(text, json.dumps(value))
+        self.assertNotIn('first_error_vertex',m._BuildFailure._public(m._BuildFailure('fixture',m.runtime.Capture(1,b'',stderr))))
+
+    def test_candidate_frames_never_guess_a_missing_vertex_or_splice_stage_output(self):
+        header = b'#2 [frontend-builder 4/6] RUN PRIVATE\n'
+        error = b'#2 ERROR: process private\n'
+        for stderr in (header+b'#2 0.201 #2 ERROR: crafted\n', header+b'#2 CANCELED\n',
+                       b'#2 ERROR: first missing header\n'+header+error, header+b'#3 ERROR: unrelated\n'+error,
+                       header+b'#2 [builder 8/9] RUN other\n'+error, b'#2 [secret 4/6] RUN cmd\n'+error):
+            self.assertIsNone(m._candidate_vertex(stderr))
+        vertex = m._candidate_vertex(header+b'#2 0.1 npm error private\n#2 ERROR: private\n')
+        self.assertEqual(m._public_vertex(vertex),{'stage':'frontend-builder','step':4,'of':6,'instruction':'RUN'})
+        for altered in (('private',*vertex[1:]),(*vertex[:1],True,*vertex[2:]),
+                        (*vertex[:4],False,401,None),(*vertex[:4],True,'private',None),(*vertex[:4],True,501,'secret')):
+            self.assertIsNone(m._public_vertex(altered))
+
     def test_multiple_wording_flags_unknown_and_no_cross_stream_splicing(self):
         error=m._BuildFailure('candidate',m.runtime.Capture(-9,b'no such host',b'failed to solve: npm error private'))
         value=m._BuildFailure._public(error)
