@@ -61,6 +61,7 @@ def _integer(value):
 
 
 FORWARD_COMPAT_SECONDS = 900
+PROMOTION_RECORD_SECONDS = 900
 
 
 class OperationBudget:
@@ -72,7 +73,9 @@ class OperationBudget:
     """
     def __init__(self, deadline, *, capture=runtime.bounded_command, clock=time.monotonic,
                  profile="default"):
-        if type(profile) is not str or profile not in ("default", "normal-admission", "compat-forward"):
+        seconds = {"default": 600, "normal-admission": 900, "compat-forward": FORWARD_COMPAT_SECONDS,
+                   "promotion-record": PROMOTION_RECORD_SECONDS}
+        if type(profile) is not str or profile not in seconds:
             raise _failure("profile")
         self._profile = profile
         now = clock()
@@ -80,7 +83,6 @@ class OperationBudget:
             raise _failure("deadline")
         self._clock, self._capture = clock, capture
         self._last = now
-        seconds = {"default": 600, "normal-admission": 900, "compat-forward": FORWARD_COMPAT_SECONDS}
         self._deadline = min(deadline, now + seconds[profile])
         self.commands = self.captured_bytes = 0
         self.failed = self.closed = False

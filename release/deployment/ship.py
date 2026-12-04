@@ -1588,7 +1588,7 @@ def render_notes(manifest: Mapping[str, Any], *, mode: str = "") -> list[str]:
 
 def cmd_record(ctx: Context, stage: str) -> int:
     # All visibility retries in this command share one original source budget.
-    deadline = time.monotonic() + ship_flow.SOURCE_SECONDS
+    deadline = time.monotonic() + ship_flow.record_source_seconds(ctx.env.get("SHIP_MODE"))
     control = common.validate_context(ctx.env, allow_rerun=True)
     out = ctx.out
     gh = ctx.gh()

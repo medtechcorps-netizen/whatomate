@@ -133,7 +133,7 @@ class ImmutableGit:
     def __init__(self, repo: Path, binary: Path, *, limits=Limits(),
                  capture=runtime.bounded_command, clock=time.monotonic, base_env=None,
                  profile="default"):
-        _need(type(profile) is str and profile in ("default", "normal-admission", "compat-forward"))
+        _need(type(profile) is str and profile in ("default", "normal-admission", "compat-forward", "promotion-record"))
         seconds_limit = 600 if profile == "default" else 900
         _need(type(limits) is Limits and type(limits.calls) is int and 1 <= limits.calls <= 4096
               and type(limits.total_bytes) is int and 4096 < limits.total_bytes <= 64 * MIB)
