@@ -706,8 +706,11 @@ class BuildDiagnosticTests(unittest.TestCase):
         import test_cli
         with tempfile.TemporaryDirectory() as tmp:
             root = Path(tmp).resolve()
-            env = dict(test_cli.environment(), RUNNER_TEMP=str(root), COMPAT_DOCKER_BIN=sys.executable,
-                       COMPAT_BUILDX_BIN=sys.executable, COMPAT_GIT_BIN=sys.executable)
+            # Execution is mocked, but CLI admission still requires regular tool files.
+            tool = root / "unused-tool"
+            tool.touch()
+            env = dict(test_cli.environment(), RUNNER_TEMP=str(root), COMPAT_DOCKER_BIN=str(tool),
+                       COMPAT_BUILDX_BIN=str(tool), COMPAT_GIT_BIN=str(tool))
             ctx = cli.context(env)
             (root/'compat-input').mkdir()
             (root/'compat-input/resolution.json').write_bytes(cli.canonical(test_cli.snapshot(ctx)))
