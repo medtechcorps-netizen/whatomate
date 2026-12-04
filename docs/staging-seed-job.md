@@ -1,6 +1,6 @@
 # Staging seed diagnostic review
 
-This operator change covers one temporary job on the original ReReply Staging PostgreSQL 17 database. It binds to signed release `prod-20261203T014829Z-8aeccfee` and the staging deployment already verified for that publication. The reviewer can reproduce every path with `python -B -m unittest discover -s release/staging -p 'test_seed_job*.py' -v`. Tests use a synthetic HTTP service and the ordinary staging client.
+This operator change covers one temporary job on the original ReReply Staging PostgreSQL 17 database. It binds to signed release `prod-20261204T033413Z-d3b0853c` and the staging deployment already verified for that publication. The reviewer can reproduce every path with `python -B -m unittest discover -s release/staging -p 'test_seed_job*.py' -v`. Tests use a synthetic HTTP service and the ordinary staging client.
 
 ## Staging baseline and component
 

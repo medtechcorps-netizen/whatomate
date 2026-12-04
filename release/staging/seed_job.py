@@ -30,15 +30,15 @@ import seed_job_frame
 import seed_job_owner
 
 require = setup.require
-SOURCE = "8aeccfee136fc85b41f0978ffe0925f93b2c8999"
-RELEASE = "prod-20261203T014829Z-8aeccfee"
-MANIFEST = "f48cc5c39e9f6ff16a3503f3cad04a96f4b5e07e01318c879605bfb779d77503"
-WEB = "sha256:7f81444e3b6585aafe1d7117c6e514453c3e019ed0257fca29b846a7669ef8c1"
+SOURCE = "d3b0853cb90d49f4bae408d958489b3cb52209e4"
+RELEASE = "prod-20261204T033413Z-d3b0853c"
+MANIFEST = "2039e13af43d12db0ebd3ef56d5bfbed7e8a32361a12d9f685d1c4f215c9028b"
+WEB = "sha256:16fe9650d381192c55aa2a7216d8e1acdc0b531f17c17c30f7206bd866b1b3b9"
 # The ordinary protected staging job logs and verified release terminal bind
 # this canonical staging receipt. Four separate infrastructure fingerprints
 # remain in owner custody; this commitment fixes their original combination.
-STAGE_RECEIPT = "8b86209a46111a8121b9b7e123471ec98567e26a312c599dda753b8c105d9e95"
-ORIGINAL_BINDING = "a7831d57a8e295a0f577ad66b6e5293dd5739928833d577ed2f23e53204fa609"
+STAGE_RECEIPT = "a62c74ebfabadf7f16fd33f1e379194da06b2acd2e09a390c81b408607c3a95d"
+ORIGINAL_BINDING = "d050c3833796f0317ff755c96a2d8528f8497ae341691712aba822289c29d379"
 NAME = "stage2-seed-diagnostic"
 COMMAND = seed_job_frame.COMMAND
 encoded = common.canonical_payload_bytes
