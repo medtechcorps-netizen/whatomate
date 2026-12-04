@@ -336,6 +336,8 @@ clean current `main`, its required Test/E2E workflows successful, and its suppor
 images attested and schema-compatible. No live reset rehearsal is implied by
 the synthetic tests.
 
+The separately reviewed temporary seed diagnostic uses this same operator maintenance protocol, checks the original staging database, and records its own install and cleanup receipts. [Staging seed diagnostic](staging-seed-job.md)
+
 Before starting, the owner establishes an exclusive maintenance window covering
 all Release dispatches/reruns/approvals, direct canary/provision commands, setup,
 and console writers. Keep it until fresh exports and the staging proof handoff
