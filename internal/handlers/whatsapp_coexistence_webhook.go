@@ -242,10 +242,10 @@ func (a *App) withCoexistencePhoneAccount(
 		return fmt.Errorf("resolve coexistence tenant: %w", err)
 	}
 	return a.WithCommittedTenantApp(organizationID, func(scoped *App) error {
-		if err := database.LockWhatsAppWAMIDScopes(scoped.DB, organizationID, wamids...); err != nil {
+		if err := lockIncomingWAMIDScopes(scoped.DB, organizationID, wamids...); err != nil {
 			return fmt.Errorf("lock coexistence WhatsApp message admissions: %w", err)
 		}
-		if err := database.LockOrganizationPolicyScope(scoped.DB, organizationID); err != nil {
+		if err := lockIncomingOrganizationPolicyScope(scoped.DB, organizationID); err != nil {
 			return fmt.Errorf("lock coexistence organization admission: %w", err)
 		}
 		var account models.WhatsAppAccount
@@ -1449,7 +1449,7 @@ func (a *App) persistAuthenticatedIncomingMessageBeforeAck(
 
 	err = a.WithCommittedTenantApp(organizationID, func(scoped *App) error {
 		defer permit.prepareIntakeCallbacks(scoped)
-		if lockErr := database.LockWhatsAppWAMIDScopes(scoped.DB, organizationID, message.ID); lockErr != nil {
+		if lockErr := lockIncomingWAMIDScopes(scoped.DB, organizationID, message.ID); lockErr != nil {
 			return fmt.Errorf("lock authenticated incoming WhatsApp message admission: %w", lockErr)
 		}
 		var accounts []models.WhatsAppAccount

@@ -273,6 +273,10 @@ type whatsAppMessageAuthority struct {
 // The transaction-bound token prevents a nested target operation from taking
 // a NEW channel/account lock behind a contact/message already held by its caller.
 func (a *App) prepareWhatsAppMessageAuthority(account *models.WhatsAppAccount) error {
+	return a.prepareWhatsAppMessageAuthorityWithin(account, 0)
+}
+
+func (a *App) prepareWhatsAppMessageAuthorityWithin(account *models.WhatsAppAccount, lockWait time.Duration) error {
 	if a == nil || a.DB == nil || account == nil || account.ID == uuid.Nil || account.OrganizationID == uuid.Nil {
 		return errors.New("WhatsApp message account authority is required")
 	}
@@ -286,8 +290,17 @@ func (a *App) prepareWhatsAppMessageAuthority(account *models.WhatsAppAccount) e
 		*account = authority.account
 		return nil
 	}
+	// Ordinary intake already owns the workspace writer and policy fence.
+	// Bound its two account locks together. Bind the token to the original
+	// transaction context so later writes survive an early lock acquisition.
+	lockDB := a.DB
+	if lockWait > 0 {
+		ctx, cancel := context.WithTimeout(lockDB.Statement.Context, lockWait)
+		defer cancel()
+		lockDB = lockDB.WithContext(ctx)
+	}
 	var shadows []models.ChannelAccount
-	if err := a.DB.Clauses(clause.Locking{Strength: "SHARE"}).Where(
+	if err := lockDB.Clauses(clause.Locking{Strength: "SHARE"}).Where(
 		"organization_id = ? AND channel = ? AND provider = ? AND external_account_id = ?",
 		account.OrganizationID, models.ChannelWhatsApp, channelapi.LegacyMetaProvider, "legacy-account:"+account.ID.String(),
 	).Order("id").Find(&shadows).Error; err != nil {
@@ -305,7 +318,7 @@ func (a *App) prepareWhatsAppMessageAuthority(account *models.WhatsAppAccount) e
 		channelIDs[shadows[i].ID] = true
 	}
 	var current models.WhatsAppAccount
-	if err := a.DB.Clauses(clause.Locking{Strength: "SHARE"}).Where(
+	if err := lockDB.Clauses(clause.Locking{Strength: "SHARE"}).Where(
 		"id = ? AND organization_id = ?", account.ID, account.OrganizationID,
 	).First(&current).Error; err != nil {
 		return err
@@ -3211,13 +3224,23 @@ func (a *App) persistIncomingMessageForAccount(
 	)
 }
 
+const incomingFenceWait = 20 * time.Second
+
+// Bound the whole ordered set. A batch waiting on a later message already
+// holds its earlier message locks until the transaction commits or rolls back.
+func lockIncomingWAMIDScopes(tx *gorm.DB, organizationID uuid.UUID, wamids ...string) error {
+	ctx, cancel := context.WithTimeout(tx.Statement.Context, incomingFenceWait)
+	defer cancel()
+	return database.LockWhatsAppWAMIDScopes(tx.WithContext(ctx), organizationID, wamids...)
+}
+
 // lockIncomingOrganizationPolicyScope bounds only ingress's fence statements.
 // A physical AI attempt can hold the organization row while its completed result
 // needs another root connection; waiting ingress must release capacity before
 // the existing 45s action-ledger deadline. Keep the owning transaction's context
 // unchanged so an early successful lock does not cancel later admission work.
 func lockIncomingOrganizationPolicyScope(tx *gorm.DB, organizationID uuid.UUID) error {
-	ctx, cancel := context.WithTimeout(tx.Statement.Context, 20*time.Second)
+	ctx, cancel := context.WithTimeout(tx.Statement.Context, incomingFenceWait)
 	defer cancel()
 	return database.LockOrganizationPolicyScope(tx.WithContext(ctx), organizationID)
 }
@@ -3271,7 +3294,7 @@ func (a *App) persistIncomingMessageForAccountWithAdmission(
 	}
 	current := accounts[0]
 	account = &current
-	if err := database.LockWhatsAppWAMIDScopes(a.DB, account.OrganizationID, msg.ID); err != nil {
+	if err := lockIncomingWAMIDScopes(a.DB, account.OrganizationID, msg.ID); err != nil {
 		return nil, false, fmt.Errorf("lock incoming WhatsApp message admission: %w", err)
 	}
 	if err := lockIncomingOrganizationPolicyScope(
@@ -3299,8 +3322,8 @@ func (a *App) persistIncomingMessageForAccountWithAdmission(
 			)
 		}
 	}
-	if err := a.prepareWhatsAppMessageAuthority(account); err != nil {
-		return nil, false, err
+	if err := a.prepareWhatsAppMessageAuthorityWithin(account, incomingFenceWait); err != nil {
+		return nil, false, fmt.Errorf("prepare incoming WhatsApp account authority: %w", err)
 	}
 	winner, err := a.lookupWhatsAppAdmissionOwner(
 		account.OrganizationID,
