@@ -173,14 +173,18 @@ def same_spec(observed, expected, code):
 
 class SeedClient(stage.StageClient):
     """Only the pinned app's unfiltered, bounded deployment history extends the ordinary GET surface."""
-    def send_once(self, spec, deadline):
+    def send_once(self, spec, deadline, *, record_expiry=None):
         if deadline is None:
             return self.put_app_once(spec)
         original = self._opener
 
         class Deadline:
             def open(self, request, timeout):
-                require(request.get_method() == "PUT" and time.time() < deadline, "installation-expired-before-send")
+                require(request.get_method() == "PUT", "staging-writer-capability")
+                if time.time() >= deadline:
+                    if record_expiry is not None:
+                        record_expiry()
+                    raise setup.Refused("installation-expired-before-send")
                 return original.open(request, timeout=timeout)
 
         self._opener = Deadline()
@@ -377,10 +381,17 @@ class Installation:
             deadline = window["stop_collection"] if phase == "install" else None
             issued = int(time.time())
             require(deadline is None or issued < deadline, "installation-expired")
-            self.publish(phase + "-intent", {**self.key, "from": live["deployment"], "target_sha256": common.sha256_value(desired),
-                                            "window": window, "history": history, "issued": issued})
+            intent = {**self.key, "from": live["deployment"], "target_sha256": common.sha256_value(desired),
+                      "window": window, "history": history, "issued": issued}
+            self.publish(phase + "-intent", intent)
             # Both a timeout and a partial reply consume this one durable capability.
-            app = do_app.app_object(client.send_once(desired, deadline))
+            if phase == "install":
+                def record_expiry():
+                    self.publish("install-unsent", {"intent_sha256": common.sha256_value(intent)})
+                response = client.send_once(desired, deadline, record_expiry=record_expiry)
+            else:
+                response = client.send_once(desired, None)
+            app = do_app.app_object(response)
             require(app.get("id") == self.surface.target["app_id"], "staging-response-app")
             same_spec(app.get("spec"), desired, "staging-response-spec")
             ids = {row["id"] for key in ("pending_deployment", "in_progress_deployment", "active_deployment")
@@ -400,6 +411,7 @@ class Installation:
         origin = intent["from"]
         if phase == "install":
             require(origin == before["deployment"], "intent-origin")
+            require(not self.path("install-unsent").exists(), "installation-refused-before-send")
         else:
             require(origin in {before["deployment"], self.saved("install-ack")["to"]}, "intent-origin")
             self.require_result_closed()
@@ -453,6 +465,20 @@ class Installation:
         same({k: record.get(k) for k in self.key}, self.key, "intent-subject-drift")
         require(record["target_sha256"] == common.sha256_value(desired), "intent-spec-drift")
         return record
+
+    def no_submission_history(self, before, window):
+        """Return the pre-send history only when the transport recorded its own refusal."""
+        require(not any(self.path(name).exists() for name in ("install-ack", "install-readback", "remove-intent", "remove-ack"))
+                and not self.result_exists(), "install-may-have-been-submitted")
+        if not self.path("install-intent").exists():
+            require(not self.path("install-unsent").exists(), "unsent-without-intent")
+            return None
+        require(self.path("install-unsent").exists(), "install-may-have-been-submitted")
+        intent = self.checked_intent("install", installed(before["spec"], window["id"]))
+        same(intent["window"], window, "reservation-changed")
+        require(intent["from"] == before["deployment"], "intent-origin")
+        same(self.saved("install-unsent"), {"intent_sha256": common.sha256_value(intent)}, "unsent-intent-drift")
+        return intent["history"]
 
     def check_active_ack(self, phase, live, desired, prior):
         require(live["deployment"] != prior, "deployment-not-replaced")
@@ -634,9 +660,13 @@ def owner_report(runner, private_file, window_id):
     images = contract.image_set(recorded["original"]["spec"])
     op = Installation(source.parent, Surface(target, template, pins, production, images, recorded["prior_deployment_sha256"]), runner)
     before = op.baseline()
-    submitted = op.path("install-intent").exists()
+    has_intent = op.path("install-intent").exists()
+    unsent = op.path("install-unsent").exists()
+    if unsent:
+        op.no_submission_history(before, registration["window"])
+    submitted = has_intent and not unsent
     closed = op.path("cleanup").exists()
-    require(marked or closed or not submitted, "report-owner-marker-drift")
+    require(marked or closed or not has_intent, "report-owner-marker-drift")
     result = {"result": "pending" if submitted else "not-started", "cleanup": "pending" if submitted else "no-update-issued"}
     desired = installed(before["spec"], window_id)
     if submitted:

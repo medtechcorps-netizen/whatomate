@@ -126,14 +126,19 @@ class OwnerWindow:
                       "owner-final-state-drift")
 
     def cancel_before_install(self, client):
-        setup.require(client.allow_put is False and not self.op.path("install-intent").exists(), "install-may-have-been-submitted")
+        setup.require(client.allow_put is False, "read-only-reconciliation-required")
         before = self.op.baseline()
-        with self.hold(self.op.key, "remove", allow_unused_original=True):
+        with self.hold(self.op.key, "remove", allow_unused_original=True) as window:
+            history = self.op.no_submission_history(before, window)
+            if history is not None:
+                setup.require(client.history() == history, "unused-history-drift")
             first = self.op.surface.read(client)
             setup.require(common.canonical_payload_bytes(first) == common.canonical_payload_bytes(before), "unused-original-drift")
             self.op.runner.health(self.op.surface.target["origin"])
             setup.require(common.canonical_payload_bytes(self.op.surface.read(client)) == common.canonical_payload_bytes(before) and
-                          not self.op.path("install-intent").exists(), "unused-original-drift")
+                          self.op.no_submission_history(before, window) == history, "unused-original-drift")
+            if history is not None:
+                setup.require(client.history() == history, "unused-history-drift")
             receipt = {**self.op.key, "result": "no-submission-original-and-health-verified",
                        "deployment_sha256": common.sha256_text(before["deployment"])}
             try:
@@ -149,8 +154,9 @@ class OwnerWindow:
             self.registration()
             if command == "cancel-before-install":
                 if self.op.path("cleanup").exists():
-                    setup.require(self.op.saved("cleanup")["result"] == "no-submission-original-and-health-verified" and
-                                  not self.op.path("install-intent").exists(), "install-may-have-been-submitted")
+                    setup.require(self.op.saved("cleanup")["result"] == "no-submission-original-and-health-verified",
+                                  "install-may-have-been-submitted")
+                    self.op.no_submission_history(self.op.baseline(), self.registration()["window"])
                     return self.finish()
                 return self.cancel_before_install(client)
             if command in {"install", "remove"}:

@@ -685,11 +685,82 @@ class SeedTests(unittest.TestCase):
         self.provider.fail_response = True
         with self.assertRaises(seed.common.AmbiguousMutation):
             owner.execute("install", self.client(True))
+        self.assertFalse(self.op.path("install-unsent").exists())
         with self.assertRaisesRegex(seed.setup.Refused, "may-have-been-submitted"):
             owner.execute("cancel-before-install", self.client())
         self.assertFalse(self.op.path("cleanup").exists())
         self.assertEqual(json.loads(private.read_bytes())["pending_operation"], owner.marker)
         self.assertEqual(len(self.provider.sent), 1)
+
+    def reserve_then_expire_before_send(self):
+        state = setup_state()
+        private = self.directory / "canonical.json"
+        private.write_bytes(seed.encoded(state))
+        self.runner.release_idle = mock.Mock()
+        self.runner.git = mock.Mock(side_effect=lambda *args: "" if args[0] == "status" else "a" * 40)
+        owner = seed.seed_job_owner.OwnerWindow(self.op, private, self.window["id"], True)
+        owner.execute("reserve", self.client(), self.window["stop_collection"])
+        publish = self.op.publish
+        clock = [self.window["opens"] + 65]
+
+        def expire_after_intent(name, value):
+            publish(name, value)
+            if name == "install-intent":
+                clock[0] = self.window["stop_collection"]
+
+        with mock.patch.object(self.op, "publish", side_effect=expire_after_intent), \
+             mock.patch.object(seed.time, "time", side_effect=lambda: clock[0]), \
+             self.assertRaisesRegex(seed.setup.Refused, "expired"):
+            owner.execute("install", self.client(True))
+        self.assertEqual(self.provider.sent, [])
+        self.assertTrue(self.op.path("install-intent").is_file())
+        return state, private, owner
+
+    def test_cancel_install_that_expired_before_network(self):
+        state, private, owner = self.reserve_then_expire_before_send()
+        with self.assertRaisesRegex(seed.setup.Refused, "refused-before-send"):
+            owner.execute("recover-install", self.client())
+        owner.execute("cancel-before-install", self.client())
+        owner.execute("cancel-before-install", self.client())
+        self.assertEqual(self.op.saved("cleanup")["result"], "no-submission-original-and-health-verified")
+        self.assertEqual(json.loads(private.read_bytes()), state)
+        self.assertEqual(self.provider.sent, [])
+        decode = seed.setup.object_json
+        pinned = (self.runner.root / "release/deployment/ship-target-staging.json").read_bytes()
+        with mock.patch.object(seed.setup, "object_json", side_effect=lambda raw: self.world.pins if raw == pinned else decode(raw)):
+            self.assertEqual(seed.owner_report(self.runner, private, self.window["id"]),
+                             {"result": "not-started", "cleanup": "no-submission-original-and-health-verified"})
+
+    def test_missing_partial_or_contradictory_unsent_evidence_keeps_reservation(self):
+        _, private, owner = self.reserve_then_expire_before_send()
+        proof = self.op.path("install-unsent")
+        complete = proof.read_bytes()
+        proof.unlink()
+        with self.assertRaisesRegex(seed.setup.Refused, "may-have-been-submitted"):
+            owner.execute("cancel-before-install", self.client())
+        for damaged in (b"{}", complete[:12], seed.encoded({"intent_sha256": "0" * 64})):
+            with self.subTest(damaged=damaged):
+                proof.write_bytes(damaged)
+                with self.assertRaises((seed.setup.Refused, seed.common.ReleaseError)):
+                    owner.execute("cancel-before-install", self.client())
+                self.assertFalse(self.op.path("cleanup").exists())
+        proof.write_bytes(complete)
+        self.op.publish("install-ack", {})
+        with self.assertRaisesRegex(seed.setup.Refused, "may-have-been-submitted"):
+            owner.execute("cancel-before-install", self.client())
+        self.assertFalse(self.op.path("cleanup").exists())
+        self.assertEqual(json.loads(private.read_bytes())["pending_operation"], owner.marker)
+
+    def test_unsent_readback_rejects_unrelated_history_even_when_original_is_active(self):
+        _, private, owner = self.reserve_then_expire_before_send()
+        def change_history(origin):
+            self.world.deployments[REMOVE] = self.world.deployment(REMOVE, self.world.spec, "CANCELED")
+        self.runner.health.side_effect = change_history
+        with self.assertRaisesRegex(seed.setup.Refused, "history"):
+            owner.execute("cancel-before-install", self.client())
+        self.assertFalse(self.op.path("cleanup").exists())
+        self.assertEqual(json.loads(private.read_bytes())["pending_operation"], owner.marker)
+        self.assertEqual(self.provider.sent, [])
 
     def test_interrupted_owner_registration_can_close_exact_unmarked_state(self):
         state = setup_state()
