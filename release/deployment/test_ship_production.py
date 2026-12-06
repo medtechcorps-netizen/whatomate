@@ -116,6 +116,22 @@ class DryRunTests(ProductionCase):
 
 
 class PromoteTests(ProductionCase):
+    def test_capacity_drift_stops_before_the_first_put(self) -> None:
+        for label, values, code in (
+            ("liveness", {"liveness_health_check": {"http_path": "/health"}}, "web-liveness"),
+            ("pool", {"envs": []}, "web-pool"),
+            ("database", {}, "postgres-cluster-size"),
+        ):
+            with self.subTest(label=label):
+                spec = support.make_spec()
+                spec["services"][0].update(values)
+                self.h.do = support.FakeDO(spec=spec)
+                if label == "database":
+                    self.h.do.database["size"] = "db-s-1vcpu-1gb"
+                self.assertEqual(self.production(), ship.EXIT_REFUSED)
+                self.assertIn("topology-differs:" + code, self.h.text())
+                self.assertEqual(self.h.do.put_count(), 0)
+
     def test_promote_success(self) -> None:
         self.assertEqual(self.production(), ship.EXIT_OK, self.h.text())
         self.assertEqual(self.h.do.put_count(), 1)
