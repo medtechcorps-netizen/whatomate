@@ -4,6 +4,7 @@ import os
 import do_app
 import ship_common as common
 import stage_contract as contract
+import stage_fixture
 import stage_restore_overlay as overlay
 
 CODE = "input-invalid:restore-submission"
@@ -20,11 +21,7 @@ def sync_directory(folder):
 
 
 def reserve(path, value):
-    fd = os.open(path, os.O_CREAT | os.O_EXCL | os.O_WRONLY, 0o600)
-    with os.fdopen(fd, "wb") as stream:
-        stream.write(common.canonical_file_bytes(value))
-        stream.flush()
-        os.fsync(stream.fileno())
+    stage_fixture.publish_private(path, value)
     sync_directory(path.parent)
 
 

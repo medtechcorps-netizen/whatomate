@@ -13,6 +13,26 @@ import restore_switch
 import stage_restore_overlay as overlay
 
 
+@contextlib.contextmanager
+def interrupted_record_write():
+    fdopen = restore_switch.submission.os.fdopen
+
+    @contextlib.contextmanager
+    def interrupted(fd, mode):
+        with fdopen(fd, mode) as stream:
+            write = stream.write
+
+            def partial(payload):
+                write(payload[:8])
+                raise OSError("interrupted fixture write")
+
+            with mock.patch.object(stream, "write", side_effect=partial):
+                yield stream
+
+    with mock.patch.object(restore_switch.submission.os, "fdopen", interrupted):
+        yield
+
+
 class HandoffTests(unittest.TestCase):
     def setUp(self):
         case = self.case = prior.ComponentOverlayTests()
@@ -37,6 +57,49 @@ class HandoffTests(unittest.TestCase):
     def history(self):
         return mock.patch.object(restore_switch.restore_preflight_receipt, "collect",
                     return_value={"receipt": self.case.receipt, "receipt_sha256": self.case.pin})
+
+    def test_interrupted_reservation_never_publishes_a_partial_record(self):
+        attempt = self.switch.attempt
+        value = {"review_sha256": self.switch.review}
+        with interrupted_record_write():
+            with self.assertRaisesRegex(OSError, "interrupted fixture write"):
+                restore_switch.reserve(attempt, value, "restore-attempt-consumed")
+        self.assertFalse(attempt.exists())
+        restore_switch.reserve(attempt, value, "restore-attempt-consumed")
+        with self.assertRaisesRegex(prior.setup.Refused, "restore-attempt-consumed"):
+            restore_switch.reserve(attempt, {}, "restore-attempt-consumed")
+        self.assertEqual(self.switch.read(attempt), value)
+
+    def test_interrupted_acknowledgement_still_allows_read_only_reconciliation(self):
+        runner = self.f.runner
+        original_do = runner.do
+        original_reserve = restore_switch.reserve
+        updates = []
+
+        def provider(config, *args, **kwargs):
+            if args[:2] == ("apps", "update"):
+                updates.append(args)
+                return [{"id": APP, "spec": json.loads(kwargs["input"]),
+                         "pending_deployment": {"id": "88888888-8888-4888-8888-888888888888"}}]
+            return original_do(config, *args, **kwargs)
+
+        def reserve(path, value, code):
+            if path == self.switch.ack:
+                with interrupted_record_write():
+                    original_reserve(path, value, code)
+            else:
+                original_reserve(path, value, code)
+
+        with (mock.patch.object(runner, "do", side_effect=provider),
+              mock.patch.object(runner, "release_idle", create=True), self.history(),
+              mock.patch.object(restore_switch, "reserve", side_effect=reserve)):
+            self.assertEqual(self.owner_submit()["status"], "outcome-unknown-reconcile")
+            self.assertEqual(self.switch.reconcile()["status"], "source-still-active-outcome-unknown")
+            with self.assertRaisesRegex(prior.setup.Refused, "attempt-consumed"):
+                self.owner_submit()
+        self.assertFalse(self.switch.ack.exists())
+        self.assertTrue(self.switch.attempt.is_file())
+        self.assertEqual(len(updates), 1)
 
     def test_operator_cli_submits_exact_spec_once_and_reconciles_provider_encryption(self):
         runner, kit = self.f.runner, self.kit
