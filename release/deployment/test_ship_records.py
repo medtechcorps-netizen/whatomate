@@ -93,6 +93,67 @@ class ReaderTests(unittest.TestCase):
         with self.assertRaises(TypeError):
             reader.read(self.repo, facts=value)
 
+    def test_staging_budget_respects_earlier_deadline_and_exact_ceiling(self):
+        old = self.add(version=1)
+        self.add()
+        for tag in (None, old['release']):
+            for available, elapsed in ((1800, 1500), (720, 720)):
+                with self.subTest(tag=tag, available=available):
+                    start = self.clock.now
+                    budget = fixture.rt.OperationBudget(start + available, clock=self.clock, profile='staging-history')
+                    self.assertEqual(budget.remaining(), min(available, 1500))
+                    self.world.after = lambda argv: setattr(self.clock, 'now', start + elapsed)
+                    scratch = self.root / f"deadline-{start}"
+                    with self.assertRaises(fixture.rt.TransportRefusal):
+                        self.read(mode='staging-history', selected_tag=tag, deadline=start + available, scratch=scratch)
+                    with self.assertRaisesRegex(fixture.rt.TransportRefusal, 'deadline'):
+                        budget.check()
+
+    def test_staging_still_reserves_cleanup_time_for_each_command(self):
+        start = self.clock.now
+        budget = fixture.rt.OperationBudget(start + 1500, capture=self.world, clock=self.clock, profile='staging-history')
+        self.clock.now = start + 1499
+        with self.assertRaisesRegex(fixture.rt.TransportRefusal, 'deadline'):
+            budget.capture(['gh', '--version'], env={}, timeout=15, stdout_limit=4096, stderr_limit=4096)
+        self.assertEqual(self.world.trace, [])
+
+    def test_staging_budget_cannot_select_forward_or_rollback_operations(self):
+        old = self.add()
+        cases = (dict(candidate_sha=old['sha']), dict(forward=True, candidate_sha=old['sha']),
+                 dict(rollback=True), dict(admission=True), dict(rollback_proof=True),
+                 dict(nullable_profile=True), dict(rollback_admission=True), dict(outage=True))
+        for index, flags in enumerate(cases):
+            with self.subTest(flags=flags):
+                budget = fixture.rt.OperationBudget(self.clock.now + 1500, capture=self.world, clock=self.clock,
+                                                    profile='staging-history')
+                config, work = self.root / f'cfg{index}', self.root / f'wrk{index}'
+                config.mkdir()
+                work.mkdir()
+                client = fixture.rt.ReleaseGh(self.gh, fixture.support.GH_TOKEN, config, work, budget=budget, base_env={})
+                options = {'candidate_sha': None, 'forward': False, **flags}
+                tag = old['release'] if any(key.startswith('rollback') for key in flags) else None
+                with mock.patch.object(client, 'capture_snapshot') as snapshot, \
+                        mock.patch.object(budget, 'fail', wraps=budget.fail) as refusal, \
+                        self.assertRaises(fixture.rt.TransportRefusal):
+                    fixture.resolver._resolve(client, self.repo, self.git, tag, **options)
+                refusal.assert_any_call('resolver-profile')
+                snapshot.assert_not_called()
+
+    def test_staging_rejects_invalid_tag_before_snapshot(self):
+        with mock.patch.object(fixture.rt.ReleaseGh, 'capture_snapshot') as snapshot, \
+                self.assertRaisesRegex(fixture.rt.TransportRefusal, 'transport-resolver'):
+            self.read(mode='staging-history', selected_tag='bad-tag', deadline=self.clock.now + 1500)
+        snapshot.assert_not_called()
+
+    def test_ordinary_latest_and_named_keep_the_ten_minute_ceiling(self):
+        old = self.add()
+        self.add()
+        for tag in (None, old['release']):
+            start = self.clock.now
+            self.world.after = lambda argv: setattr(self.clock, 'now', start + 600)
+            with self.subTest(tag=tag), self.assertRaises(fixture.rt.TransportRefusal):
+                self.read(selected_tag=tag, deadline=start + 1500, scratch=self.root / f'ordinary-{start}')
+
     def timed_record(self, mode, elapsed, *, available=900):
         start = self.clock.now
         def advance(argv):

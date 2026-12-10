@@ -445,9 +445,10 @@ def signed_product(runner, expected_main, *, tag=None, stored=None):
     # account in memory, as the ordinary release caller does with its job token.
     token = runner.run([gh, "auth", "token", "--hostname", "github.com"]).decode("ascii").strip()
     with tempfile.TemporaryDirectory(prefix="staging-records-") as folder:
-        history = ship_records.read(runner.root, gh_binary=Path(gh).resolve(), git_binary=Path(git).resolve(),
-                                    token=token, scratch_dir=Path(folder).resolve() / "records",
-                                    selected_tag=tag, deadline=time.monotonic() + 600)
+        history = ship_records.read_staging(
+            runner.root, gh_binary=Path(gh).resolve(), git_binary=Path(git).resolve(),
+            token=token, scratch_dir=Path(folder).resolve() / "records", selected_tag=tag,
+            deadline=time.monotonic() + ship_records.transport.STAGING_HISTORY_SECONDS)
     require(expected_main == history.inventory.main_sha == runner.git("rev-parse", "origin/main"), "stale-main-reference")
     entry = history.chain.entries[history.selected.index]
     if stored is not None:

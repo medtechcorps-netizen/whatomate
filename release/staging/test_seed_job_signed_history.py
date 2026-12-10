@@ -2,6 +2,7 @@
 import json
 import shutil
 import unittest
+from pathlib import Path
 from unittest import mock
 
 import setup
@@ -48,6 +49,41 @@ class StagingProductHistoryTests(unittest.TestCase):
         raw = self.world.fake.assets[document["release"]]
         self.enterContext(mock.patch.multiple(seed, RELEASE=document["release"], SOURCE=document["sha"],
             MANIFEST=fixture.common.sha256_bytes(raw), WEB=document["images"]["web"]))
+
+    def test_staging_preserves_full_history_trace_and_caps_immutable_git(self):
+        old = self.add(version=1)
+        latest = self.add()
+
+        def commands():
+            # Manifest paths differ only by the temporary directory assigned to each reader.
+            return [[str(Path(*Path(arg).parts[-3:])) if Path(arg).name == 'release-manifest.json' else arg
+                     for arg in argv] for argv, _ in self.world.trace]
+
+        # Three seconds remain for the final commands, including the 2.25-second cleanup reserve.
+        git = fixture.resolver.source_git
+        for tag, expected, elapsed in ((None, latest, 0), (None, latest, 1497), (old['release'], old, 1497)):
+            with self.subTest(tag=tag, elapsed=elapsed), mock.patch.object(ship_records.time, "monotonic", self.clock):
+                self.world.trace.clear()
+                self.world.after = None
+                start = self.clock.now
+                normal = ship_records.read(self.repo, gh_binary=self.gh, git_binary=self.git, token=fixture.support.GH_TOKEN,
+                    scratch_dir=self.root / f"reference-{start}-{elapsed}", selected_tag=tag, deadline=start + 600)
+                reference = commands()
+                self.assertEqual(normal.selected.release, expected["release"])
+                self.assertTrue(any("attestation" in argv for argv in reference))
+                self.world.trace.clear()
+
+                def advance(argv):
+                    if "attestation" in argv:
+                        self.clock.now = start + elapsed
+                self.world.after = advance
+                with mock.patch.object(git, "ImmutableGit", wraps=git.ImmutableGit) as opened:
+                    result = setup.signed_product(self.runner, self.world.main, tag=tag)
+                self.assertEqual(result.document, expected)
+                self.assertEqual(commands(), reference)
+                opened.assert_called_once()
+                self.assertEqual(opened.call_args.kwargs.get("profile", "default"), "default")
+                self.assertEqual(opened.call_args.kwargs["limits"], git.Limits(seconds=min(1500 - elapsed, 600)))
 
     def test_new_window_accepts_its_verified_v2_release(self):
         original = self.add()
