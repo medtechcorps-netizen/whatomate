@@ -44,13 +44,69 @@ RUN chmod 0644 \
       /tmp/piper-models/en_US-lessac-medium.onnx \
       /tmp/piper-models/en_US-lessac-medium.onnx.json
 
+# Carry the prefetcher in the pinned recipe and mount it only during installation.
+COPY <<'PREFETCH' /tmp/prefetch-snapshot.sh
+#!/bin/sh
+# Best-effort cache fill. The original signed snapshot remains APT's only source.
+set -eu
+export LC_ALL=C
+export PATH="$PATH:/usr/lib/apt"
+test "$UBUNTU_SNAPSHOT" = 20260930T000000Z || exit 0
+cache=$(apt-config shell archives Dir::Cache::archives/d | cut -d "'" -f 2)
+test -d "$cache/partial" || exit 0
+work=$(mktemp -d "$cache/partial/verified-debs.XXXXXXXX")
+trap 'rm -f "$work/plan" "$work/package.deb" "$work/package.deb.FAILED"; rmdir "$work"' EXIT
+if [ "$(id -u)" = 0 ]; then chown _apt "$work"; fi
+apt-get -o Acquire::ForceHash=SHA256 --print-uris --yes --no-install-recommends install "$@" > "$work/plan" || exit 0
+until_time=$(( $(date +%s) + 180 ))
+hits=0
+while read -r uri name size hash rest; do
+    case "$uri" in
+        "'https://snapshot.ubuntu.com/ubuntu/20260930T000000Z/pool/"*"'"|"'http://snapshot.ubuntu.com/ubuntu/20260930T000000Z/pool/"*"'") ;;
+        *) continue ;;
+    esac
+    path=${uri#*/20260930T000000Z/}
+    path=${path%?}
+    # APT escapes plus and tilde in the signed package paths. Reject other escapes below.
+    case "$path" in
+        *%*) path=$(printf '%s\n' "$path" | sed 's/%2b/+/g; s/%7e/~/g') ;;
+    esac
+    case "$path" in *..*|*//*|*/./*|*[!A-Za-z0-9._+~/-]*) continue ;; esac
+    case "$path" in pool/*/*.deb) ;; *) continue ;; esac
+    case "$name" in ''|.*|*..*|*[!A-Za-z0-9._+~%:-]*) continue ;; esac
+    case "$name" in *_amd64.deb|*_all.deb) ;; *) continue ;; esac
+    case "$size" in ''|0*|*[!0-9]*) continue ;; esac
+    test -z "$rest" && test "${#size}" -le 9 || continue
+    digest=${hash#SHA256:}
+    test "$hash" != "$digest" && test "${#digest}" -eq 64 || continue
+    case "$digest" in *[!a-f0-9]*) continue ;; esac
+    test ! -e "$cache/$name" || continue
+    remaining=$((until_time - $(date +%s)))
+    test "$remaining" -gt 0 || break
+    if [ "$remaining" -gt 15 ]; then remaining=15; fi
+    rm -f "$work/package.deb" "$work/package.deb.FAILED"
+    if timeout -k 2 "$remaining" apt-helper -o Acquire::Retries=0 -o Acquire::https::AllowRedirect=false \
+          -o Acquire::https::Timeout=8 download-file "https://archive.ubuntu.com/ubuntu/$path" "$work/package.deb" "$hash" \
+          >/dev/null 2>&1 &&
+       test -f "$work/package.deb" && test ! -L "$work/package.deb" &&
+       test "$(stat -c %s "$work/package.deb")" = "$size" &&
+       printf '%s  %s\n' "$digest" "$work/package.deb" | sha256sum --check --strict --status; then
+        chmod 0644 "$work/package.deb"
+        mv "$work/package.deb" "$cache/$name"
+        hits=$((hits+1))
+    fi
+done < "$work/plan"
+printf 'Verified %d archive files against the signed snapshot. APT will fetch the rest.\n' "$hits"
+PREFETCH
+
 FROM --platform=linux/amd64 docker.io/library/ubuntu:24.04@sha256:1e0a86e57d247923571b75e0aaf48a1449cf8c543d51fb3e07a4a7d7bfa79316
 
 COPY --from=builder /etc/ssl/certs/ca-certificates.crt /etc/ssl/certs/ca-certificates.crt
 ARG UBUNTU_SNAPSHOT=20260930T000000Z
 WORKDIR /app
 # The security packages are mounted; their archives do not enter final layers.
-RUN --mount=type=bind,from=piper-download,source=/tmp/libapt-security.deb,target=/tmp/libapt-security.deb,ro \
+RUN --mount=type=bind,from=piper-download,source=/tmp/prefetch-snapshot.sh,target=/tmp/prefetch-snapshot.sh,ro \
+    --mount=type=bind,from=piper-download,source=/tmp/libapt-security.deb,target=/tmp/libapt-security.deb,ro \
     --mount=type=bind,from=piper-download,source=/tmp/apt-security.deb,target=/tmp/apt-security.deb,ro \
     set -eu; \
     dpkg -i /tmp/libapt-security.deb /tmp/apt-security.deb \
@@ -61,13 +117,16 @@ RUN --mount=type=bind,from=piper-download,source=/tmp/libapt-security.deb,target
        done \
     && printf 'APT::Snapshot "%s";\nAcquire::Retries "10";\n' "$UBUNTU_SNAPSHOT" > /etc/apt/apt.conf.d/50snapshot \
     && apt-get update \
-    && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get install -y --no-install-recommends \
+    && set -- \
       ca-certificates=20260601~24.04.1 \
       tzdata=2026c-0ubuntu0.24.04.1 \
       espeak-ng=1.51+dfsg-12build1 \
       opus-tools=0.2-1build3 \
       ffmpeg=7:6.1.1-3ubuntu5 \
       libssl3t64=3.0.13-0ubuntu3.16 \
+    && printf '%s\n' '640ce6fa1fc56cd9d8655d41dc4ab92135a23bbf9343e6df9ca34c194c42d710  /tmp/prefetch-snapshot.sh' | sha256sum --check --strict --status \
+    && /bin/sh /tmp/prefetch-snapshot.sh "$@" \
+    && DEBIAN_FRONTEND=noninteractive TZ=Etc/UTC apt-get install -y --no-install-recommends "$@" \
     && for package in ca-certificates tzdata espeak-ng opus-tools ffmpeg libssl3t64; do \
          apt-cache policy "$package" | grep -F 'snapshot.ubuntu.com' > /dev/null || exit 1; \
        done \
