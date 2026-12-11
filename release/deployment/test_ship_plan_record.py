@@ -247,7 +247,7 @@ class ImageStageTests(StageCase):
         original = (REPO_ROOT / "docker/release/meta-relay.Dockerfile").read_text(encoding="ascii")
         web = (REPO_ROOT / "docker/release/web.Dockerfile").read_text(encoding="ascii")
         cases = {
-            "unpinned-from": original.replace("@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab", "", 1),
+            "unpinned-from": original.replace("@sha256:e48d0fb2a2d1aa6959b08cc4424ac6ec0f166af3812b6beec13b56dfc401c674", "", 1),
             "other-platform": original.replace("--platform=linux/amd64", "--platform=linux/arm64", 1),
             "copy-from-image": original.replace("COPY --from=builder /out/passwd", "COPY --from=alpine:3 /etc/passwd", 1),
             "mount-from-image": original.replace("RUN go mod download", "RUN --mount=type=bind,from=alpine:3,target=/x go mod download", 1),
