@@ -3,7 +3,7 @@
 # (release/staging/graphstub/placement_test.go). The stub uses the standard
 # library only, so the build needs go.mod, go.sum and its own sources, and
 # graph-stub.Dockerfile.dockerignore limits the BuildKit context to exactly those.
-FROM --platform=linux/amd64 docker.io/library/golang:1.26.11-alpine@sha256:ecb67f987aa1a57794c91d19ade7ae0209f2f0f5496aaef9e6ae85ddf92d02ab AS builder
+FROM --platform=linux/amd64 docker.io/library/golang:1.26.12-alpine@sha256:e48d0fb2a2d1aa6959b08cc4424ac6ec0f166af3812b6beec13b56dfc401c674 AS builder
 
 ARG TARGETOS=linux
 ARG TARGETARCH=amd64
