@@ -12,7 +12,6 @@ from pathlib import Path
 import re
 import sqlite3
 import sys
-import tempfile
 import time
 import zlib
 
@@ -110,18 +109,9 @@ def verify_subject(runner, target, *, existing_installation=False):
     else:
         require(head == tip, "checkout-not-current-main")
     gh = setup.LocalGh(runner)
-    bootstrap = release_record.load_bootstrap()
-    with tempfile.TemporaryDirectory(prefix="seed-records-") as folder:
-        chain = release_record.resolve_chain(gh, runner.root, bootstrap=bootstrap, work_dir=Path(folder))
-        if existing_installation:
-            matches = [e for e in chain.entries if e.release == RELEASE]
-            require(len(matches) == 1, "original-signed-release-missing")
-            entry = matches[0]
-        else:
-            entry = chain.latest
-        require((entry.release, entry.sha, entry.manifest_sha256, entry.images["web"]) ==
-                (RELEASE, SOURCE, MANIFEST, WEB), "signed-release-changed")
-        release_record.verify_images(gh, entry.images, SOURCE, bootstrap)
+    entry = setup.signed_product(runner, tip, tag=RELEASE if existing_installation else None)
+    require((entry.release, entry.sha, entry.manifest_sha256, entry.images["web"]) ==
+            (RELEASE, SOURCE, MANIFEST, WEB), "signed-release-changed")
     workflow = ".github/workflows/staging-images.yml"
     for key in ("graph_stub", "bootstrap"):
         binding = target[key]

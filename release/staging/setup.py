@@ -19,10 +19,12 @@ import os
 from pathlib import Path
 import re
 import secrets
+import shutil
 import subprocess
 import sys
 import tempfile
 import time
+from typing import NamedTuple
 import urllib.parse
 import urllib.request
 import uuid
@@ -31,6 +33,7 @@ ROOT = Path(__file__).resolve().parents[2]
 sys.path.insert(0, str(ROOT / "release" / "deployment"))
 import release_record
 import schema_change
+import ship_records
 import do_app
 import ship_common
 import stage_contract
@@ -420,6 +423,47 @@ class LocalGh(release_record.Gh):
         return self.runner.run(["gh", *args])
 
 
+class StagingProduct(NamedTuple):
+    """The product fields kept in the staging owner's private setup record."""
+    release: str
+    kind: str
+    sha: str
+    images: dict[str, str]
+    manifest_sha256: str
+    deployed_at: str
+    previous: str | None
+    rolled_back_from: str | None
+    db_change: bool | str
+    document: dict
+
+
+def signed_product(runner, expected_main, *, tag=None, stored=None):
+    gh = shutil.which("gh")
+    git = shutil.which("git")
+    require(gh and git, "staging-release-tools-missing")
+    # The reader isolates its subprocess configuration. Supply the logged-in
+    # account in memory, as the ordinary release caller does with its job token.
+    token = runner.run([gh, "auth", "token", "--hostname", "github.com"]).decode("ascii").strip()
+    with tempfile.TemporaryDirectory(prefix="staging-records-") as folder:
+        history = ship_records.read_staging(
+            runner.root, gh_binary=Path(gh).resolve(), git_binary=Path(git).resolve(),
+            token=token, scratch_dir=Path(folder).resolve() / "records", selected_tag=tag,
+            deadline=time.monotonic() + ship_records.transport.STAGING_HISTORY_SECONDS)
+    require(expected_main == history.inventory.main_sha == runner.git("rev-parse", "origin/main"), "stale-main-reference")
+    entry = history.chain.entries[history.selected.index]
+    if stored is not None:
+        # Setup can resume after another release, including a restore with
+        # the same product SHA. Preserve its last matching SHA and image set.
+        matches = [item for item in history.chain.entries if
+                   item.sha == stored.get("sha") and dict(item.images) == stored.get("images")]
+        require(matches, "private-product-record-not-verified")
+        entry = matches[-1]
+    document = ship_common.loads_strict(entry.record.raw)
+    return StagingProduct(entry.release, entry.kind, entry.sha, dict(entry.images), entry.record.manifest_sha256,
+                          entry.deployed_at, entry.previous, entry.rolled_back_from,
+                          document.get("db_change", False), document)
+
+
 class Setup:
     def __init__(self, runner, config, target, images, state_path):
         self.runner, self.config = runner, Path(config)
@@ -475,6 +519,11 @@ class Setup:
 
     def verify_images(self):
         r, images = self.runner, self.images
+        head = r.git("rev-parse", "HEAD")
+        stored = None
+        if self.state is not None:
+            stored = self.state.get("product")
+            require(type(stored) is dict, "private-product-record-not-verified")
         source = images.get("source_sha", "")
         require(COMMIT.fullmatch(source), "staging-image-source")
         r.git("merge-base", "--is-ancestor", source, "HEAD")
@@ -487,21 +536,9 @@ class Setup:
             gh._verify("oci://" + image,
                        gh.signer_flags(workflow, source, source, release_record.SLSA_PREDICATE),
                        gh.signer_identity(workflow, source, source), code="attestation-unverified:staging-image")
-        with tempfile.TemporaryDirectory(prefix="staging-records-") as folder:
-            bootstrap = release_record.load_bootstrap()
-            chain = release_record.resolve_chain(gh, r.root, bootstrap=bootstrap, work_dir=Path(folder))
-            self.latest = chain.latest
-            if self.state:
-                # Keep an in-progress setup pinned when a normal production
-                # release happens. The chosen record must still be in the fully
-                # verified chain; a caller-written image set is never authority.
-                stored = self.state.get("product", {})
-                matches = [entry for entry in chain.entries if entry.sha == stored.get("sha") and entry.images == stored.get("images")]
-                require(matches, "private-product-record-not-verified")
-                self.latest = matches[-1]
-            r.git("merge-base", "--is-ancestor", MIN_PRODUCT_SHA, self.latest.sha)
-            require(not schema_change.check(r.root, self.latest.sha, source), "bootstrap-schema-differs")
-            release_record.verify_images(gh, self.latest.images, self.latest.sha, bootstrap)
+        self.latest = signed_product(r, head, stored=stored)
+        r.git("merge-base", "--is-ancestor", MIN_PRODUCT_SHA, self.latest.sha)
+        require(not schema_change.check(r.root, self.latest.sha, source), "bootstrap-schema-differs")
         return self.latest
 
     def firewall(self, cluster_id):

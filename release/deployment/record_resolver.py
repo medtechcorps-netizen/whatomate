@@ -856,6 +856,10 @@ def _resolve(client, repo_dir, git_binary, selected_tag, candidate_sha, *, forwa
         raise transport.TransportRefusal("record-chain-invalid:resolver-client")
     budget = client.budget
     try:
+        if budget.profile == "staging-history" and not (
+                candidate_sha is None and forward is False and rollback is False and admission is False
+                and rollback_proof is False and nullable_profile is False and rollback_admission is False and outage is False):
+            budget.fail("resolver-profile")
         if budget.profile == "promotion-record" and (selected_tag is not None or candidate_sha is not None or
                 forward or rollback or admission or rollback_proof or nullable_profile or rollback_admission or outage):
             budget.fail("resolver-profile")
@@ -928,8 +932,12 @@ def _resolve(client, repo_dir, git_binary, selected_tag, candidate_sha, *, forwa
                 limits=source_git.Limits(seconds=budget.remaining()), capture=budget.capture,
                 clock=budget.clock, profile=budget.profile)
         else:
+            remaining = budget.remaining()
+            if budget.profile == "staging-history":
+                # The extra time covers signature checks. Keep the ordinary immutable Git cap.
+                remaining = min(remaining, source_git.Limits().seconds)
             reader = source_git.ImmutableGit(repo_dir, git_binary,
-                limits=source_git.Limits(seconds=budget.remaining()), capture=budget.capture, clock=budget.clock)
+                limits=source_git.Limits(seconds=remaining), capture=budget.capture, clock=budget.clock)
         with reader.operation():
             for sha in sorted(commits):
                 if reader.output(repo_dir, ["cat-file", "-t", sha], code="git-failed:source-commit") != b"commit\n":
