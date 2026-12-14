@@ -909,8 +909,11 @@ def _resolve(client, repo_dir, git_binary, selected_tag, candidate_sha, *, forwa
                 sum(records.manifest_facts(row).db_change != 'none' for row in documents[positions[0] + 1:]) >= 2)
             if proof_lane and candidate_sha != snapshot.main_sha:
                 budget.fail("resolver-main")
-        images = (client.verify_selected_images(None),
-                  *(client.verify_selected_images(row) for row in raw_records))
+        initial = client.verify_selected_images(None)
+        if budget.profile == "staging-history":
+            images = (initial, *client.verify_staging_images(raw_records))
+        else:
+            images = (initial, *(client.verify_selected_images(row) for row in raw_records))
         for document, binding in zip(documents, images, strict=True):
             expected_images = tuple((key, document["images"][key]) for key in common.COMPONENTS)
             expected_sources = tuple((key, bootstrap["legacy_signer"]["source_commit"]

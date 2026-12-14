@@ -80,7 +80,27 @@ class StagingProductHistoryTests(unittest.TestCase):
                 with mock.patch.object(git, "ImmutableGit", wraps=git.ImmutableGit) as opened:
                     result = setup.signed_product(self.runner, self.world.main, tag=tag)
                 self.assertEqual(result.document, expected)
-                self.assertEqual(commands(), reference)
+                # Only the OCI checks of distinct, already authenticated
+                # releases can interleave. The bootstrap checks, manifests,
+                # source Git and final inventory retain their original order.
+                actual = commands()
+                def image_positions(trace):
+                    return [i for i, argv in enumerate(trace)
+                            if argv[1:3] == ['attestation', 'verify'] and argv[3].startswith('oci://')]
+                positions = image_positions(reference)
+                self.assertEqual(image_positions(actual), positions)
+                self.assertEqual(len(positions), 12)  # six legacy and two releases of three images
+                first, end = positions[6], positions[-1] + 1
+                self.assertEqual(positions[6:], list(range(first, end)))
+                self.assertEqual(actual[:first], reference[:first])
+                self.assertEqual(actual[end:], reference[end:])
+                self.assertCountEqual(actual[first:end], reference[first:end])
+                for doc in (old, latest):
+                    def for_record(trace):
+                        return [argv for argv in trace[first:end]
+                                if argv[argv.index('--source-digest') + 1] == doc['sha']]
+                    self.assertEqual(len(for_record(reference)), 3)
+                    self.assertEqual(for_record(actual), for_record(reference))
                 opened.assert_called_once()
                 self.assertEqual(opened.call_args.kwargs.get("profile", "default"), "default")
                 self.assertEqual(opened.call_args.kwargs["limits"], git.Limits(seconds=min(1500 - elapsed, 600)))

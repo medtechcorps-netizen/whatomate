@@ -4,11 +4,14 @@ The client authenticates owned wire bytes and selected images using the existing
 release verifier. It does not authorize source policy or deployment. One caller
 deadline covers GitHub and immutable Git capture; no command runs at import.
 """
+from concurrent.futures import ThreadPoolExecutor
+from copy import copy
 from dataclasses import dataclass
 import math
 from pathlib import Path
 import re
 import sys
+import tempfile
 import threading
 import time
 
@@ -63,6 +66,7 @@ def _integer(value):
 FORWARD_COMPAT_SECONDS = 900
 PROMOTION_RECORD_SECONDS = 900
 STAGING_HISTORY_SECONDS = 1500
+STAGING_IMAGE_WORKERS = 4
 
 
 class OperationBudget:
@@ -159,6 +163,67 @@ class OperationBudget:
             return result
         finally:
             self._lock.release()
+
+
+class _StagingImageBatch:
+    """Meter only simultaneous staging image reads against the owner's one budget.
+
+    The owner holds its serial capture lock until all workers have exited.
+    Reserve each in-flight output cap before launch and charge actual bytes on
+    return. No worker gets a separate clock, command allowance or byte budget.
+    """
+    def __init__(self, owner):
+        self._owner = owner
+        self._lock = threading.Condition()
+        self._reserved = 0
+
+    def fail(self, detail):
+        with self._lock:
+            self._lock.notify_all()
+            self._owner.fail(detail)
+
+    def check(self):
+        with self._lock:
+            self._owner.check()
+
+    def capture(self, argv, *, env, timeout, stdout_limit, stderr_limit):
+        owner = self._owner
+        with self._lock:
+            if (argv[1:3] != ["attestation", "verify"] or not argv[3].startswith("oci://")
+                    or (timeout, stdout_limit, stderr_limit) != (60, 4 * MIB, 65536)):
+                owner.fail("image-scope")
+            # A reservation is an upper bound, not a charge. Near the cap,
+            # drain outstanding captures before shrinking the next output.
+            while (self._reserved and owner.captured_bytes + self._reserved +
+                   stdout_limit + stderr_limit > MAX_BYTES):
+                self._lock.wait(timeout=owner.remaining())
+            duration = min(timeout, owner.remaining() - CLEANUP_RESERVE)
+            if duration <= 0:
+                owner.fail("deadline")
+            allowance = MAX_BYTES - owner.captured_bytes - self._reserved
+            if owner.commands >= MAX_COMMANDS or allowance <= stderr_limit:
+                owner.fail("bound")
+            stdout_limit = min(stdout_limit, allowance - stderr_limit)
+            amount = stdout_limit + stderr_limit
+            self._reserved += amount
+            owner.commands += 1
+        try:
+            result = owner._capture(argv, env=env, timeout=duration, stdout_limit=stdout_limit,
+                                    stderr_limit=stderr_limit)
+        except Exception:
+            self.fail("capture")
+        with self._lock:
+            if (type(result) is not runtime.Capture or type(result.returncode) is not int
+                    or type(result.stdout) is not bytes or type(result.stderr) is not bytes
+                    or len(result.stdout) > stdout_limit or len(result.stderr) > stderr_limit):
+                owner.fail("capture")
+            owner.captured_bytes += len(result.stdout) + len(result.stderr)
+            self._reserved -= amount
+            self._lock.notify_all()
+            if result.returncode != 0:
+                owner.fail("command-failed")
+            owner.check()
+            return result
 
 
 @dataclass(frozen=True, slots=True)
@@ -510,6 +575,44 @@ class ReleaseGh(records.Gh):
             return result
         finally:
             self._scope = None
+
+    def verify_staging_images(self, rows):
+        """Verify already authenticated records, keeping results in manifest order."""
+        self._check()
+        self._need(self.budget.profile == "staging-history" and self._image_scope is None
+                   and self._scope is None and self._verification_args is None
+                   and self._contract_request is None, "image-scope")
+        if not rows:
+            return ()
+        count = min(STAGING_IMAGE_WORKERS, len(rows))
+        if not self.budget._lock.acquire(blocking=False):
+            self.budget.fail("concurrent")
+        batch = _StagingImageBatch(self.budget)
+
+        def verify(part):
+            # Each verifier needs its own mutable subject scope and gh/Sigstore
+            # cache. All manifest authentication is complete before this point.
+            try:
+                with tempfile.TemporaryDirectory(dir=self._config) as path:
+                    worker = copy(self)
+                    worker.budget = batch
+                    worker._config = Path(path)
+                    worker._config_identity = _directory(worker._config, empty=True)
+                    worker._env = dict(self._env, GH_CONFIG_DIR=path, HOME=path,
+                                       USERPROFILE=path, XDG_CACHE_HOME=path, LOCALAPPDATA=path)
+                    return tuple(worker.verify_selected_images(row) for row in part)
+            except Exception:
+                batch.fail("image-verification")
+
+        try:
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                groups = list(pool.map(verify, (rows[i::count] for i in range(count))))
+            self._check()
+            return tuple(groups[i % count][i // count] for i in range(len(rows)))
+        except Exception:
+            self.budget.fail("image-verification")
+        finally:
+            self.budget._lock.release()
 
     def verify_selected_images(self, record):
         self._check()

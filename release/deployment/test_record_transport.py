@@ -5,6 +5,7 @@ import json
 from pathlib import Path
 import shutil
 import tempfile
+import threading
 import time
 import unittest
 from unittest import mock
@@ -88,14 +89,14 @@ class ReleaseTransportTests(unittest.TestCase):
         self.clock = Clock()
         self.serial = 0
 
-    def client(self, *, world=None, deadline=700):
+    def client(self, *, world=None, deadline=700, profile="default"):
         self.serial += 1
         base = self.root / str(self.serial)
         base.mkdir()
         config, work = base / "config", base / "work"
         config.mkdir(); work.mkdir()
         world = world or self.world
-        budget = rt.OperationBudget(deadline, capture=world, clock=self.clock)
+        budget = rt.OperationBudget(deadline, capture=world, clock=self.clock, profile=profile)
         return rt.ReleaseGh(self.binary, support.GH_TOKEN, config, work, budget=budget,
                             base_env={"PATH": "/usr/bin", "SHIP_DO_TOKEN": "private"})
 
@@ -207,6 +208,167 @@ class ReleaseTransportTests(unittest.TestCase):
             self.assertNotIn("--paginate", args)
             self.assertNotIn("SHIP_DO_TOKEN", options["env"])
             self.assertEqual(options["env"]["GH_HOST"], "github.com")
+
+    def staging_pair(self):
+        for doc in (self.first(), wire.v2()):
+            self.world.add(doc)
+            self.world.fake.attest_ship_images(doc['images'], doc['sha'])
+        client = self.client(profile="staging-history")
+        client.capture_snapshot()
+        return client, self.collect(client)
+
+    def test_staging_image_reads_overlap_with_isolated_homes_and_ordered_results(self):
+        client, items = self.staging_pair()
+        budget = client.budget
+        before = budget.commands, budget.captured_bytes
+        barrier = threading.Barrier(2, timeout=4)
+        homes, sizes = {}, []
+        lock = threading.Lock()
+
+        def capture(argv, **options):
+            self.assertEqual(argv[1:3], ['attestation', 'verify'])
+            self.assertTrue(argv[3].startswith('oci://'))
+            env = options['env']
+            with lock:
+                first = env['GH_CONFIG_DIR'] not in homes
+                homes[env['GH_CONFIG_DIR']] = (env['HOME'], env['USERPROFILE'], env['XDG_CACHE_HOME'])
+            if first:
+                barrier.wait()
+            result = self.world(argv, **options)
+            sizes.append(len(result.stdout) + len(result.stderr))
+            return result
+
+        budget._capture = capture
+        result = client.verify_staging_images(items)
+        self.assertEqual([row.record_sha for row in result], [row.sha for row in items])
+        self.assertEqual((len(homes), len(set(homes.values()))), (2, 2))
+        self.assertTrue(all(not Path(path).exists() for path in homes))
+        self.assertEqual(len(sizes), 6)
+        self.assertEqual((budget.commands, budget.captured_bytes), (before[0] + 6, before[1] + sum(sizes)))
+        self.assertFalse(budget.failed)
+
+    def test_staging_image_worker_failure_prevents_partial_acceptance(self):
+        client, items = self.staging_pair()
+        entered = threading.Barrier(2, timeout=4)
+        failed = threading.Event()
+        homes = []
+        original = client.budget.fail
+        def mark_failed(detail):
+            if detail == 'command-failed':
+                failed.set()
+            original(detail)
+
+        def refuse_one(argv, **options):
+            homes.append(options['env']['GH_CONFIG_DIR'])
+            entered.wait()
+            if argv[argv.index('--source-digest') + 1] == items[0].sha:
+                return rt.runtime.Capture(1, b'', b'private')
+            self.assertTrue(failed.wait(4))
+            return self.world(argv, **options)
+        client.budget._capture = refuse_one
+        with mock.patch.object(client.budget, 'fail', side_effect=mark_failed), self.assertRaises(rt.TransportRefusal) as failure:
+            client.verify_staging_images(items)
+        self.assertNotIn('private', str(failure.exception))
+        self.assertTrue(client.budget.failed)
+        self.assertEqual(client.budget._failure_category, 'command-nonzero')
+        self.assertEqual(len(homes), 2)
+        self.assertTrue(all(not Path(home).exists() for home in homes))
+        with self.assertRaises(rt.TransportRefusal):
+            client.verify_selected_images(items[1])
+
+    def test_staging_strided_records_use_four_workers_and_keep_manifest_order(self):
+        previous = 'prod-0000'
+        for i in range(1, 10):
+            doc = support.manifest(kind='promote', sha=str(i) * 40, images=support.NEW,
+                                   previous=previous, deployed_at=f'2026-10-04T12:00:0{i}Z')
+            self.world.add(doc)
+            self.world.fake.attest_ship_images(doc['images'], doc['sha'])
+            previous = doc['release']
+        client = self.client(profile='staging-history')
+        client.capture_snapshot()
+        items = self.collect(client)
+        self.assertEqual(len(items), 9)
+        barrier = threading.Barrier(4, timeout=5)
+        started, homes = [], set()
+        lock = threading.Lock()
+        def capture(argv, **options):
+            home = options['env']['USERPROFILE']
+            with lock:
+                first = home not in homes
+                homes.add(home)
+                started.append(argv[argv.index('--source-digest') + 1])
+            if first:
+                barrier.wait()
+            return self.world(argv, **options)
+        client.budget._capture = capture
+        results = client.verify_staging_images(items)
+        self.assertEqual(len(homes), 4)
+        self.assertTrue(all(not Path(home).exists() for home in homes))
+        self.assertCountEqual(started, [item.sha for item in items for _ in range(3)])
+        self.assertEqual([row.record_sha for row in results], [item.sha for item in items])
+
+    def test_staging_worker_cannot_accept_an_unverified_manifest(self):
+        client, items = self.staging_pair()
+        client._verified.pop(items[0].release)
+        with self.assertRaises(rt.TransportRefusal):
+            client.verify_staging_images(items)
+        self.assertTrue(client.budget.failed)
+
+    def test_staging_image_workers_charge_the_same_command_limit(self):
+        client, items = self.staging_pair()
+        client.budget.commands = rt.MAX_COMMANDS - 1
+        issued = len(self.world.calls)
+        with self.assertRaises(rt.TransportRefusal):
+            client.verify_staging_images(items)
+        self.assertEqual(client.budget.commands, rt.MAX_COMMANDS)
+        self.assertEqual(len(self.world.calls), issued + 1)
+        self.assertTrue(client.budget.failed)
+
+    def test_ordinary_client_rejects_staging_batch(self):
+        client = self.client()
+        with self.assertRaises(rt.TransportRefusal):
+            client.verify_staging_images([])
+        self.assertTrue(client.budget.failed)
+
+    def test_staging_workers_share_remaining_bytes_even_below_one_full_output(self):
+        client, items = self.staging_pair()
+        available = rt.MIB
+        client.budget.captured_bytes = rt.MAX_BYTES - available
+        sizes = []
+
+        def capture(argv, **options):
+            self.assertEqual(options['stdout_limit'] + options['stderr_limit'], available - sum(sizes))
+            result = self.world(argv, **options)
+            sizes.append(len(result.stdout) + len(result.stderr))
+            return result
+
+        client.budget._capture = capture
+        self.assertEqual(len(client.verify_staging_images(items)), 2)
+        self.assertEqual(len(sizes), 6)
+        self.assertEqual(client.budget.captured_bytes, rt.MAX_BYTES - available + sum(sizes))
+
+    def test_staging_workers_exhausted_limit_refuses_before_launch(self):
+        client, items = self.staging_pair()
+        client.budget.captured_bytes = rt.MAX_BYTES - 65536
+        before = client.budget.commands
+        with self.assertRaises(rt.TransportRefusal):
+            client.verify_staging_images(items)
+        self.assertTrue(client.budget.failed)
+        self.assertEqual(client.budget.commands, before)
+        self.assertEqual(client.budget._failure_category, 'bound')
+
+    def test_staging_workers_cannot_extend_the_shared_deadline(self):
+        client, items = self.staging_pair()
+        self.clock.now = 697
+        def expire(argv, **options):
+            self.assertLessEqual(options['timeout'], 0.75)
+            self.clock.now = 700
+            return self.world(argv, **options)
+        client.budget._capture = expire
+        with self.assertRaises(rt.TransportRefusal):
+            client.verify_staging_images(items)
+        self.assertTrue(client.budget.failed)
+        self.assertEqual(client.budget._failure_category, 'deadline')
 
     def test_bootstrap_images_keep_actual_legacy_source_distinct(self):
         bootstrap = records.load_bootstrap()
