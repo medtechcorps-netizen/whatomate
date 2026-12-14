@@ -41,6 +41,7 @@ export interface ProviderCardDefinition {
 const props = defineProps<{
   integration: IntegrationState;
   definition: ProviderCardDefinition;
+  manageUnavailableMessage?: string;
   readiness: IntegrationReadinessItem[];
   busyAction?: "test" | "connect" | null;
   canWrite?: boolean;
@@ -375,8 +376,14 @@ function formatRelative(value?: string) {
         </template>
       </span>
 
+      <span
+        v-if="manageUnavailableMessage"
+        class="text-right text-xs text-white/50 light:text-gray-600"
+      >
+        {{ manageUnavailableMessage }}
+      </span>
       <RouterLink
-        v-if="
+        v-else-if="
           (definition.readOnly || integration.read_only) &&
           definition.managePath
         "

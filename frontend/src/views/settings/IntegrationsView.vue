@@ -475,6 +475,16 @@ let threadsSupportStatusRequestID = 0;
 const canWrite = computed(() =>
   authStore.hasPermission("settings.integrations", "write"),
 );
+const inboxAccessMessage = computed(() => {
+  if (!authStore.hasProductEntitlement("omnichannel.enabled"))
+    return "Opening the inbox requires Omnichannel access for this workspace.";
+  if (
+    !authStore.hasPermission("conversations", "read") ||
+    !authStore.hasPermission("channel_accounts", "read")
+  )
+    return "Opening the inbox requires read access to conversations and channel accounts.";
+  return "";
+});
 
 const selectedIntegration = computed(() =>
   integrations.value.find((item) => item.provider === selectedProvider.value),
@@ -1612,8 +1622,10 @@ onMounted(async () => {
                 Channels and intelligence
               </h2>
               <p class="mt-1 text-sm text-white/40 light:text-gray-500">
-                Configure provider applications here; manage connected customer
-                accounts in the Omnichannel Inbox.
+                Review provider connections here.
+                <template v-if="!inboxAccessMessage">
+                  Manage connected customer accounts in the Omnichannel Inbox.
+                </template>
               </p>
             </div>
             <div
@@ -1631,6 +1643,9 @@ onMounted(async () => {
               :key="integration.provider"
               :integration="integration"
               :definition="definitions[integration.provider]"
+              :manage-unavailable-message="
+                definitions[integration.provider].managePath === '/inbox' ? inboxAccessMessage : undefined
+              "
               :readiness="buildIntegrationReadiness(integration)"
               :can-write="canWrite"
               :data-testid="`integration-card-${integration.provider}`"

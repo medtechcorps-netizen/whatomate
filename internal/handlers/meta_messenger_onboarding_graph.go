@@ -169,20 +169,22 @@ type metaMessengerGraphList[T any] struct {
 
 type metaMessengerGraphErrorEnvelope struct {
 	Error struct {
-		Type         string `json:"type"`
-		Code         int    `json:"code"`
-		ErrorSubcode int    `json:"error_subcode"`
-		FBTraceID    string `json:"fbtrace_id"`
+		Type         string          `json:"type"`
+		Code         int             `json:"code"`
+		ErrorSubcode *int            `json:"error_subcode"`
+		IsTransient  json.RawMessage `json:"is_transient"`
+		FBTraceID    string          `json:"fbtrace_id"`
 	} `json:"error"`
 }
 
 type metaMessengerProviderError struct {
-	StatusCode int
-	Code       int
-	Subcode    int
-	Type       string
-	TraceID    string
-	RequestID  string
+	StatusCode   int
+	Code         int
+	Subcode      int
+	Type         string
+	TraceID      string
+	RequestID    string
+	nonTransient bool
 }
 
 type metaMessengerRevalidationStage string
@@ -577,7 +579,9 @@ func (a *App) discoverMetaMessengerInventory(
 			metaMessengerGraphMaxPageAssets,
 		)
 		if fetchErr != nil {
-			return platform, nil, nil, fetchErr
+			return platform, nil, nil, &metaMessengerRevalidationError{
+				Stage: metaMessengerRevalidationStageOwnedPages, cause: fetchErr,
+			}
 		}
 		clientPages, fetchErr := fetchMetaMessengerGraphList[metaMessengerGraphBusinessPage](
 			a,
@@ -1235,6 +1239,7 @@ func fetchMetaMessengerGraphList[T any](
 	values := cloneURLValues(baseValues)
 	values.Set("limit", fmt.Sprintf("%d", metaMessengerGraphPageLimit))
 	result := make([]T, 0)
+	seenAfter := make(map[string]bool)
 	for pageNumber := 0; pageNumber < metaMessengerGraphMaxPages; pageNumber++ {
 		var page metaMessengerGraphList[T]
 		if err := a.doMetaMessengerGraphJSON(
@@ -1255,9 +1260,10 @@ func fetchMetaMessengerGraphList[T any](
 			return result, nil
 		}
 		after := strings.TrimSpace(page.Paging.Cursors.After)
-		if after == "" || len(after) > 2048 {
+		if after == "" || len(after) > 2048 || seenAfter[after] {
 			return nil, errors.New("meta inventory pagination was invalid")
 		}
+		seenAfter[after] = true
 		values.Set("after", after)
 	}
 	return nil, errors.New("meta inventory exceeded the safe pagination limit")
@@ -1481,6 +1487,27 @@ func (a *App) metaMessengerPageHasConfiguredAppSubscription(
 	return false, nil
 }
 
+// The transport may include a URL or response data in its error. Retain
+// only the standard context cause and a message safe for the caller.
+type metaMessengerGraphInterruption struct {
+	message string
+	cause   error
+}
+
+func (e metaMessengerGraphInterruption) Error() string { return e.message }
+func (e metaMessengerGraphInterruption) Unwrap() error { return e.cause }
+
+func metaMessengerGraphIOError(err error, fallback string) error {
+	switch {
+	case errors.Is(err, context.DeadlineExceeded):
+		return metaMessengerGraphInterruption{"Meta provider request timed out", context.DeadlineExceeded}
+	case errors.Is(err, context.Canceled):
+		return metaMessengerGraphInterruption{"Meta provider request was canceled", context.Canceled}
+	default:
+		return errors.New(fallback)
+	}
+}
+
 func (a *App) doMetaMessengerGraphJSON(
 	ctx context.Context,
 	method, endpoint string,
@@ -1524,28 +1551,38 @@ func (a *App) doMetaMessengerGraphJSON(
 	client.Timeout = metaMessengerGraphHTTPTimeout
 	response, err := client.Do(request)
 	if err != nil {
-		return errors.New("meta provider request failed")
+		return metaMessengerGraphIOError(err, "meta provider request failed")
 	}
 	defer func() { _ = response.Body.Close() }()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, metaMessengerGraphMaxResponse+1))
-	if err != nil || int64(len(payload)) > metaMessengerGraphMaxResponse {
+	if err != nil {
+		return metaMessengerGraphIOError(err, "meta provider response was invalid")
+	}
+	if int64(len(payload)) > metaMessengerGraphMaxResponse {
 		return errors.New("meta provider response was invalid")
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		var envelope metaMessengerGraphErrorEnvelope
-		_ = json.Unmarshal(payload, &envelope)
+		parsed := json.Unmarshal(payload, &envelope) == nil
 		traceID := safeThreadsOAuthDiagnostic(envelope.Error.FBTraceID)
 		if traceID == "" {
 			traceID = safeThreadsOAuthDiagnostic(response.Header.Get("X-FB-Trace-ID"))
 		}
-		return &metaMessengerProviderError{
+		provider := &metaMessengerProviderError{
 			StatusCode: response.StatusCode,
 			Code:       envelope.Error.Code,
-			Subcode:    envelope.Error.ErrorSubcode,
 			Type:       safeThreadsOAuthDiagnostic(envelope.Error.Type),
 			TraceID:    traceID,
 			RequestID:  safeThreadsOAuthDiagnostic(response.Header.Get("X-FB-Request-ID")),
 		}
+		// The access hint requires an explicit subcode. Only an absent
+		// or literal false transient flag qualifies.
+		if subcode := envelope.Error.ErrorSubcode; subcode != nil {
+			provider.Subcode = *subcode
+			flag := envelope.Error.IsTransient
+			provider.nonTransient = parsed && (flag == nil || string(flag) == "false")
+		}
+		return provider
 	}
 	if destination == nil {
 		return nil

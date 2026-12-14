@@ -1,6 +1,7 @@
 /** @vitest-environment happy-dom */
 
 import { flushPromises, mount } from '@vue/test-utils'
+import type { InternalAxiosRequestConfig } from 'axios'
 import { defineComponent } from 'vue'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import ContactDetailView from './ContactDetailView.vue'
@@ -9,6 +10,7 @@ const mocks = vi.hoisted(() => ({
   getContact: vi.fn(),
   updateContact: vi.fn(),
   push: vi.fn(),
+  auth: { organizationId: '', user: null as { is_super_admin: boolean } | null, hasPermission: () => true },
 }))
 
 vi.mock('@/services/api', () => ({
@@ -16,7 +18,7 @@ vi.mock('@/services/api', () => ({
   accountsService: { list: vi.fn(async () => ({ data: { data: { accounts: [] } } })) },
 }))
 vi.mock('@/stores/auth', () => ({
-  useAuthStore: () => ({ hasPermission: () => true }),
+  useAuthStore: () => mocks.auth,
 }))
 vi.mock('@/stores/tags', () => ({
   useTagsStore: () => ({ tags: [], fetchTags: vi.fn(async () => {}), getTagByName: () => undefined }),
@@ -106,6 +108,9 @@ async function save(view: ReturnType<typeof mount>) {
 }
 
 beforeEach(() => {
+  mocks.auth.organizationId = ''
+  mocks.auth.user = null
+  localStorage.clear()
   mocks.getContact.mockReset().mockResolvedValue({ data: { data: record() } })
   mocks.updateContact.mockReset().mockResolvedValue({ data: { data: record() } })
 })
@@ -141,5 +146,34 @@ describe('ContactDetailView name editing', () => {
     // The saved form reloads the contact, so the field shows the stored name again.
     await nameInput(view)!.setValue('')
     expect((await save(view)).profile_name).toBe('')
+  })
+})
+
+describe('initial Settings contact request', () => {
+  it.each([
+    { session: 'clinic', selected: '', expected: 'clinic', label: 'fresh workspace login' },
+    { session: 'platform', selected: 'customer', expected: 'customer', label: 'platform administrator selection' },
+    { session: '', selected: '', expected: undefined, label: 'unhydrated session' },
+  ])('uses the effective workspace for a $label', async ({ session, selected, expected }) => {
+    const { api, contactsService } = await vi.importActual<typeof import('@/services/api')>('@/services/api')
+    const previousAdapter = api.defaults.adapter
+    try {
+      mocks.auth.organizationId = session
+      mocks.auth.user = session ? { is_super_admin: Boolean(selected) } : null
+      if (selected) localStorage.setItem('selected_organization_id', selected)
+      mocks.getContact.mockImplementationOnce(contactsService.get)
+      const adapter = vi.fn(async (config: InternalAxiosRequestConfig) => ({
+        data: { data: record() }, status: 200, statusText: 'OK', headers: {}, config,
+      }))
+      api.defaults.adapter = adapter
+      await openDetail()
+      expect(adapter).toHaveBeenCalledTimes(1)
+      const request = adapter.mock.calls[0]![0]
+      expect(request.method).toBe('get')
+      expect(request.url).toBe('/contacts/contact-1')
+      expect(request.headers.get('X-Organization-ID')).toBe(expected)
+    } finally {
+      api.defaults.adapter = previousAdapter
+    }
   })
 })

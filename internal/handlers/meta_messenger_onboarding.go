@@ -105,6 +105,7 @@ type metaMessengerWorkspaceSummary struct {
 }
 
 type metaMessengerStartState struct {
+	SupportReference   string    `json:"support_reference,omitempty"`
 	ReconnectAccountID string    `json:"reconnect_account_id,omitempty"`
 	OrganizationID     string    `json:"organization_id"`
 	UserID             string    `json:"user_id"`
@@ -114,6 +115,7 @@ type metaMessengerStartState struct {
 }
 
 type metaMessengerSelectionSession struct {
+	SupportReference   string                         `json:"support_reference,omitempty"`
 	ReconnectAccountID string                         `json:"reconnect_account_id,omitempty"`
 	OrganizationID     string                         `json:"organization_id"`
 	UserID             string                         `json:"user_id"`
@@ -130,12 +132,13 @@ type metaMessengerSelectionSession struct {
 }
 
 type startMetaMessengerOnboardingResponse struct {
-	Provider     string    `json:"provider"`
-	Channel      string    `json:"channel"`
-	Mode         string    `json:"mode"`
-	Nonce        string    `json:"nonce"`
-	ExpiresAt    time.Time `json:"expires_at"`
-	PublicConfig struct {
+	SupportReference string    `json:"support_reference,omitempty"`
+	Provider         string    `json:"provider"`
+	Channel          string    `json:"channel"`
+	Mode             string    `json:"mode"`
+	Nonce            string    `json:"nonce"`
+	ExpiresAt        time.Time `json:"expires_at"`
+	PublicConfig     struct {
 		AppID                       string `json:"app_id"`
 		ConfigID                    string `json:"config_id"`
 		GraphAPIVersion             string `json:"graph_api_version"`
@@ -199,13 +202,15 @@ func (a *App) metaMessengerOrganizationAllowed(organizationID uuid.UUID) bool {
 // GetMetaMessengerOnboardingStatus exposes only the tenant-authorized feature
 // readiness bit. It never returns provider identifiers or secrets.
 func (a *App) GetMetaMessengerOnboardingStatus(r *fastglue.Request) error {
-	orgID, _, _, err := a.requireMetaMessengerOnboardingAuth(r, models.ActionWrite, false)
+	ctx, cancel := metaMessengerCallbackContext(r)
+	defer cancel()
+	orgID, _, _, err := a.requireMetaMessengerOnboardingAuthContext(ctx, r, models.ActionWrite, false)
 	if err != nil {
 		return nil
 	}
 	enabled := a.metaMessengerOnboardingAvailable()
 	if enabled {
-		ctx, cancel := context.WithTimeout(requestContext(r), time.Second)
+		ctx, cancel := context.WithTimeout(ctx, time.Second)
 		defer cancel()
 		enabled = a.Redis.Ping(ctx).Err() == nil
 	}
@@ -219,18 +224,22 @@ func (a *App) GetMetaMessengerOnboardingStatus(r *fastglue.Request) error {
 // nonce. The browser passes the returned public values to FB.login with no
 // scope parameter; app secrets and redirect URLs are never part of this flow.
 func (a *App) StartMetaMessengerOnboarding(r *fastglue.Request) error {
-	orgID, userID, _, err := a.requireMetaMessengerOnboardingAuth(r, models.ActionWrite, true)
+	ctx, cancel := metaMessengerCallbackContext(r)
+	defer cancel()
+	orgID, userID, _, err := a.requireMetaMessengerOnboardingAuthContext(ctx, r, models.ActionWrite, true)
 	if err != nil {
 		return nil
 	}
-	if allowed, err := a.requireMetaMessengerRateLimit(r, orgID, userID, "start", 12, time.Minute); !allowed {
+	if allowed, err := a.requireMetaMessengerRateLimitContext(ctx, r, orgID, userID, "start", 12, time.Minute); !allowed {
 		return err
 	}
-	return a.beginMetaMessengerOnboarding(r, orgID, userID, uuid.Nil)
+	return a.beginMetaMessengerOnboarding(ctx, r, orgID, userID, uuid.Nil)
 }
 
 func (a *App) ReconnectMetaMessengerOnboarding(r *fastglue.Request) error {
-	orgID, userID, _, err := a.requireMetaMessengerOnboardingAuth(r, models.ActionWrite, true)
+	ctx, cancel := metaMessengerCallbackContext(r)
+	defer cancel()
+	orgID, userID, _, err := a.requireMetaMessengerOnboardingAuthContext(ctx, r, models.ActionWrite, true)
 	if err != nil {
 		return nil
 	}
@@ -238,11 +247,11 @@ func (a *App) ReconnectMetaMessengerOnboarding(r *fastglue.Request) error {
 	if err != nil {
 		return nil
 	}
-	if allowed, err := a.requireMetaMessengerRateLimit(r, orgID, userID, "reconnect", 8, time.Minute); !allowed {
+	if allowed, err := a.requireMetaMessengerRateLimitContext(ctx, r, orgID, userID, "reconnect", 8, time.Minute); !allowed {
 		return err
 	}
 	var found bool
-	err = database.WithTenantReadCommitted(a.rootApp().DB, orgID, func(tx *gorm.DB) error {
+	err = database.WithTenantReadCommitted(a.rootApp().DB.WithContext(ctx), orgID, func(tx *gorm.DB) error {
 		var account models.ChannelAccount
 		if err := tx.Where(
 			"id = ? AND organization_id = ? AND channel = ? AND provider = ?",
@@ -254,13 +263,23 @@ func (a *App) ReconnectMetaMessengerOnboarding(r *fastglue.Request) error {
 			stringConfigValue(account.Metadata, "meta_platform_app_id") == strings.TrimSpace(a.Config.MetaMessenger.AppID)
 		return nil
 	})
+	if errors.Is(err, context.DeadlineExceeded) {
+		return sendMetaMessengerStartTimeout(r)
+	}
 	if err != nil || !found {
 		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "Managed Messenger account not found", nil, "")
 	}
-	return a.beginMetaMessengerOnboarding(r, orgID, userID, accountID)
+	return a.beginMetaMessengerOnboarding(ctx, r, orgID, userID, accountID)
+}
+
+// A startup timeout cannot have selected or subscribed a Page. Keep it
+// distinct from a callback timeout and from an ordinary service outage.
+func sendMetaMessengerStartTimeout(r *fastglue.Request) error {
+	return r.SendErrorEnvelope(fasthttp.StatusServiceUnavailable, "Messenger setup timed out. Start again with Facebook.", nil, "messenger_start_timeout")
 }
 
 func (a *App) beginMetaMessengerOnboarding(
+	ctx context.Context,
 	r *fastglue.Request,
 	orgID, userID, reconnectAccountID uuid.UUID,
 ) error {
@@ -270,8 +289,12 @@ func (a *App) beginMetaMessengerOnboarding(
 	}
 	nonce := generateRandomString(48)
 	now := time.Now().UTC()
+	// Independent of the login code, nonce and Page selection. Staff can
+	// still see this reference when a gateway replaces the callback response.
+	attempt := uuid.New()
 	state := metaMessengerStartState{
-		OrganizationID: orgID.String(), UserID: userID.String(), Nonce: nonce,
+		SupportReference: "MR-" + hex.EncodeToString(attempt[:6]),
+		OrganizationID:   orgID.String(), UserID: userID.String(), Nonce: nonce,
 		ConfigFingerprint: a.metaMessengerOnboardingRuntimeFingerprint(settings),
 		ExpiresAt:         now.Add(metaMessengerOnboardingStateTTL),
 	}
@@ -283,14 +306,23 @@ func (a *App) beginMetaMessengerOnboarding(
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to start Messenger onboarding", nil, "")
 	}
 	stored, err := a.Redis.SetNX(
-		requestContext(r), metaMessengerStartStateKey(orgID, userID, nonce),
+		ctx, metaMessengerStartStateKey(orgID, userID, nonce),
 		payload, metaMessengerOnboardingStateTTL,
 	).Result()
+	if errors.Is(err, context.DeadlineExceeded) {
+		return sendMetaMessengerStartTimeout(r)
+	}
 	if err != nil || !stored {
 		return r.SendErrorEnvelope(fasthttp.StatusServiceUnavailable, "Managed Messenger onboarding is unavailable", nil, "")
 	}
+	// A gateway timeout can prevent the callback from ever reaching us.
+	// Issuance alone says nothing about the outcome of that callback.
+	if a.Log.Writer != nil {
+		a.Log.Info("Messenger onboarding attempt", "support_reference", state.SupportReference, "phase", "start", "step", "issued")
+	}
 	response := startMetaMessengerOnboardingResponse{
-		Provider: "meta", Channel: string(models.ChannelMessenger),
+		SupportReference: state.SupportReference,
+		Provider:         "meta", Channel: string(models.ChannelMessenger),
 		Mode: metaMessengerOnboardingMode, Nonce: nonce, ExpiresAt: state.ExpiresAt,
 	}
 	response.PublicConfig.AppID = settings.AppID
@@ -302,13 +334,90 @@ func (a *App) beginMetaMessengerOnboarding(
 	return r.SendEnvelope(response)
 }
 
-// metaMessengerCallbackContext starts at handler entry so every blocking DB,
-// Redis, and provider operation shares one ingress-safe budget. The remaining
-// reserve covers local response construction and serialization. Other
-// onboarding operations keep the wider provider budget because they are not
-// one-shot callbacks.
+// Start the deadline when the handler begins. Status, startup, reconnect
+// and callback share the same allowance, each on its own request.
 func metaMessengerCallbackContext(r *fastglue.Request) (context.Context, context.CancelFunc) {
 	return context.WithTimeout(requestContext(r), metaMessengerCallbackOperationLimit)
+}
+
+// A provider refusal or an interrupted connection alone does not establish a timeout.
+func metaMessengerProviderTimedOut(err error) bool {
+	var provider *metaMessengerProviderError
+	return errors.Is(err, context.DeadlineExceeded) ||
+		(errors.As(err, &provider) && provider != nil && provider.StatusCode == fasthttp.StatusGatewayTimeout)
+}
+
+func metaMessengerAuthorizationHint(err error) fastglue.ErrorType {
+	if metaMessengerProviderTimedOut(err) {
+		return "messenger_authorization_timeout"
+	}
+	return ""
+}
+
+// Count from selection entry so local checks and Graph reads share the
+// callback's time allowance. A subscription after saving has its own outcome.
+func metaMessengerSelectionVerificationContext(parent context.Context, started time.Time) (context.Context, context.CancelFunc) {
+	return context.WithDeadline(parent, started.Add(metaMessengerCallbackOperationLimit))
+}
+
+// Only use before saving or subscribing a Page. A timed-out lookup may
+// already have consumed the selection. Never replay it automatically.
+func sendMetaMessengerSelectionVerificationError(r *fastglue.Request, message string, cause error) error {
+	if metaMessengerProviderTimedOut(cause) {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Messenger Page verification timed out. Start again with Facebook.", nil, "messenger_selection_timeout")
+	}
+	return r.SendErrorEnvelope(fasthttp.StatusBadRequest, message, nil, "")
+}
+
+// A transient storage failure and a deadline both use HTTP 503.
+// Give staff timeout guidance only for an actual callback deadline.
+func sendMetaMessengerSessionError(r *fastglue.Request, message string, cause error) error {
+	var hint fastglue.ErrorType
+	if errors.Is(cause, context.DeadlineExceeded) {
+		hint = "messenger_authorization_timeout"
+	}
+	return r.SendErrorEnvelope(fasthttp.StatusServiceUnavailable, message, nil, hint)
+}
+
+// Only pre-selection Page discovery can report portfolio access or lookup hints.
+func sendMetaMessengerPageLookupError(r *fastglue.Request, err error) error {
+	var kind fastglue.ErrorType
+	var stage *metaMessengerRevalidationError
+	var provider *metaMessengerProviderError
+	fromProvider := errors.As(err, &provider) && provider != nil
+	switch {
+	case metaMessengerProviderTimedOut(err):
+		kind = "messenger_page_lookup_timeout"
+	case fromProvider && provider.StatusCode == fasthttp.StatusForbidden &&
+		provider.Code == 200 && provider.Subcode == 0 && provider.nonTransient &&
+		errors.As(err, &stage) && stage != nil && stage.Stage == metaMessengerRevalidationStageOwnedPages:
+		kind = "messenger_portfolio_access_denied"
+	}
+	return r.SendErrorEnvelope(fasthttp.StatusBadGateway, "Meta Page ownership could not be verified", nil, kind)
+}
+
+// One reference is issued by the server for each login. Only a consumed,
+// verified state can supply it. Older in-flight logins remain usable.
+// Keep the application status distinct from the upstream provider status
+// and the HTTP status actually observed by the browser.
+func (a *App) logMessengerAttempt(r *fastglue.Request, ref, phase, step string, started time.Time, cause error) {
+	if a.Log.Writer == nil || len(ref) != 15 || !strings.HasPrefix(ref, "MR-") {
+		return
+	}
+	if _, err := hex.DecodeString(ref[3:]); err != nil || strings.ToLower(ref[3:]) != ref[3:] {
+		return
+	}
+	fields := []any{"support_reference", ref, "phase", phase, "step", step,
+		"handler_status", r.RequestCtx.Response.StatusCode(), "elapsed_ms", time.Since(started).Milliseconds()}
+	var staged *metaMessengerRevalidationError
+	if errors.As(cause, &staged) && staged != nil {
+		fields = append(fields, "stage", string(staged.Stage))
+	}
+	var provider *metaMessengerProviderError
+	if errors.As(cause, &provider) && provider != nil {
+		fields = append(fields, "meta_http_status", provider.StatusCode, "meta_code", provider.Code, "meta_subcode", provider.Subcode)
+	}
+	a.Log.Info("Messenger onboarding attempt", fields...)
 }
 
 // ExchangeMetaMessengerOnboarding consumes the one-time nonce, exchanges the
@@ -316,6 +425,7 @@ func metaMessengerCallbackContext(r *fastglue.Request) (context.Context, context
 // permissions, and returns only an ownership-aware Page inventory. No access
 // token is returned to the browser.
 func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
+	started := time.Now()
 	ctx, cancel := metaMessengerCallbackContext(r)
 	defer cancel()
 	orgID, userID, workspaceName, err := a.requireMetaMessengerOnboardingAuthContext(
@@ -351,12 +461,7 @@ func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
 			return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Messenger onboarding session is invalid or expired", nil, "")
 		}
 		a.Log.Warn("Messenger onboarding nonce lookup failed", "organization_id", orgID)
-		return r.SendErrorEnvelope(
-			fasthttp.StatusServiceUnavailable,
-			"Messenger onboarding session is temporarily unavailable; start again",
-			nil,
-			"",
-		)
+		return sendMetaMessengerSessionError(r, "Messenger onboarding session is temporarily unavailable; start again", err)
 	}
 	var state metaMessengerStartState
 	if json.Unmarshal(stateJSON, &state) != nil ||
@@ -372,11 +477,19 @@ func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusConflict, "Messenger onboarding settings changed; start again", nil, "")
 	}
 
+	step := "exchange"
+	defer func() { a.logMessengerAttempt(r, state.SupportReference, "callback", step, started, err) }()
 	token, err := a.exchangeMetaMessengerAuthorizationCode(ctx, request.Code)
 	if err != nil {
 		a.Log.Warn("Messenger authorization code exchange failed", "organization_id", orgID)
-		return r.SendErrorEnvelope(fasthttp.StatusBadGateway, "Meta could not complete Messenger authorization", nil, "")
+		return r.SendErrorEnvelope(
+			fasthttp.StatusBadGateway,
+			"Meta could not complete Messenger authorization",
+			nil,
+			metaMessengerAuthorizationHint(err),
+		)
 	}
+	step = "inspection"
 	inspection, err := a.inspectMetaMessengerToken(ctx, token.AccessToken, true)
 	if err != nil {
 		a.Log.Warn("Messenger authorization permission validation failed", "organization_id", orgID)
@@ -384,9 +497,10 @@ func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
 			fasthttp.StatusBadRequest,
 			metaMessengerAuthorizationValidationResponse(err),
 			nil,
-			"",
+			metaMessengerAuthorizationHint(err),
 		)
 	}
+	step = "discovery"
 	platform, businesses, pages, err := a.discoverMetaMessengerInventory(
 		ctx,
 		token.AccessToken,
@@ -404,10 +518,11 @@ func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
 		} else {
 			a.Log.Warn("Messenger Page ownership discovery failed", "organization_id", orgID)
 		}
-		return r.SendErrorEnvelope(fasthttp.StatusBadGateway, "Meta Page ownership could not be verified", nil, "")
+		return sendMetaMessengerPageLookupError(r, err)
 	}
 
 	now := time.Now().UTC()
+	step = "prepare_selection"
 	expiresAt := now.Add(metaMessengerOnboardingStateTTL)
 	for _, candidate := range []*time.Time{inspection.ExpiresAt, inspection.DataAccessExpiresAt} {
 		if candidate != nil && candidate.Before(expiresAt) {
@@ -433,6 +548,7 @@ func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
 		OrganizationName: workspaceName,
 	}
 	session := metaMessengerSelectionSession{
+		SupportReference:   state.SupportReference,
 		ReconnectAccountID: state.ReconnectAccountID,
 		OrganizationID:     orgID.String(),
 		UserID:             userID.String(),
@@ -459,7 +575,7 @@ func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
 		time.Until(expiresAt),
 	).Err(); err != nil {
 		a.Log.Error("Failed to store Messenger Page selection", "error", err, "organization_id", orgID)
-		return r.SendErrorEnvelope(fasthttp.StatusServiceUnavailable, "Messenger Page selection is unavailable", nil, "")
+		return sendMetaMessengerSessionError(r, "Messenger Page selection is unavailable", err)
 	}
 	pageResponse := make([]metaMessengerPageSummary, 0, len(pages))
 	for _, page := range pages {
@@ -469,14 +585,10 @@ func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
 		cleanupCtx, cleanupCancel := context.WithTimeout(context.Background(), time.Second)
 		_ = a.Redis.Del(cleanupCtx, selectionKey).Err()
 		cleanupCancel()
-		return r.SendErrorEnvelope(
-			fasthttp.StatusServiceUnavailable,
-			"Messenger Page selection timed out; start again",
-			nil,
-			"",
-		)
+		return sendMetaMessengerSessionError(r, "Messenger Page selection timed out; start again", ctx.Err())
 	}
 	setMetaMessengerNoStoreHeaders(r)
+	step = "inventory_ready"
 	return r.SendEnvelope(exchangeMetaMessengerOnboardingResponse{
 		SessionID:      sessionID,
 		ExpiresAt:      expiresAt,
@@ -493,11 +605,14 @@ func (a *App) ExchangeMetaMessengerOnboarding(r *fastglue.Request) error {
 // configured provider app is subscribed to the Page's messages field.
 // Protected relay inventory remains a separate operator-controlled activation gate.
 func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
-	orgID, userID, _, err := a.requireMetaMessengerOnboardingAuth(r, models.ActionWrite, true)
+	started := time.Now()
+	verifyCtx, cancelVerification := metaMessengerSelectionVerificationContext(requestContext(r), started)
+	defer cancelVerification()
+	orgID, userID, _, err := a.requireMetaMessengerOnboardingAuthContext(verifyCtx, r, models.ActionWrite, true)
 	if err != nil {
 		return nil
 	}
-	if allowed, err := a.requireMetaMessengerRateLimit(r, orgID, userID, "select", 8, time.Minute); !allowed {
+	if allowed, err := a.requireMetaMessengerRateLimitContext(verifyCtx, r, orgID, userID, "select", 8, time.Minute); !allowed {
 		return err
 	}
 	settings, err := a.metaMessengerOnboardingSettings()
@@ -516,10 +631,10 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "session_id, business_id, and page_id are required", nil, "")
 	}
 	sessionJSON, err := a.Redis.GetDel(
-		requestContext(r), metaMessengerSelectionStateKey(orgID, userID, request.SessionID),
+		verifyCtx, metaMessengerSelectionStateKey(orgID, userID, request.SessionID),
 	).Bytes()
 	if err != nil {
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Messenger Page selection is invalid or expired", nil, "")
+		return sendMetaMessengerSelectionVerificationError(r, "Messenger Page selection is invalid or expired", err)
 	}
 	var session metaMessengerSelectionSession
 	if json.Unmarshal(sessionJSON, &session) != nil ||
@@ -529,6 +644,8 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 		!metaMessengerOpaqueValuesEqual(session.ConfigFingerprint, a.metaMessengerOnboardingRuntimeFingerprint(settings)) {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Messenger Page selection is invalid or expired", nil, "")
 	}
+	step := "selection"
+	defer func() { a.logMessengerAttempt(r, session.SupportReference, "select", step, started, err) }()
 	selected, err := selectMetaMessengerOwnedPage(session.Pages, request.BusinessID, request.PageID)
 	if err != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "The selected Page is not owned by the selected Business Portfolio", nil, "")
@@ -539,32 +656,37 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 	}
 	ctx, cancel := context.WithTimeout(requestContext(r), metaMessengerProviderOperationLimit)
 	defer cancel()
-	freshUserInspection, err := a.inspectMetaMessengerToken(ctx, userToken, true)
+
+	step = "inspection"
+	freshUserInspection, err := a.inspectMetaMessengerToken(verifyCtx, userToken, true)
 	if err != nil {
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Meta authorization changed; start again", nil, "")
+		return sendMetaMessengerSelectionVerificationError(r, "Meta authorization changed; start again", err)
 	}
-	freshPlatform, err := a.fetchMetaMessengerPlatformIdentity(ctx, userToken, freshUserInspection)
+	step = "identity"
+	freshPlatform, err := a.fetchMetaMessengerPlatformIdentity(verifyCtx, userToken, freshUserInspection)
 	if err != nil || freshPlatform.UserID != session.Platform.UserID ||
 		freshPlatform.TokenKind != session.Platform.TokenKind ||
 		freshPlatform.ClientBusinessID != session.Platform.ClientBusinessID {
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Meta authorization identity changed; start again", nil, "")
+		return sendMetaMessengerSelectionVerificationError(r, "Meta authorization identity changed; start again", err)
 	}
 	if freshPlatform.TokenKind == metaMessengerTokenKindSystemUser &&
 		request.BusinessID != freshPlatform.ClientBusinessID {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "The Business Portfolio no longer matches the authorized integration", nil, "")
 	}
+	step = "ownership"
 	selected, err = a.revalidateMetaMessengerOwnedPage(
-		ctx, orgID, userToken, freshUserInspection, freshPlatform, selected,
+		verifyCtx, orgID, userToken, freshUserInspection, freshPlatform, selected,
 	)
 	if err != nil {
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "The selected Page is no longer owned or accessible", nil, "")
+		return sendMetaMessengerSelectionVerificationError(r, "The selected Page is no longer owned or accessible", err)
 	}
 	pageToken, err := appcrypto.Decrypt(selected.EncryptedPageToken, a.integrationEncryptionKey())
 	if err != nil || strings.TrimSpace(pageToken) == "" {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Messenger Page authorization is invalid; start again", nil, "")
 	}
+	step = "binding"
 	pageInspection, pageName, err := a.bindMetaMessengerPageToken(
-		ctx,
+		verifyCtx,
 		request.PageID,
 		pageToken,
 		freshUserInspection,
@@ -576,7 +698,7 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 			metaMessengerPageBindingStage(err),
 			err,
 		)
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Meta could not verify the selected Page token", nil, "")
+		return sendMetaMessengerSelectionVerificationError(r, "Meta could not verify the selected Page token", err)
 	}
 	if pageName != "" {
 		selected.PageName = pageName
@@ -586,6 +708,11 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 		pageInspection.ExpiresAt, pageInspection.DataAccessExpiresAt,
 	)
 	var result metaRegistryProvisionResult
+	if err = verifyCtx.Err(); err != nil {
+		return sendMetaMessengerSelectionVerificationError(r, "Messenger Page verification interrupted", err)
+	}
+	cancelVerification()
+	step = "save"
 	reconnectID, _ := uuid.Parse(session.ReconnectAccountID)
 	operationID := uuid.New()
 	operationExpiresAt := time.Now().UTC().Add(metaMessengerSubscriptionOperationLease)
@@ -622,6 +749,7 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 		a.Log.Warn("Managed Messenger Page claim failed", "organization_id", orgID, "page_id", request.PageID)
 		return r.SendErrorEnvelope(fasthttp.StatusConflict, "The Messenger Page could not be staged for this workspace", nil, "")
 	}
+	step = "preflight"
 	operation := result.SubscriptionOperation
 	if err := a.preflightMetaMessengerSubscriptionOperation(
 		orgID,
@@ -632,7 +760,8 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 	); err != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusConflict, "The Messenger Page subscription was superseded; reload before retrying", nil, "")
 	}
-	if err := a.subscribeMetaMessengerPage(ctx, request.PageID, pageToken); err != nil {
+	step = "subscription"
+	if err = a.subscribeMetaMessengerPage(ctx, request.PageID, pageToken); err != nil {
 		_ = a.WithCommittedTenantApp(orgID, func(scoped *App) error {
 			return scoped.recordMetaMessengerSubscriptionOperationFailure(
 				orgID,
@@ -645,6 +774,7 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 		})
 		return r.SendErrorEnvelope(fasthttp.StatusBadGateway, "Meta did not verify the Page messages subscription", nil, "")
 	}
+	step = "finalize"
 	confirmedAt := time.Now().UTC()
 	err = a.WithCommittedTenantApp(orgID, func(scoped *App) error {
 		var finalizeErr error
@@ -670,6 +800,7 @@ func (a *App) SelectMetaMessengerOnboarding(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusConflict, "The Messenger Page subscription is pending reconciliation", nil, "")
 	}
 	setMetaMessengerNoStoreHeaders(r)
+	step = "pending"
 	return r.SendEnvelope(selectMetaMessengerOnboardingResponse{
 		Account:              a.channelAccountToResponse(&result.Account),
 		OnboardingState:      "awaiting_health_and_approval",
@@ -810,11 +941,17 @@ func (a *App) requireMetaMessengerOnboardingAuthContext(
 	channelAction string,
 	requireIntegrationWrite bool,
 ) (uuid.UUID, uuid.UUID, string, error) {
-	selectedOrgID, err := a.requireExplicitOrganization(r)
+	// Both workspace checks read the database before the permission
+	// transaction starts. Keep the existing tenant and request deadline.
+	entry := a
+	if _, bounded := ctx.Deadline(); bounded && a != nil && a.DB != nil {
+		entry = a.scopedApp(a.DB.WithContext(ctx), a.tenantOrgID)
+	}
+	selectedOrgID, err := entry.requireExplicitOrganization(r)
 	if err != nil {
 		return uuid.Nil, uuid.Nil, "", err
 	}
-	orgID, userID, err := a.getOrgAndUserID(r)
+	orgID, userID, err := entry.getOrgAndUserID(r)
 	if err != nil || orgID == uuid.Nil || userID == uuid.Nil {
 		_ = r.SendErrorEnvelope(fasthttp.StatusUnauthorized, "Unauthorized", nil, "")
 		return uuid.Nil, uuid.Nil, "", errEnvelopeSent
@@ -1291,6 +1428,10 @@ func (a *App) preflightMetaMessengerSubscriptionOperation(
 			operation,
 			wantState,
 		)
+		// Waiting for the account or credentials can consume the lease.
+		if err == nil && operation.ExpiresAt.Before(time.Now().UTC().Add(metaMessengerProviderOperationLimit)) {
+			return errMetaMessengerSubscriptionFence
+		}
 		return err
 	})
 }
@@ -1418,13 +1559,22 @@ func (a *App) recordMetaMessengerSubscriptionOperationFailure(
 	return nil
 }
 
+type metaMessengerSubscriptionError string
+
+func (e metaMessengerSubscriptionError) Error() string { return string(e) }
+
+const errMetaMessengerSubscriptionBusy metaMessengerSubscriptionError = "a Messenger subscription change is still in progress"
+
 type metaMessengerReconciliationClaim struct {
 	Account   models.ChannelAccount
 	Operation metaMessengerSubscriptionOperation
 	PageToken string
 }
 
-func (a *App) loadMetaMessengerReconciliationClaim(
+// Claim the existing operation in a short READ COMMITTED transaction. The row
+// lock serializes staff retries. The renewed expiry also fences a delayed
+// finalizer after a crash, without holding a database lock during Meta I/O.
+func (a *App) claimMetaMessengerReconciliation(
 	organizationID uuid.UUID,
 	accountID uuid.UUID,
 ) (metaMessengerReconciliationClaim, error) {
@@ -1433,7 +1583,8 @@ func (a *App) loadMetaMessengerReconciliationClaim(
 		return metaMessengerReconciliationClaim{}, metaregistry.ErrInvalidRequest
 	}
 	var account models.ChannelAccount
-	if err := a.DB.Preload("Credentials", func(db *gorm.DB) *gorm.DB { return db.Order("version DESC") }).
+	if err := a.DB.Clauses(clause.Locking{Strength: "UPDATE"}).
+		Preload("Credentials", func(db *gorm.DB) *gorm.DB { return db.Order("version DESC") }).
 		Where("id = ? AND organization_id = ? AND channel = ? AND provider = ?",
 			accountID, organizationID, models.ChannelMessenger, channelapi.RelayProvider).
 		First(&account).Error; err != nil {
@@ -1447,15 +1598,23 @@ func (a *App) loadMetaMessengerReconciliationClaim(
 	if !ok {
 		return metaMessengerReconciliationClaim{}, errMetaMessengerSubscriptionFence
 	}
+	now := time.Now().UTC()
 	switch operation.State {
-	case metaMessengerSubscriptionSubscribePending,
-		metaMessengerSubscriptionSubscribeFailed,
-		metaMessengerSubscriptionUnsubscribePending,
-		metaMessengerSubscriptionUnsubscribeFailed:
+	case metaMessengerSubscriptionSubscribePending, metaMessengerSubscriptionUnsubscribePending:
+		if now.Before(operation.ExpiresAt) {
+			return metaMessengerReconciliationClaim{}, errMetaMessengerSubscriptionBusy
+		}
+	case metaMessengerSubscriptionSubscribeFailed:
+		operation.State = metaMessengerSubscriptionSubscribePending
+	case metaMessengerSubscriptionUnsubscribeFailed:
+		operation.State = metaMessengerSubscriptionUnsubscribePending
 	default:
 		return metaMessengerReconciliationClaim{}, errMetaMessengerSubscriptionFence
 	}
-	now := time.Now().UTC()
+	if (operation.State == metaMessengerSubscriptionSubscribePending && operation.DesiredState != metaMessengerSubscriptionDesiredSubscribed) ||
+		(operation.State == metaMessengerSubscriptionUnsubscribePending && operation.DesiredState != metaMessengerSubscriptionDesiredUnsubscribed) {
+		return metaMessengerReconciliationClaim{}, errMetaMessengerSubscriptionFence
+	}
 	oauth := currentMetaRegistryCredential(account.Credentials, models.ChannelCredentialKindOAuth, now)
 	webhook := currentMetaRegistryCredential(account.Credentials, models.ChannelCredentialKindWebhook, now)
 	if oauth == nil || webhook == nil || oauth.ID != operation.OAuthCredentialID ||
@@ -1471,6 +1630,24 @@ func (a *App) loadMetaMessengerReconciliationClaim(
 	if err != nil {
 		return metaMessengerReconciliationClaim{}, err
 	}
+	operation.ExpiresAt = now.Add(metaMessengerSubscriptionOperationLease)
+	metadata := cloneJSONB(account.Metadata)
+	metadata[metaMessengerSubscriptionOperationStateKey] = operation.State
+	metadata[metaMessengerSubscriptionOperationExpiresKey] = operation.ExpiresAt.Format(time.RFC3339Nano)
+	metadata[metaMessengerSubscriptionFencedOperationIDKey] = operation.ID.String()
+	metadata[metaMessengerSubscriptionFencedOperationEndKey] = operation.ExpiresAt.Format(time.RFC3339Nano)
+	metadata[metaMessengerSubscriptionFencedAckKey] = false
+	delete(metadata, metaMessengerSubscriptionFencedAckAtKey)
+	result := a.DB.Model(&models.ChannelAccount{}).
+		Where("id = ? AND organization_id = ?", account.ID, organizationID).
+		Updates(map[string]any{"metadata": metadata, "updated_at": now})
+	if result.Error != nil {
+		return metaMessengerReconciliationClaim{}, result.Error
+	}
+	if result.RowsAffected != 1 {
+		return metaMessengerReconciliationClaim{}, errMetaMessengerSubscriptionFence
+	}
+	account.Metadata = metadata
 	return metaMessengerReconciliationClaim{Account: account, Operation: operation, PageToken: pageToken}, nil
 }
 
@@ -1561,18 +1738,25 @@ func (a *App) ReconcileMetaMessengerSubscription(r *fastglue.Request) error {
 	if allowed, err := a.requireMetaMessengerRateLimit(r, orgID, userID, "reconcile", 8, time.Minute); !allowed {
 		return err
 	}
+	// Start the provider budget before reserving the attempt so a delayed
+	// commit cannot push provider work beyond the renewed lease.
+	ctx, cancel := context.WithTimeout(requestContext(r), metaMessengerProviderOperationLimit)
+	defer cancel()
 	var claim metaMessengerReconciliationClaim
-	err = database.WithTenantReadCommitted(a.rootApp().DB, orgID, func(tx *gorm.DB) error {
+	err = database.WithTenantReadCommitted(a.rootApp().DB.WithContext(ctx), orgID, func(tx *gorm.DB) error {
 		var loadErr error
 		claim, loadErr = a.rootApp().scopedApp(tx, orgID).
-			loadMetaMessengerReconciliationClaim(orgID, accountID)
+			claimMetaMessengerReconciliation(orgID, accountID)
 		return loadErr
 	})
+	if errors.Is(err, errMetaMessengerSubscriptionBusy) {
+		return r.SendErrorEnvelope(fasthttp.StatusConflict,
+			"A Messenger subscription change is still in progress. Check connections again in two minutes.",
+			nil, "messenger_subscription_in_progress")
+	}
 	if err != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusConflict, "Messenger subscription reconciliation is not available", nil, "")
 	}
-	ctx, cancel := context.WithTimeout(requestContext(r), metaMessengerProviderOperationLimit)
-	defer cancel()
 	switch claim.Operation.DesiredState {
 	case metaMessengerSubscriptionDesiredSubscribed:
 		err = a.subscribeMetaMessengerPage(ctx, claim.Account.ExternalAccountID, claim.PageToken)
@@ -1833,6 +2017,9 @@ func (a *App) DisconnectMetaMessenger(r *fastglue.Request) error {
 	if claim.AlreadyDisconnected {
 		return r.SendEnvelope(map[string]any{"disconnected": true, "account_id": claim.Account.ID})
 	}
+	// A slow preflight must not extend a DELETE into the next recovery attempt.
+	ctx, cancel := context.WithTimeout(requestContext(r), metaMessengerProviderOperationLimit)
+	defer cancel()
 	if err := a.preflightMetaMessengerSubscriptionOperation(
 		orgID,
 		claim.Account.ID,
@@ -1842,8 +2029,6 @@ func (a *App) DisconnectMetaMessenger(r *fastglue.Request) error {
 	); err != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusConflict, "The disconnect was superseded; reload the account before retrying", nil, "")
 	}
-	ctx, cancel := context.WithTimeout(requestContext(r), metaMessengerProviderOperationLimit)
-	defer cancel()
 	if err := a.unsubscribeMetaMessengerPage(ctx, claim.Account.ExternalAccountID, claim.PageToken); err != nil {
 		_ = a.WithCommittedTenantApp(orgID, func(scoped *App) error {
 			return scoped.recordMetaMessengerSubscriptionOperationFailure(
@@ -1874,6 +2059,12 @@ func (a *App) DisconnectMetaMessenger(r *fastglue.Request) error {
 func (a *App) requireMetaMessengerRateLimit(
 	r *fastglue.Request, orgID, userID uuid.UUID, action string, max int64, window time.Duration,
 ) (bool, error) {
+	return a.requireMetaMessengerRateLimitContext(requestContext(r), r, orgID, userID, action, max, window)
+}
+
+func (a *App) requireMetaMessengerRateLimitContext(
+	ctx context.Context, r *fastglue.Request, orgID, userID uuid.UUID, action string, max int64, window time.Duration,
+) (bool, error) {
 	if a == nil || a.Redis == nil {
 		return false, r.SendErrorEnvelope(fasthttp.StatusServiceUnavailable, "Messenger lifecycle protection is unavailable", nil, "")
 	}
@@ -1883,8 +2074,11 @@ local n = redis.call("INCR", KEYS[1])
 if n == 1 then redis.call("PEXPIRE", KEYS[1], ARGV[1]) end
 return n
 `)
-	count, err := script.Run(requestContext(r), a.Redis, []string{key}, window.Milliseconds()).Int64()
+	count, err := script.Run(ctx, a.Redis, []string{key}, window.Milliseconds()).Int64()
 	if err != nil {
+		if (action == "start" || action == "reconnect") && errors.Is(err, context.DeadlineExceeded) {
+			return false, sendMetaMessengerStartTimeout(r)
+		}
 		return false, r.SendErrorEnvelope(fasthttp.StatusServiceUnavailable, "Messenger lifecycle protection is unavailable", nil, "")
 	}
 	if count > max {

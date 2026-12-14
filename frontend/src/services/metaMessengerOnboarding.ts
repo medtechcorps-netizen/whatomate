@@ -1,12 +1,14 @@
+import { i18n } from "@/i18n";
 import { api } from "@/services/api";
 import { unwrapItemResponse } from "@/lib/api-utils";
-import type { AxiosResponse } from "axios";
+import { isAxiosError, type AxiosResponse } from "axios";
 
 export interface MetaMessengerStart {
   provider: "meta";
   channel: "messenger";
   mode: "facebook_login_for_business";
   nonce: string;
+  support_reference?: string;
   expires_at: string;
   public_config: {
     app_id: string;
@@ -30,6 +32,8 @@ export interface MetaMessengerPage {
 
 export interface MetaMessengerSelection {
   session_id: string;
+  // From this login’s start response only, never from the callback.
+  support_reference?: string;
   expires_at: string;
   workspace: { organization_id: string; organization_name: string };
   pages: MetaMessengerPage[];
@@ -229,6 +233,91 @@ async function unwrap<T>(request: Promise<AxiosResponse>): Promise<T> {
   return unwrapItemResponse<T>(response);
 }
 
+export function validMessengerSupportReference(
+  value: unknown,
+): string | undefined {
+  return typeof value === "string" &&
+    value.length === 15 &&
+    /^MR-[0-9a-f]{12}$/.test(value)
+    ? value
+    : undefined;
+}
+
+export function messengerSupportDetail(
+  detail: string,
+  reference?: string,
+): string {
+  if (typeof detail !== "string") return "";
+  const valid = validMessengerSupportReference(reference);
+  if (!valid) return detail;
+  const label = i18n.global.t("accounts.messengerPagePicker.supportReference", {
+    reference: valid,
+  });
+  return detail + " " + label;
+}
+
+// Only before Page selection. A timed-out subscription may already have
+// changed the connection and needs the Inbox reconciliation path instead.
+async function unwrapAuthorization<T>(
+  request: Promise<AxiosResponse>,
+  phase: "start" | "callback" = "start",
+  reference?: string,
+): Promise<T> {
+  try {
+    return unwrapItemResponse<T>(await request);
+  } catch (error) {
+    if (!isAxiosError<{ status?: string; message?: string; error_type?: string }>(error)) {
+      throw error;
+    }
+    const { response, code } = error;
+    const lookupError =
+      phase === "callback" && response?.status === 502
+        ? response.data?.error_type
+        : undefined;
+    if (
+      (phase === "start" &&
+        response?.status === 503 &&
+        response.data?.status === "error" &&
+        response.data.error_type === "messenger_start_timeout") ||
+      (phase === "callback" &&
+        (response?.status === 400 ||
+          response?.status === 502 ||
+          response?.status === 503) &&
+        response.data?.error_type === "messenger_authorization_timeout") ||
+      lookupError === "messenger_page_lookup_timeout" ||
+      response?.status === 504 ||
+      (!response && (code === "ECONNABORTED" || code === "ETIMEDOUT"))
+    ) {
+      throw new MetaMessengerAuthorizationFailedError(
+        messengerSupportDetail(
+          i18n.global.t("accounts.messengerPagePicker.setupTimeout"),
+          reference,
+        ),
+      );
+    }
+    if (lookupError === "messenger_portfolio_access_denied") {
+      throw new MetaMessengerAuthorizationFailedError(
+        messengerSupportDetail(
+          i18n.global.t("accounts.messengerPagePicker.portfolioAccessDenied"),
+          reference,
+        ),
+      );
+    }
+    if (
+      response?.status === 502 &&
+      response.data?.message === "Meta Page ownership could not be verified"
+    ) {
+      throw new MetaMessengerAuthorizationFailedError(
+        messengerSupportDetail(
+          i18n.global.t("accounts.messengerPagePicker.ownershipCheckFailed"),
+          reference,
+        ),
+      );
+    }
+    throw error;
+  }
+}
+
 function organizationHeaders(organizationId: string) {
   const value = organizationId.trim();
   if (!value) throw new MetaMessengerOrganizationChangedError();
@@ -270,17 +359,17 @@ function waitForFacebookAuthorization(
     };
     const onAbort = () =>
       finish(() => reject(new MetaMessengerAuthorizationCancelledError()));
-    const timeout = window.setTimeout(
-      () =>
-        finish(() =>
-          reject(
-            new MetaMessengerAuthorizationFailedError(
-              "Facebook authorization timed out before Meta returned a result. Retry, complete the Meta steps, and click Finish before closing either window.",
-            ),
+    // A suspended tab may deliver the login result before its overdue timer.
+    const deadline = Date.now() + facebookAuthorizationTimeout;
+    const expire = () =>
+      finish(() =>
+        reject(
+          new MetaMessengerAuthorizationFailedError(
+            "Facebook authorization timed out before Meta returned a result. Retry, complete the Meta steps, and click Finish before closing either window.",
           ),
         ),
-      facebookAuthorizationTimeout,
-    );
+      );
+    const timeout = window.setTimeout(expire, facebookAuthorizationTimeout);
     if (signal?.aborted) {
       onAbort();
       return;
@@ -289,6 +378,10 @@ function waitForFacebookAuthorization(
     fb.login(
       (response) => {
         if (settled || signal?.aborted) return;
+        if (Date.now() >= deadline) {
+          expire();
+          return;
+        }
         const safeResponse =
           response && typeof response === "object" ? response : {};
         const value =
@@ -325,6 +418,7 @@ async function authorize(
   signal?: AbortSignal,
 ): Promise<MetaMessengerSelection> {
   requireCurrentOrganization(organizationId, isCurrent, signal);
+  const reference = validMessengerSupportReference(start.support_reference);
   const fb = await loadFacebookSDK(
     start.public_config.app_id,
     start.public_config.graph_api_version,
@@ -332,7 +426,7 @@ async function authorize(
   requireCurrentOrganization(organizationId, isCurrent, signal);
   const code = await waitForFacebookAuthorization(fb, start, signal);
   requireCurrentOrganization(organizationId, isCurrent, signal);
-  const selection = await unwrap<MetaMessengerSelection>(
+  const selection = await unwrapAuthorization<MetaMessengerSelection>(
     api.post(
       "/integrations/meta/messenger/onboarding/callback",
       {
@@ -341,12 +435,18 @@ async function authorize(
       },
       providerRequestConfig(organizationId, signal),
     ),
+    "callback",
+    reference,
   );
   requireCurrentOrganization(organizationId, isCurrent, signal);
   if (selection.workspace.organization_id !== organizationId) {
     throw new MetaMessengerOrganizationChangedError();
   }
-  return selection;
+  // An intermediary may replace the callback response, including its reference.
+  const result = { ...selection };
+  if (reference) result.support_reference = reference;
+  else delete result.support_reference;
+  return result;
 }
 
 export const metaMessengerOnboarding = {
@@ -367,7 +467,7 @@ export const metaMessengerOnboarding = {
     signal?: AbortSignal,
   ): Promise<MetaMessengerSelection> {
     requireCurrentOrganization(organizationId, isCurrent, signal);
-    const start = await unwrap<MetaMessengerStart>(
+    const start = await unwrapAuthorization<MetaMessengerStart>(
       api.post(
         "/integrations/meta/messenger/onboarding/start",
         {},
@@ -383,7 +483,7 @@ export const metaMessengerOnboarding = {
     signal?: AbortSignal,
   ): Promise<MetaMessengerSelection> {
     requireCurrentOrganization(organizationId, isCurrent, signal);
-    const start = await unwrap<MetaMessengerStart>(
+    const start = await unwrapAuthorization<MetaMessengerStart>(
       api.post(
         `/channel-accounts/${encodeURIComponent(accountId)}/meta-messenger/reconnect`,
         {},

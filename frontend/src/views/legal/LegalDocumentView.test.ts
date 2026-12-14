@@ -2,8 +2,11 @@
 
 import { mount } from '@vue/test-utils'
 import { createMemoryHistory, createRouter } from 'vue-router'
-import { describe, expect, it } from 'vitest'
+import { describe, expect, it, vi } from 'vitest'
 import LegalDocumentView from './LegalDocumentView.vue'
+
+// Keep the real logo component. Its public URL has no filesystem drive on Windows.
+vi.mock('/brand/rereply-mark.png', () => ({ default: '/brand/rereply-mark.png' }))
 
 describe.each(['/', '/console/'])('legal section navigation at %s', basePath => {
   it.each(['privacy', 'terms', 'data-deletion'] as const)('keeps %s anchors on the current document', async documentKey => {
