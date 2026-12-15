@@ -1,9 +1,8 @@
 """Closed new-relation source templates; no Git, SQL or runtime authority.
 
 Only a complete new global/direct-tenant creation bundle is explained. The
-statement hash covers CREATE TABLE and tenant ENABLE/FORCE, not an executable
-migration. Fixed policy-template intent and every policy/ACL row are separately
-bound. All other changed catalog refs remain residual.
+statement hash covers the bounded relation DDL. The source contract separately
+binds policy-template intent and every policy/ACL row. Other refs remain residual.
 """
 from dataclasses import dataclass
 import json
@@ -24,6 +23,23 @@ MAX_TENANT_SOURCE = 512 << 10
 MAX_TOTAL = 8 << 20
 MAX_PROFILES = 64
 POLICY_TEMPLATE = "direct-tenant-v5-pg17-v1"
+WRITE_GUARD_TEMPLATE = "platform-compliance-write-guard-v7-pg17"
+_WRITE_GUARD = "rereply_platform_compliance_write_guard"
+# Full v7 and frozen reader function rows, original write-guard attachments,
+# and core/v1 table, tenant column, policy, privilege and inventory facts.
+# Both known shapes are independently pinned; a transition between them is
+# never authorized here.
+_GUARD_FUNCTIONS = frozenset((
+    "rereply_assert_platform_compliance_scan_authority", "rereply_create_platform_compliance_organization",
+    "rereply_platform_compliance_classification_guard", "rereply_platform_compliance_creation_audit",
+    "rereply_platform_compliance_guard_contract", "rereply_platform_compliance_identity_registry_guard",
+    _WRITE_GUARD, "rereply_rls_routing_version", "rereply_tenant_policy_additive_fingerprint_v1",
+    "rereply_tenant_policy_fingerprint",
+))
+_GUARD_BASELINES = frozenset((
+    "f87252293b9d739209e2a956cb5ded5e7007f1e490b239c42d0464f00755b99a",
+    "2badf4af6fd4959f4745455ac0dc5ec0295bc9d0a271de210a7834153d1de3ba",
+))
 RUNTIME_PREDICATE = "(organization_id = (NULLIF(current_setting('app.current_organization_id'::text, true), ''::text))::uuid)"
 _SHA = re.compile(r"[0-9a-f]{40}\Z")
 _NAME = re.compile(r"[a-z_][a-z0-9_]{0,61}\Z")
@@ -54,6 +70,7 @@ class RelationOperation:
     schema: str
     relation: str
     columns: tuple[RelationColumn, ...]
+    write_guard_template: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -291,9 +308,14 @@ def _budget(declaration, before_catalog, after_catalog, before_globals, after_gl
 
 
 def _operation(value):
-    wire._fields(value, ("format_version", "id", "kind", "mode", "schema", "relation", "columns", "policy_template"))
-    _need(type(value["format_version"]) is int and value["format_version"] == 1
-          and type(value["id"]) is str and _ID.fullmatch(value["id"]) is not None
+    fields = ("format_version", "id", "kind", "mode", "schema", "relation", "columns", "policy_template")
+    _need(type(value) is dict and type(value.get("format_version")) is int and value["format_version"] in (1, 2))
+    guarded = value["format_version"] == 2
+    wire._fields(value, fields + (("write_guard_template",) if guarded else ()))
+    if guarded:
+        _need(value["mode"] == "direct-tenant" and type(value["write_guard_template"]) is str
+              and value["write_guard_template"] == WRITE_GUARD_TEMPLATE)
+    _need(type(value["id"]) is str and _ID.fullmatch(value["id"]) is not None
           and type(value["kind"]) is str and value["kind"] == "create_ordinary_relation"
           and type(value["schema"]) is str and value["schema"] == "public"
           and type(value["relation"]) is str and _NAME.fullmatch(value["relation"]) is not None
@@ -310,7 +332,7 @@ def _operation(value):
         _need(type(col["name"]) is str and col["name"] == name and type(col["type"]) is str
               and col["type"] == typ and col["nullable"] is True and col["default"] is None)
         columns.append(RelationColumn(name, typ, True, None))
-    return RelationOperation(value["id"], value["mode"], "public", value["relation"], tuple(columns))
+    return RelationOperation(value["id"], value["mode"], "public", value["relation"], tuple(columns), value.get("write_guard_template"))
 
 
 def _operation_value(op):
@@ -318,17 +340,61 @@ def _operation_value(op):
     value = {"format_version": 1, "id": op.id, "kind": "create_ordinary_relation", "mode": op.mode,
              "schema": op.schema, "relation": op.relation, "policy_template": POLICY_TEMPLATE if op.mode == "direct-tenant" else None,
              "columns": [{"name": c.name, "type": c.type, "nullable": c.nullable, "default": c.default} for c in op.columns]}
+    if op.write_guard_template is not None:
+        value.update(format_version=2, write_guard_template=op.write_guard_template)
     _need(_operation(value) == op)
     return value
 
 
+def _write_guard_definition(table):
+    # This is the canonical pg_get_triggerdef spelling for the supported name.
+    return (f"CREATE TRIGGER {_WRITE_GUARD} BEFORE INSERT OR UPDATE OF organization_id ON public.{table} "
+            f"FOR EACH ROW EXECUTE FUNCTION public.{_WRITE_GUARD}()")
+
+
+def _write_guard_ref(table):
+    return catalog.ObjectRef("triggers", table + "." + _WRITE_GUARD, table)
+
+
+def _write_guard_attrs(table):
+    return {"definition_sha256": wire._digest(_write_guard_definition(table).encode("ascii")),
+            "enabled": "O", "function_sha256": wire._digest(("public." + _WRITE_GUARD + "()").encode("ascii")),
+            "internal": "false"}
+
+
+def _guard_dependency_digest(facts, inventory):
+    later = {name for _, members in inventory.profiles for name in members}
+    direct = set(inventory.direct) - later
+    protected = direct | set(dict(inventory.related))
+    relations = protected | {"organizations", "privacy_requests"}
+    lookup_columns = {"organizations.id", "organizations.settings", "privacy_requests.id", "privacy_requests.organization_id"}
+    rows = []
+    for ref, attrs in sorted(facts.items()):
+        if ((ref.kind == "functions" and ref.identity.partition("(")[0] in _GUARD_FUNCTIONS)
+                or (ref.kind == "policies" and ref.parent in protected)
+                or (ref.kind == "relations" and ref.identity in relations)
+                or (ref.kind == "columns" and (ref.identity in lookup_columns or (
+                    ref.parent in protected and ref.identity == ref.parent + ".organization_id")))
+                or (ref.kind == "triggers" and ref.parent not in later and ref == _write_guard_ref(ref.parent))):
+            rows.append([ref.kind, ref.identity, ref.parent, attrs])
+    frozen = [sorted(direct), sorted(inventory.related), sorted(inventory.exemptions), list(inventory.v1)]
+    return wire._digest(wire._json_bytes([frozen, rows]))
+
+
+def _require_guard_dependencies(left, right, old, new):
+    before = _guard_dependency_digest(left, old)
+    _need(before in _GUARD_BASELINES and before == _guard_dependency_digest(right, new))
+
+
 def render_statement(operation):
-    """CREATE TABLE + ENABLE/FORCE only; policies are not executable role SQL."""
+    """Canonical relation statements. Role/policy rows remain separately bound."""
     _operation_value(operation)
     target = '"public"."' + operation.relation + '"'
     raw = 'CREATE TABLE ' + target + ' (' + ', '.join('"' + c.name + '" ' + c.type for c in operation.columns) + ');\n'
     if operation.mode == "direct-tenant":
         raw += 'ALTER TABLE ' + target + ' ENABLE ROW LEVEL SECURITY;\nALTER TABLE ' + target + ' FORCE ROW LEVEL SECURITY;\n'
+    if operation.write_guard_template is not None:
+        raw += _write_guard_definition(operation.relation) + ";\n"
     return raw.encode("ascii")
 
 
@@ -416,6 +482,8 @@ def _bundle(facts, op, row_raw, array_raw):
         _validate_direct_protection(facts, table=name)
         for policy, migration in (("rereply_migration_access", True), ("rereply_tenant_isolation", False)):
             expected[catalog.ObjectRef("policies", name + "." + policy, name)] = _policy_attrs(migration)
+    if op.write_guard_template is not None:
+        expected[_write_guard_ref(name)] = _write_guard_attrs(name)
     _need(all(facts.get(ref) == attrs for ref, attrs in expected.items()))
     # No unmatched children, even a structurally valid extra index/constraint.
     _need({ref for ref in facts if ref.parent == name} == {ref for ref in expected if ref.parent == name})
@@ -434,6 +502,8 @@ def _classify(declaration, before_catalog, after_catalog, before_globals, after_
     name = op.relation
     _need(not any(_class_name(ref, attrs) in (name, "_" + name) or ref.kind == "types" and ref.identity in (name, "_" + name) for ref, attrs in left.items()))
     _need(not any(_class_name(ref, attrs) == "_" + name for ref, attrs in right.items()))
+    if op.write_guard_template is not None:
+        _require_guard_dependencies(left, right, old_tenant, new_tenant)
     explained = _bundle(right, op, value["row_definition_json"], value["array_definition_json"])
     _need(not explained.intersection(left))
     if op.mode == "global":

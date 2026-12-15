@@ -224,6 +224,21 @@ def _core_rows(left, right):
         _need(ref in left and left[ref] == right.get(ref))
 
 
+def _retained_write_guards(old, new, left, right):
+    # A guard cannot be added to an existing profile table as if it were the
+    # creation bundle, or disappear/change during a later first-parent step.
+    guarded = False
+    for _, members in old.profiles:
+        for name in members:
+            ref = relation._write_guard_ref(name)
+            before, after = left.get(ref), right.get(ref)
+            if before is not None or after is not None:
+                _need(before == after == relation._write_guard_attrs(name))
+                guarded = True
+    if guarded:
+        relation._require_guard_dependencies(left, right, old, new)
+
+
 def _classify(declaration, relation_declaration, raws, base_sha, head_sha):
     _budget(declaration, relation_declaration, raws)
     _need(type(base_sha) is str and nullable._SHA.fullmatch(base_sha)
@@ -249,6 +264,7 @@ def _classify(declaration, relation_declaration, raws, base_sha, head_sha):
               == tuple(map(wire._digest, raws)))
     introduced, changes = _inventory_transition(old, new)
     _core_rows(left, right)
+    _retained_write_guards(old, new, left, right)
     prior, _ = _identities(old, left, old_globals)
     profiles, descriptions = _identities(new, right, new_globals)
     _need(profiles and profiles[:len(prior)] == prior
@@ -303,6 +319,7 @@ def validate_retained_pair(before_catalog, after_catalog, before_globals, after_
         new_globals = _globals(after_globals, right)
         _inventory_transition(old, new)
         _core_rows(left, right)
+        _retained_write_guards(old, new, left, right)
         prior, _ = _identities(old, left, old_globals)
         current, _ = _identities(new, right, new_globals)
         _need(current[:len(prior)] == prior)
