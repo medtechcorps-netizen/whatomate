@@ -104,7 +104,10 @@ class SeedTests(unittest.TestCase):
         self.op = seed.Installation(self.directory, self.surface, self.runner)
         self.window = {"opens": int(time.time()) - 60, "stop_collection": int(time.time()) + 300, "custody": str(self.directory),
                        "id": "11111111-0000-4000-8000-000000000001"}
-        self.reservation = SimpleNamespace(hold=lambda key, phase: contextlib.nullcontext(self.window))
+        self.reservation = SimpleNamespace(
+            hold=lambda key, phase: contextlib.nullcontext(self.window),
+            recheck_install=lambda window, before, intent=None: self.assertEqual(window, self.window),
+        )
 
     def client(self, write=False):
         return seed.SeedClient(self.world.target, "synthetic-fixture-not-a-credential",
@@ -113,6 +116,156 @@ class SeedTests(unittest.TestCase):
     def begin(self):
         self.op.prepare(self.client())
         self.op.change("install", self.client(True), self.reservation)
+
+    def _history_ids(self, count):
+        return ["22222222-2222-4222-8222-%012d" % i for i in range(count, 0, -1)]
+
+    def _history_responses(self, ids):
+        pages = []
+        for start in range(0, len(ids), 45):
+            rows = [{"id": item} for item in ids[start:start+45]]
+            page = {"deployments": rows, "meta": {"total": len(ids)}}
+            if start + 45 < len(ids):
+                link = seed.common.API_ORIGIN + f"/v2/apps/{APP}/deployments?page={len(pages)+2}&per_page=45"
+                page["links"] = {"pages": {"next": link}}
+            pages.append(page)
+        return pages
+
+    def _read_history_responses(self, pages, requests, body_bytes=None):
+        def transport(request, timeout):
+            index = len(requests)
+            self.assertEqual(request.get_method(), "GET")
+            path = seed.common.API_ORIGIN + f"/v2/apps/{APP}/deployments?page={index+1}&per_page=45"
+            self.assertEqual(request.full_url, path)
+            requests.append(path)
+            self.assertLess(index, len(pages))
+            response = Response(path, pages[index])
+            if body_bytes is not None:
+                response.raw += b" " * (body_bytes-len(response.raw))
+                self.assertEqual(len(response.raw), body_bytes)
+            return response
+
+        with mock.patch.object(self.provider, "open", side_effect=transport):
+            return self.client().history()
+
+    def test_history_two_requests_keep_all_saved_ids(self):
+        ids = self._history_ids(84)
+        requests = []
+        current = self._read_history_responses(self._history_responses(ids), requests)
+        self.assertEqual(len(requests), 2)
+        self.assertEqual(current, sorted(ids))
+        self.assertEqual(self.provider.sent, [])
+
+    def test_history_allowlist_is_fixed_to_23_pages_of_45(self):
+        client = self.client()
+        base = f"/v2/apps/{APP}/deployments?"
+        with mock.patch.object(self.provider, "open", side_effect=AssertionError("invalid URL reached transport")) as opener:
+            for query in ("page=0&per_page=45", "page=24&per_page=45", "page=1&per_page=10",
+                          "page=1&per_page=22", "page=1&per_page=30", "page=1&per_page=46",
+                          "page=1&per_page=44", "page=1&per_page=45&phase=ACTIVE",
+                          "per_page=45&page=1", "page=01&per_page=45", "page=1&per_page=45&page=2"):
+                with self.assertRaises(seed.common.ReleaseError):
+                    client._get(base+query, "staging-deployment-history")
+            opener.assert_not_called()
+        self.assertEqual(client._url(base+"page=23&per_page=45"), seed.common.API_ORIGIN+base+"page=23&per_page=45")
+
+    def test_history_boundaries_include_exact_full_last_and_1000(self):
+        for size in (1, 29, 30, 31, 44, 45, 46, 60, 84, 85, 86, 89, 90, 91, 989, 990, 991, 998, 999, 1000):
+            with self.subTest(count=size):
+                ids, requests = self._history_ids(size), []
+                self.assertEqual(self._read_history_responses(self._history_responses(ids), requests), sorted(ids))
+                self.assertEqual(len(requests), (size+44)//45)
+
+    def test_history_saved_digest_independent_of_prior_page_sizes_and_order(self):
+        ids = self._history_ids(84)
+        current = self._read_history_responses(self._history_responses(ids[22:] + ids[:22]), [])
+        for width, count in ((10, 9), (22, 4), (30, 3)):
+            pages = [ids[i:i+width] for i in range(0, len(ids), width)]
+            self.assertEqual(len(pages), count)
+            previous = sorted(value for page in pages for value in page)
+            self.assertEqual(current, previous)
+            self.assertEqual(seed.common.sha256_value(current), seed.common.sha256_value(previous))
+        changed = self._read_history_responses(self._history_responses(ids[:-1]+[REMOVE]), [])
+        self.assertEqual(len(changed), len(current))
+        self.assertNotEqual(seed.common.sha256_value(current), seed.common.sha256_value(changed))
+
+    def test_history_rejects_invalid_or_changing_totals(self):
+        for value in (0, -1, True, "46", 1001, None):
+            pages, requests = self._history_responses(self._history_ids(46)), []
+            pages[0]["meta"]["total"] = value
+            with self.assertRaisesRegex(seed.setup.Refused, "deployment-history-incomplete"):
+                self._read_history_responses(pages, requests)
+            self.assertEqual(len(requests), 1)
+        pages = self._history_responses(self._history_ids(46))
+        pages[1]["meta"]["total"] = 47
+        with self.assertRaisesRegex(seed.setup.Refused, "deployment-history-incomplete"):
+            self._read_history_responses(pages, [])
+
+    def test_history_rejects_short_long_and_incomplete_pages(self):
+        for mode in ("short", "long", "absent", "empty", "extra", "wrong-shape"):
+            with self.subTest(mode=mode):
+                pages = self._history_responses(self._history_ids(46))
+                if mode == "short":
+                    pages[0]["deployments"].pop()
+                elif mode == "long":
+                    pages[0]["deployments"] += pages[1]["deployments"]
+                elif mode == "absent":
+                    pages[0].pop("links")
+                elif mode == "empty":
+                    pages[1]["deployments"] = []
+                elif mode == "extra":
+                    pages[1]["links"] = {"pages": {"next": seed.common.API_ORIGIN+self.client().history_path(3)}}
+                else:
+                    pages[1]["deployments"] = {}
+                with self.assertRaisesRegex(seed.setup.Refused, "deployment-history-(pagination|incomplete)"):
+                    self._read_history_responses(pages, [])
+
+    def test_history_rejects_wrong_next_link_before_another_get(self):
+        for mode in ("repeated", "skip", "other-origin", "another-width", "filter"):
+            pages, requests = self._history_responses(self._history_ids(46)), []
+            next_link = pages[0]["links"]["pages"]["next"]
+            pages[0]["links"]["pages"]["next"] = {
+                "repeated": next_link.replace("page=2", "page=1"),
+                "skip": next_link.replace("page=2", "page=3"),
+                "other-origin": next_link.replace(seed.common.API_ORIGIN, "https://foreign.invalid"),
+                "another-width": next_link.replace("per_page=45", "per_page=30"),
+                "filter": next_link+"&phase=ACTIVE",
+            }[mode]
+            with self.assertRaisesRegex(seed.setup.Refused, "deployment-history-pagination"):
+                self._read_history_responses(pages, requests)
+            self.assertEqual(len(requests), 1)
+
+    def test_history_rejects_duplicate_and_noncanonical_ids(self):
+        ids = self._history_ids(46)
+        for value in (ids[0], ids[29], ids[44], "00000000-0000-0000-0000-000000000000",
+                      "ABCDEFAB-2222-4222-8222-222222222222", 17, None):
+            pages = self._history_responses(ids)
+            pages[1]["deployments"][0]["id"] = value
+            with self.assertRaisesRegex(seed.setup.Refused, "deployment-history-duplicate"):
+                self._read_history_responses(pages, [])
+
+    def test_history_rejects_hidden_1001st_on_last_allowed_page(self):
+        pages = self._history_responses(self._history_ids(1001))
+        self.assertEqual(len(pages), 23)
+        for page in pages:
+            page["meta"]["total"] = 1000
+        requests = []
+        with self.assertRaisesRegex(seed.setup.Refused, "deployment-history-incomplete"):
+            self._read_history_responses(pages, requests)
+        self.assertEqual(len(requests), 23)
+
+    def test_history_duplicate_across_first_and_last_pages(self):
+        pages = self._history_responses(self._history_ids(1000))
+        pages[-1]["deployments"][-1] = pages[0]["deployments"][0]
+        with self.assertRaisesRegex(seed.setup.Refused, "deployment-history-duplicate"):
+            self._read_history_responses(pages, [])
+
+    def test_history_retains_provider_body_limit(self):
+        pages = self._history_responses([OLD_ID])
+        limit = 4 * 1024 * 1024
+        self.assertEqual(self._read_history_responses(pages, [], limit), [OLD_ID])
+        with self.assertRaisesRegex(seed.common.ReleaseError, "provider-invalid:size"):
+            self._read_history_responses(pages, [], limit+1)
 
     def test_full_signed_shape_and_inverse(self):
         self.begin()
@@ -199,6 +352,143 @@ class SeedTests(unittest.TestCase):
         with self.assertRaisesRegex(seed.setup.Refused, "baseline-changed"):
             self.op.change("install", self.client(True), self.reservation)
         self.assertEqual(self.provider.sent, [])
+
+    def http_refusal(self, phase, status, request_id, *, matching=False, collision=False):
+        from urllib.error import HTTPError
+        self.op.prepare(self.client())
+        if phase == "remove":
+            self.op.change("install", self.client(True), self.reservation)
+            self.op.result(self.client(), close=True)
+        provider_open = self.provider.open
+        attempted = []
+
+        def answer(request, timeout):
+            if request.get_method() == "PUT":
+                attempted.append(True)
+                if matching:
+                    # Simulate an independently visible, otherwise identical deployment.
+                    provider_open(request, timeout)
+                if collision:
+                    self.op.publish("install-http", {"prior": "kept"})
+                raise HTTPError("https://example.invalid/redacted", status, "sensitive-message",
+                                {"x-request-id": request_id}, io.BytesIO(b"sensitive-body"))
+            return provider_open(request, timeout)
+
+        with mock.patch.object(self.provider, "open", side_effect=answer):
+            with self.assertRaises(seed.common.ReleaseError) as caught:
+                self.op.change(phase, self.client(True), self.reservation)
+            with self.assertRaises((OSError, seed.setup.Refused)):
+                self.op.change(phase, self.client(True), self.reservation)
+        self.assertEqual(attempted, [True])
+        self.assertTrue(self.op.path(phase + "-intent").is_file())
+        for suffix in ("-ack", "-unsent", "-readback"):
+            self.assertFalse(self.op.path(phase + suffix).exists())
+        self.assertFalse(self.op.path("cleanup").exists())
+        self.assertFalse(self.op.path("install-unsent").exists())
+        return caught.exception
+
+    def check_rejected_deployment(self, phase):
+        error = self.http_refusal(phase, 403, INSTALL, matching=True)
+        self.assertEqual(error.reason, "provider-rejected")
+        self.assertEqual(self.world.active, INSTALL if phase == "install" else REMOVE)
+        before = {name: self.op.path(phase + name).read_bytes() for name in ("-intent", "-http")}
+        for _ in range(2):
+            restarted = seed.Installation(self.directory, self.surface, self.runner)
+            with self.assertRaisesRegex(seed.setup.Refused, "provider-rejection-on-record"):
+                restarted.reconcile(phase, self.client(), self.reservation)
+            self.assertEqual(restarted.saved(phase + "-incident")["status"], "cleanup-pending-owner-reconciliation")
+            for name, data in before.items():
+                self.assertEqual(restarted.path(phase + name).read_bytes(), data)
+            for name in (phase + "-ack", phase + "-readback", "cleanup"):
+                self.assertFalse(restarted.path(name).exists())
+            self.assertEqual(restarted.result_exists(), phase == "remove")
+        self.assertEqual(len(self.provider.sent), 1 if phase == "install" else 2)
+
+    def test_rejected_install_cannot_claim_matching_deployment(self):
+        self.check_rejected_deployment("install")
+
+    def test_rejected_remove_cannot_claim_matching_deployment(self):
+        self.check_rejected_deployment("remove")
+
+    def test_uncertain_install_can_recover_matching_deployment(self):
+        error = self.http_refusal("install", 503, INSTALL, matching=True)
+        self.assertIsInstance(error, seed.common.AmbiguousMutation)
+        self.assertFalse(self.op.path("install-http").exists())
+        restarted = seed.Installation(self.directory, self.surface, self.runner)
+        self.assertEqual(restarted.reconcile("install", self.client(), self.reservation)["to"], INSTALL)
+        self.assertEqual(restarted.saved("install-readback")["ack"], restarted.saved("install-ack"))
+        self.assertEqual(len(self.provider.sent), 1)
+
+    def test_cancellation_preserves_marker_when_expiry_and_rejection_conflict(self):
+        _, private, owner = self.reserve_then_expire_before_send()
+        before = private.read_bytes()
+        self.op.publish("install-http", {"intent_sha256": seed.common.sha256_value(self.op.saved("install-intent")),
+                                         "status": 403})
+        with self.assertRaisesRegex(seed.setup.Refused, "provider-rejection-on-record"):
+            owner.execute("cancel-before-install", self.client())
+        self.assertEqual(private.read_bytes(), before)
+        self.assertFalse(self.op.path("cleanup").exists())
+        self.assertEqual(self.provider.sent, [])
+
+    def test_orphan_rejection_cannot_cancel_unused_reservation(self):
+        self.next_window()
+        current = self.reopen("reserve")
+        before = self.private.read_bytes()
+        current.publish("remove-http", {})
+        with self.assertRaisesRegex(seed.setup.Refused, "provider-rejection-on-record"):
+            self.reopen("cancel-before-install")
+        self.assertEqual(self.private.read_bytes(), before)
+        self.assertFalse(current.path("cleanup").exists())
+        self.assertEqual(self.provider.sent, [])
+
+    def test_orphan_rejection_cannot_start_installation(self):
+        self.next_window()
+        current = self.reopen("reserve")
+        current.publish("install-http", {})
+        with self.assertRaisesRegex(seed.setup.Refused, "provider-rejection-on-record"):
+            self.reopen("install")
+        self.assertFalse(current.path("install-intent").exists())
+        self.assertEqual(self.provider.sent, [])
+
+    def test_late_rejection_cannot_clear_owner_marker(self):
+        _, private, owner = self.reserve_then_expire_before_send()
+        before = private.read_bytes()
+        with mock.patch.object(owner, "finish", side_effect=InterruptedError):
+            with self.assertRaises(InterruptedError):
+                owner.execute("cancel-before-install", self.client())
+        self.assertTrue(self.op.path("cleanup").is_file())
+        self.runner.release_idle.side_effect = lambda: self.op.publish("install-http", {})
+        with self.assertRaisesRegex(seed.setup.Refused, "provider-rejection-on-record"):
+            owner.finish()
+        self.assertEqual(private.read_bytes(), before)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_refused_install_retains_only_bounded_provider_evidence(self):
+        error = self.http_refusal("install", 422, INSTALL)
+        self.assertEqual(error.reason, "provider-rejected")
+        evidence = self.op.saved("install-http")
+        self.assertEqual(evidence, {"intent_sha256": seed.common.sha256_value(self.op.saved("install-intent")),
+                                    "status": 422, "request_id": INSTALL})
+        with self.assertRaises(seed.setup.Refused):
+            self.op.no_submission_history(self.op.baseline(), self.window)
+        with self.assertRaisesRegex(seed.setup.Refused, "no-unique-new-deployment"):
+            self.op.reconcile("install", self.client(), self.reservation)
+        self.assertTrue(self.op.path("install-incident").exists())
+
+    def test_refused_removal_discards_malformed_request_id(self):
+        self.http_refusal("remove", 403, "sensitive-message")
+        self.assertEqual(self.op.saved("remove-http"),
+                         {"intent_sha256": seed.common.sha256_value(self.op.saved("remove-intent")), "status": 403})
+
+    def test_uncertain_provider_failures_are_not_rejections(self):
+        error = self.http_refusal("install", 503, INSTALL)
+        self.assertIsInstance(error, seed.common.AmbiguousMutation)
+        self.assertFalse(self.op.path("install-http").exists())
+
+    def test_refusal_evidence_cannot_replace_intent_or_authorize_retry(self):
+        error = self.http_refusal("install", 400, INSTALL, collision=True)
+        self.assertEqual(error.reason, "provider-rejected")
+        self.assertEqual(self.op.saved("install-http"), {"prior": "kept"})
 
     def test_timeout_consumes_persistent_intent_and_read_only_reconciliation(self):
         self.op.prepare(self.client())
@@ -794,3 +1084,1180 @@ class SeedTests(unittest.TestCase):
         with mock.patch.object(self.runner, "git", return_value="f"*40), self.assertRaisesRegex(seed.setup.Refused, "registered-operator-changed"):
             owner.execute("cancel-before-install", self.client())
         self.assertFalse(self.op.path("cleanup").exists())
+
+    # These cases reopen the registered window from disk for every command.
+    def next_window(self, *, close=True):
+        state, self.private, previous = self.reserve_then_expire_before_send()
+        self.original_state = state
+        self.first_id = previous.window_id
+        if close:
+            previous.execute("cancel-before-install", self.client())
+        self.next_deadline = self.window["stop_collection"] + 7200
+        self.enterContext(mock.patch.object(time, "time", return_value=self.next_deadline - 3600))
+        self.new_id = "11111111-0000-4000-8000-000000000002"
+        self.third_id = "11111111-0000-4000-8000-000000000003"
+        self.saved_first = {f: f.read_bytes() for f in self.directory.iterdir() if f != self.private}
+        decode = seed.setup.object_json
+        pins = (self.runner.root / "release/deployment/ship-target-staging.json").read_bytes()
+        self.enterContext(mock.patch.object(seed.setup, "object_json",
+                          side_effect=lambda raw: self.world.pins if raw == pins else decode(raw)))
+
+    def reopen(self, command, *, identity=None, deadline=None):
+        op = seed.Installation(self.directory, self.surface, self.runner)
+        owner = seed.seed_job_owner.OwnerWindow(op, self.private, identity or self.new_id, True)
+        owner.execute(command, self.client(command in ("install", "remove")),
+                      deadline or (self.next_deadline if command == "reserve" else None))
+        return owner.op
+
+    def test_next_window_runs_full_cycle_on_fresh_instances(self):
+        self.next_window()
+        second = self.reopen("reserve")
+        self.assertEqual(self.reopen("reserve").saved("owner"), second.saved("owner"))
+        self.assertNotEqual(second.prefix, self.op.prefix)
+        self.assertEqual(second.baseline(), self.op.baseline())
+        def report():
+            return seed.owner_report(self.runner, self.private, self.new_id)
+        self.assertEqual(report(), {"result": "not-started", "cleanup": "no-update-issued"})
+        self.reopen("install")
+        self.assertEqual(self.provider.sent[0]["jobs"][-1]["envs"][-1]["value"], self.new_id)
+        self.assertEqual(report(), {"result": "pending", "cleanup": "pending"})
+        self.reopen("close-observation")
+        self.reopen("remove")
+        self.reopen("finish")
+        self.assertEqual(report(), {"result": "indeterminate", "cleanup": "original-spec-and-health-verified"})
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve", identity=self.third_id)
+        self.assertEqual(self.saved_first, {p: p.read_bytes() for p in self.saved_first})
+        self.assertEqual(len(self.provider.sent), 2)
+
+    def test_next_window_closed_unused_can_be_followed_by_third(self):
+        self.next_window()
+        second = self.reopen("reserve")
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve", identity=self.third_id)
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve", deadline=self.next_deadline + 5)
+        self.reopen("cancel-before-install")
+        self.assertEqual(self.reopen("cancel-before-install").prefix, second.prefix)
+        third = self.reopen("reserve", identity=self.third_id, deadline=self.next_deadline + 100)
+        self.assertEqual(len({third.prefix, second.prefix, self.op.prefix}), 3)
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("install", identity=self.first_id)
+        self.reopen("cancel-before-install", identity=self.third_id)
+        for identity in (self.first_id, self.new_id, self.third_id):
+            self.assertEqual(seed.owner_report(self.runner, self.private, identity),
+                             {"result": "not-started", "cleanup": "no-submission-original-and-health-verified"})
+        self.assertEqual(self.saved_first, {p: p.read_bytes() for p in self.saved_first})
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_refuses_unknown_and_unclosed_submissions(self):
+        self.next_window(close=False)
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve")
+        self.reopen("cancel-before-install", identity=self.first_id)
+        self.op.path("install-unsent").unlink()
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve")
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_refuses_earlier_conflicts_and_drift(self):
+        self.next_window()
+        for name in ("install-ack", "install-readback", "install-incident", "remove-intent", "remove-readback",
+                     "remove-ack", "remove-incident", "result.sqlite", "result.sqlite-journal"):
+            path = self.op.path(name) if "." not in name else self.directory / (self.op.prefix + name)
+            with self.subTest(name=name):
+                path.write_bytes(b"{}")
+                with self.assertRaises(seed.setup.Refused):
+                    self.reopen("reserve")
+                path.unlink()
+        for name, key in (("owner", "state_sha256"), ("owner", "baseline_sha256"), ("cleanup", "deployment_sha256"),
+                          ("install-unsent", "intent_sha256")):
+            path = self.op.path(name)
+            original = path.read_bytes()
+            with self.subTest(record=name, field=key):
+                path.write_bytes(seed.encoded(dict(json.loads(original), **{key: "0" * 64})))
+                with self.assertRaises(seed.setup.Refused):
+                    self.reopen("reserve")
+                path.write_bytes(original)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_requires_stable_history_across_health(self):
+        self.next_window()
+        self.runner.health.side_effect = lambda _: self.world.deployments.update({INSTALL: {}})
+        with self.assertRaisesRegex(seed.setup.Refused, "history"):
+            self.reopen("reserve")
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_cancellation_after_registration_interruption(self):
+        self.next_window()
+        with mock.patch.object(seed.setup, "save_private", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.reopen("reserve")
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        with mock.patch.object(time, "time", return_value=self.next_deadline + 1):
+            with self.assertRaises(seed.setup.Refused):
+                self.reopen("reserve")
+            with self.assertRaises(seed.setup.Refused):
+                self.reopen("reserve", identity=self.third_id, deadline=self.next_deadline + 100)
+            self.reopen("cancel-before-install")
+        self.assertEqual(self.saved_first, {p: p.read_bytes() for p in self.saved_first})
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_binds_prior_cancelled_files_after_restart(self):
+        self.next_window()
+        self.reopen("reserve")
+        self.op.path("install-incident").write_bytes(b"{}")
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("install")
+        with self.assertRaises(seed.setup.Refused):
+            seed.owner_report(self.runner, self.private, self.new_id)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_requires_original_operator_ancestry(self):
+        self.next_window()
+        allowed = False
+        def git(*args):
+            if args[0] == "merge-base":
+                self.assertEqual(args, ("merge-base", "--is-ancestor", "a" * 40, "b" * 40))
+                if not allowed:
+                    raise seed.setup.Refused("unrelated-operator")
+                return ""
+            return "" if args[0] == "status" else "b" * 40
+        self.runner.git.side_effect = git
+        with self.assertRaisesRegex(seed.setup.Refused, "unrelated-operator"):
+            self.reopen("reserve")
+        allowed = True
+        second = self.reopen("reserve")
+        self.assertEqual(second.saved("owner")["operator_sha"], "b" * 40)
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("cancel-before-install", identity=self.first_id)
+        self.reopen("cancel-before-install")
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_blocks_install_if_history_changed_after_reservation(self):
+        self.next_window()
+        current = self.reopen("reserve")
+        self.world.deployments[REMOVE] = {}
+        for command in ("reserve", "install"):
+            with self.subTest(command=command), self.assertRaisesRegex(seed.setup.Refused, "history"):
+                self.reopen(command)
+        self.assertFalse(current.path("install-intent").exists())
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_changed_metadata_cannot_poison_new_baseline(self):
+        self.next_window()
+        observed = self.op.baseline()
+        with mock.patch.object(self.surface, "read", return_value=dict(observed, updated="2029-01-05T00:00:00Z")):
+            with self.assertRaisesRegex(seed.setup.Refused, "baseline"):
+                self.reopen("reserve")
+        self.assertEqual(set(self.directory.iterdir()), set(self.saved_first) | {self.private})
+        self.reopen("reserve")
+        self.reopen("cancel-before-install")
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_rechecks_parent_after_health(self):
+        self.next_window()
+        self.runner.health.side_effect = lambda _: self.op.path("remove-incident").write_bytes(b"{}")
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve")
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_no_predecessor_intent_still_checks_history(self):
+        self.next_window()
+        self.reopen("reserve")
+        self.reopen("cancel-before-install")
+        third = self.reopen("reserve", identity=self.third_id)
+        self.world.deployments[REMOVE] = {}
+        with self.assertRaisesRegex(seed.setup.Refused, "history"):
+            self.reopen("install", identity=self.third_id)
+        self.assertFalse(third.path("install-intent").exists())
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_no_new_slot_while_old_marker_remains(self):
+        self.next_window(close=False)
+        with mock.patch.object(seed.setup, "save_private", side_effect=InterruptedError), self.assertRaises(InterruptedError):
+            self.reopen("cancel-before-install", identity=self.first_id)
+        self.assertTrue(self.op.path("cleanup").is_file())
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve")
+        self.reopen("cancel-before-install", identity=self.first_id)
+        self.reopen("reserve")
+        self.reopen("cancel-before-install")
+        self.assertEqual(self.provider.sent, [])
+
+    def next_window_cli(self):
+        self.next_window()
+        path = self.directory / "target.json"
+        path.write_bytes(seed.encoded(self.world.target))
+        config = self.directory / "doctl.yaml"
+        config.write_text("context: rereply-staging\nauth-contexts:\n  rereply-staging: fixture-credential-only-xxxxxxxx\n")
+        self.runner.ci = mock.Mock()
+        self.enterContext(mock.patch.object(seed.reset, "Runner", return_value=self.runner))
+        self.enterContext(mock.patch.object(seed.setup, "Runner", return_value=self.runner))
+        self.enterContext(mock.patch.object(seed, "verify_subject", return_value=self.images))
+        self.enterContext(mock.patch.dict(seed.os.environ, {}, clear=True))
+        client = seed.SeedClient
+        self.enterContext(mock.patch.object(seed, "SeedClient", side_effect=lambda *a, **kw: client(*a, **kw, opener=self.provider)))
+        output = self.enterContext(contextlib.redirect_stdout(io.StringIO()))
+        errors = self.enterContext(contextlib.redirect_stderr(io.StringIO()))
+        local = ["--private-file", str(self.private), "--window-id", self.new_id]
+        args = [*local, "--config", str(config), "--target", str(path), "--confirm-maintenance-window"]
+        return output, errors, local, args
+
+    def rejected_cli(self, phase, status):
+        output, errors, local, args = self.next_window_cli()
+        self.assertEqual(seed.main(["reserve", *args, "--stop-collection", str(self.next_deadline)]), 0)
+        if phase == "remove":
+            self.assertEqual(seed.main(["install", *args]), 0)
+            self.assertEqual(seed.main(["close-observation", *args]), 0)
+        attempts = []
+        send = self.provider.open
+
+        def answer(request, timeout):
+            if request.get_method() == "PUT":
+                attempts.append(True)
+                raise seed.urllib.error.HTTPError("https://example.invalid/private", status, "private",
+                    {"x-request-id": INSTALL if phase == "install" else "private"}, io.BytesIO(b"private"))
+            return send(request, timeout)
+
+        with mock.patch.object(self.provider, "open", side_effect=answer):
+            self.assertEqual(seed.main([phase, *args]), 1)
+        self.assertEqual(attempts, [True])
+        current = self.op.reopen(self.private, self.new_id)
+        self.assertFalse(current.path("install-unsent").exists())
+        self.assertFalse(current.path("cleanup").exists())
+        before = {p: p.read_bytes() for p in self.directory.iterdir()}
+        with mock.patch.object(seed, "SeedClient", side_effect=AssertionError("Unexpected provider call")):
+            self.assertEqual(seed.main(["report", *local]), 0)
+        self.assertEqual(before, {p: p.read_bytes() for p in self.directory.iterdir()})
+        return current, errors.getvalue().splitlines(), json.loads(output.getvalue().splitlines()[-1])
+
+    def test_denial_install_reports_only_phase_and_status(self):
+        current, errors, report = self.rejected_cli("install", 403)
+        self.assertEqual(current.saved("install-http")["request_id"], INSTALL)
+        self.assertEqual(errors, ["staging seed install rejected (HTTP 403). Keep the reservation. Do not retry the update."])
+        self.assertEqual(report, {"cleanup": "pending", "result": "pending",
+                                  "provider_rejection": {"phase": "install", "status": 403}})
+
+    def test_denial_remove_preserves_collection_and_pending_cleanup(self):
+        current, errors, report = self.rejected_cli("remove", 403)
+        self.assertNotIn("request_id", current.saved("remove-http"))
+        self.assertEqual(errors, ["staging seed remove rejected (HTTP 403). Keep the reservation. Do not retry the update."])
+        self.assertEqual(report, {"cleanup": "pending", "result": "indeterminate",
+                                  "provider_rejection": {"phase": "remove", "status": 403}})
+
+    def test_denial_uncertain_put_has_no_status(self):
+        current, errors, report = self.rejected_cli("install", 503)
+        self.assertFalse(current.path("install-http").exists())
+        self.assertEqual(errors, ["staging seed phase refused; retain existing custody for reconciliation"])
+        self.assertEqual(report, {"cleanup": "pending", "result": "pending"})
+
+    def test_denial_report_refuses_contradictory_or_malformed_evidence(self):
+        self.check_held_submission(422, successor=True)
+        current = self.op.reopen(self.private, self.new_id)
+        valid = current.saved("install-http")
+        for change in ({"status": 503}, {"status": "403"}, {"request_id": "private"},
+                       {"extra": "private"}, {"intent_sha256": "0" * 64}):
+            with self.subTest(change=change):
+                current.path("install-http").write_bytes(seed.encoded({**valid, **change}))
+                with self.assertRaises(seed.setup.Refused):
+                    seed.owner_report(self.runner, self.private, self.new_id)
+        current.path("install-http").write_bytes(seed.encoded(valid))
+        current.path("install-readback").write_bytes(seed.encoded({}))
+        with self.assertRaises(seed.setup.Refused):
+            seed.owner_report(self.runner, self.private, self.new_id)
+
+    def test_next_window_cli_routes_successor_and_report_independently(self):
+        output, _, local, args = self.next_window_cli()
+        self.assertEqual(seed.main(["reserve", *args, "--stop-collection", str(self.next_deadline)]), 0)
+        self.assertEqual(seed.main(["cancel-before-install", *args]), 0)
+        with mock.patch.object(seed, "SeedClient", side_effect=AssertionError("Unexpected live read")):
+            self.assertEqual(seed.main(["report", *local]), 0)
+        self.assertEqual(json.loads(output.getvalue().splitlines()[-1]),
+                         {"result": "not-started", "cleanup": "no-submission-original-and-health-verified"})
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_preflight_expiry_before_or_after_owner_write(self):
+        self.next_window()
+        ticks = [self.next_deadline - 30]
+        release_idle = self.runner.release_idle
+        def expire():
+            ticks[0] = self.next_deadline
+        with mock.patch.object(time, "time", side_effect=lambda: ticks[0]):
+            with mock.patch.object(self.runner, "release_idle") as idle:
+                def count_calls():
+                    if idle.call_count == 2:
+                        expire()
+                idle.side_effect = count_calls
+                with self.assertRaisesRegex(seed.setup.Refused, "future-deadline-required"):
+                    self.reopen("reserve")
+            self.assertIs(self.runner.release_idle, release_idle)
+            self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+            ticks[0] -= 10
+            publish = seed.Installation.publish
+            def publish_then_expire(op, key, value):
+                publish(op, key, value)
+                if key == "owner":
+                    expire()
+            with mock.patch.object(seed.Installation, "publish", publish_then_expire):
+                with self.assertRaisesRegex(seed.setup.Refused, "future-deadline-required"):
+                    self.reopen("reserve")
+            self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+            self.reopen("cancel-before-install")
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_rejects_non_contiguous_records(self):
+        self.next_window()
+        (self.directory / (self.op.prefix + "3-owner.json")).write_bytes(b"{}")
+        with self.assertRaisesRegex(seed.setup.Refused, "window-record-gap"):
+            self.reopen("reserve")
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_successor_history_survives_two_unused_reservations(self):
+        self.runner.release_idle = mock.Mock()
+        self.runner.git = mock.Mock(return_value="a" * 40)
+        self.private = self.directory / "canonical.json"
+        self.private.write_bytes(seed.encoded(setup_state()))
+        self.new_id = self.window["id"]
+        self.next_deadline = self.window["stop_collection"]
+        for i in (1, 2):
+            self.new_id = f"11111111-0000-4000-8000-{i:012d}"
+            self.reopen("reserve")
+            self.reopen("cancel-before-install")
+        self.world.deployments[REMOVE] = {}
+        with self.assertRaisesRegex(seed.setup.Refused, "history"):
+            self.reopen("reserve", identity="11111111-0000-4000-8000-000000000003")
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_ambiguous_reply_can_never_start_a_new_installation(self):
+        self.next_window()
+        second = self.reopen("reserve")
+        self.provider.fail_response = True
+        with self.assertRaises(seed.common.AmbiguousMutation):
+            self.reopen("install")
+        self.world.active = OLD_ID
+        self.world.spec = self.base
+        self.world.deployments.pop(INSTALL)
+        for command in ("recover-install", "cancel-before-install"):
+            with self.assertRaises(seed.setup.Refused):
+                self.reopen(command)
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve", identity=self.third_id)
+        self.assertTrue(second.path("install-incident").is_file())
+        self.assertFalse(second.path("cleanup").exists())
+        self.assertFalse(second.path("install-unsent").exists())
+        self.assertEqual(len(self.provider.sent), 1)
+
+    def test_next_window_saved_baseline_must_match_registration_on_restart(self):
+        self.next_window()
+        current = self.reopen("reserve")
+        altered = dict(current.baseline(), updated="2029-01-05T00:00:00Z")
+        current.path("baseline").write_bytes(seed.encoded(dict(current.saved("baseline"), original=altered)))
+        with mock.patch.object(self.surface, "read", return_value=altered):
+            with self.assertRaisesRegex(seed.setup.Refused, "baseline"):
+                self.reopen("install")
+        self.assertFalse(current.path("install-intent").exists())
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_check_cancellation_history_before_and_after_health(self):
+        self.next_window()
+        current = self.reopen("reserve")
+        self.world.deployments[REMOVE] = {}
+        self.runner.health.reset_mock()
+        with self.assertRaisesRegex(seed.setup.Refused, "history"):
+            self.reopen("cancel-before-install")
+        self.runner.health.assert_not_called()
+        self.world.deployments.pop(REMOVE)
+        self.runner.health.side_effect = lambda _: self.world.deployments.update({REMOVE: {}})
+        with self.assertRaisesRegex(seed.setup.Refused, "history"):
+            self.reopen("cancel-before-install")
+        self.assertFalse(current.path("cleanup").exists())
+        self.assertEqual(json.loads(self.private.read_bytes())["pending_operation"], "seed:" + self.new_id)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_next_window_installation_history_must_match_registered_history(self):
+        self.next_window()
+        current = self.reopen("reserve")
+        self.reopen("install")
+        intent = current.saved("install-intent")
+        intent["history"] = sorted(intent["history"] + [REMOVE])
+        current.path("install-intent").write_bytes(seed.encoded(intent))
+        with self.assertRaisesRegex(seed.setup.Refused, "history"):
+            seed.owner_report(self.runner, self.private, self.new_id)
+        self.assertEqual(len(self.provider.sent), 1)
+
+    def test_next_window_lost_installation_reply_recovers_on_fresh_instance(self):
+        self.next_window()
+        self.reopen("reserve")
+        self.provider.fail_response = True
+        with self.assertRaises(seed.common.AmbiguousMutation):
+            self.reopen("install")
+        self.provider.fail_response = False
+        instant = dt.datetime.fromtimestamp(time.time(), dt.timezone.utc)
+        self.world.deployments[INSTALL]["created_at"] = instant.isoformat(timespec="seconds").replace("+00:00", "Z")
+        self.reopen("recover-install")
+        self.assertEqual(len(self.provider.sent), 1)
+        self.reopen("close-observation")
+        self.reopen("remove")
+        self.reopen("finish")
+        self.assertEqual(len(self.provider.sent), 2)
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        self.assertEqual(seed.owner_report(self.runner, self.private, self.new_id),
+                         {"result": "indeterminate", "cleanup": "original-spec-and-health-verified"})
+
+    def test_union_seed_cancellation_preserves_pending_restore_marker(self):
+        self.next_window(close=False)
+        state = json.loads(self.private.read_bytes())
+        self.assertEqual(state["pending_operation"], "seed:" + self.first_id)
+        state["pending_operation"] = "restore-switch:" + "a" * 64
+        self.private.write_bytes(seed.encoded(state))
+        snapshot = {p: p.read_bytes() for p in self.directory.iterdir()}
+        with self.assertRaisesRegex(seed.setup.Refused, "owner-marker-lost"):
+            self.reopen("cancel-before-install", identity=self.first_id)
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve")
+        self.assertEqual({p: p.read_bytes() for p in self.directory.iterdir()}, snapshot)
+        self.assertFalse(self.op.path("cleanup").exists())
+        self.assertEqual(self.provider.sent, [])
+
+    def check_held_submission(self, status, *, successor):
+        from urllib.error import HTTPError
+
+        if successor:
+            self.next_window()
+            current = self.reopen("reserve")
+            saved = self.saved_first
+        else:
+            self.private = self.directory / "canonical.json"
+            self.private.write_bytes(seed.encoded(setup_state()))
+            self.runner.release_idle = mock.Mock()
+            self.runner.git = mock.Mock(side_effect=lambda *args: "" if args[0] == "status" else "a" * 40)
+            self.next_deadline = self.window["stop_collection"]
+            self.new_id = self.window["id"]
+            self.third_id = "11111111-0000-4000-8000-000000000002"
+            current = self.reopen("reserve")
+            saved = {}
+        state = self.private.read_bytes()
+        self.assertEqual(json.loads(state)["pending_operation"], "seed:" + self.new_id)
+        before = copy.deepcopy(self.world.deployments)
+        attempted = []
+        send = self.provider.open
+
+        def answer(request, timeout):
+            if request.get_method() == "PUT":
+                attempted.append(True)
+                if status is None:
+                    raise TimeoutError()
+                raise HTTPError("https://example.invalid/", status, "omitted",
+                                {"x-request-id": INSTALL}, io.BytesIO(b"omitted"))
+            return send(request, timeout)
+
+        with mock.patch.object(self.provider, "open", side_effect=answer):
+            with self.assertRaises(seed.common.ReleaseError) as caught:
+                self.reopen("install")
+            intent = current.path("install-intent").read_bytes()
+            if status == 422:
+                self.assertEqual(caught.exception.reason, "provider-rejected")
+                self.assertEqual(current.saved("install-http"), {
+                    "status": 422, "request_id": INSTALL,
+                    "intent_sha256": seed.common.sha256_value(current.saved("install-intent")),
+                })
+            else:
+                self.assertIsInstance(caught.exception, seed.common.AmbiguousMutation)
+                self.assertFalse(current.path("install-http").exists())
+            # Reopen on disk each time. An unchanged deployment list and original app
+            # cannot prove the update was never submitted, even when the window ends.
+            for action in ("cancel-before-install", "install", "recover-install", "cancel-before-install"):
+                with self.assertRaises((seed.setup.Refused, FileExistsError)):
+                    self.reopen(action)
+            self.assertTrue(current.path("install-incident").is_file())
+            with mock.patch.object(time, "time", return_value=self.next_deadline + 1):
+                with self.assertRaises(seed.setup.Refused):
+                    self.reopen("cancel-before-install")
+                with self.assertRaises(seed.setup.Refused):
+                    self.reopen("reserve", identity=self.third_id, deadline=self.next_deadline + 7200)
+        self.assertEqual(attempted, [True])
+        self.assertEqual(self.world.active, OLD_ID)
+        self.assertEqual(self.world.deployments, before)
+        self.assertEqual(self.private.read_bytes(), state)
+        self.assertEqual(current.path("install-intent").read_bytes(), intent)
+        self.assertEqual(saved, {p: p.read_bytes() for p in saved})
+        for record in ("install-ack", "install-unsent", "install-readback", "remove-intent", "cleanup"):
+            self.assertFalse(current.path(record).exists(), record)
+
+    def test_union_first_window_timeout_without_new_deployment_stays_held(self):
+        self.check_held_submission(None, successor=False)
+
+    def test_union_successor_422(self):
+        self.check_held_submission(422, successor=True)
+
+    def test_union_successor_503(self):
+        self.check_held_submission(503, successor=True)
+
+    # These are synthetic reader fixtures. The separate owner resolver is never
+    # imported or invoked. An attempted installation has no provider side effect.
+    def rejected_first_attempt(self):
+        self.private = self.directory / "canonical.json"
+        self.original_state = setup_state()
+        self.private.write_bytes(seed.encoded(self.original_state))
+        self.first_id = self.window["id"]
+        self.new_id = "11111111-0000-4000-8000-000000000002"
+        self.third_id = "11111111-0000-4000-8000-000000000003"
+        self.original_operator = "02a7894d97f52d722910a017cd646e5d3a67fcf6"
+        self.head = self.original_operator
+        self.ancestry = True
+        self.runner.release_idle = mock.Mock()
+
+        def git(*args):
+            if args[0] == "merge-base":
+                self.assertEqual(args, ("merge-base", "--is-ancestor", self.original_operator, self.head))
+                if not self.ancestry:
+                    raise seed.setup.Refused("unrelated-operator")
+                return ""
+            return "" if args[0] == "status" else self.head
+
+        self.runner.git = mock.Mock(side_effect=git)
+        self.clock = self.enterContext(mock.patch.object(time, "time", return_value=self.window["opens"] - 100000))
+        self.held_until = self.clock.return_value + 4000
+        self.next_deadline = self.held_until + 100000
+        self.ids = ["22222222-2222-4222-8222-%012d" % i for i in range(1, 84)]
+        self.world.deployments.update({key: {} for key in self.ids})
+        self.requests = []
+        original = self.provider.open
+
+        def transport(request, timeout):
+            url = request.full_url
+            parts = urlsplit(url)
+            if request.get_method() == "PUT":
+                self.requests.append("PUT")
+                if len(self.requests) == 1:
+                    # The original operator saved no usable response.
+                    raise TimeoutError()
+            if parts.path == "/v2/apps/" + APP + "/deployments":
+                page = int(parts.query.split("&")[0].split("=")[1])
+                self.assertEqual(parts.query, "page=%d&per_page=45" % page)
+                end = page * 45
+                ids = list(self.world.deployments)
+                data = {"deployments": [{"id": k} for k in ids[end-45:end]], "meta": {"total": len(ids)}}
+                if end < len(ids):
+                    data["links"] = {"pages": {"next": url.split("?")[0] + "?page=%d&per_page=45" % (page+1)}}
+                return Response(url, data)
+            return original(request, timeout)
+
+        self.enterContext(mock.patch.object(self.provider, "open", side_effect=transport))
+        self.reopen("reserve", identity=self.first_id, deadline=self.held_until)
+        self.clock.return_value += 1200
+        with self.assertRaises(seed.common.AmbiguousMutation):
+            self.reopen("install", identity=self.first_id)
+        with self.assertRaisesRegex(seed.setup.Refused, "no-unique-new-deployment"):
+            self.reopen("recover-install", identity=self.first_id)
+        self.assertEqual(self.requests, ["PUT"])
+        self.assertEqual(self.provider.sent, [])
+        self.leaves = ("owner", "baseline", "install-intent", "install-incident")
+        self.original_bytes = {self.op.path(k): self.op.path(k).read_bytes() for k in self.leaves}
+        self.assertEqual(set(self.directory.iterdir()), set(self.original_bytes) | {self.private})
+        self.assertEqual(self.op.saved("install-intent")["history"], sorted([OLD_ID] + self.ids))
+        self.clock.return_value = self.held_until + 96000
+        self.head = "b" * 40
+        decode = seed.setup.object_json
+        pins = (self.runner.root / "release/deployment/ship-target-staging.json").read_bytes()
+        self.enterContext(mock.patch.object(seed.setup, "object_json",
+                          side_effect=lambda raw: self.world.pins if raw == pins else decode(raw)))
+
+    def rejection_digests(self, names):
+        return {key+".json": hashlib.sha256(self.op.path(key).read_bytes()).hexdigest() for key in names}
+
+    def synthetic_rejection(self):
+        """In-memory producer of disposable, case-free paired records and a sealed review."""
+        self.rejected_first_attempt()
+        record = self.op.saved("owner")
+        baseline = self.op.saved("baseline")["original"]
+        intent = self.op.saved("install-intent")
+        originals = self.rejection_digests(self.leaves)
+        dig = seed.common.sha256_value
+        history = dig(intent["history"])
+        subject = dict(operator=record["operator_sha"], window_sha256=dig(record["window"]),
+                       intent_sha256=dig(intent), issued=intent["issued"], history_sha256=history,
+                       history_count=len(intent["history"]), original_sha256=originals,
+                       state_sha256=record["state_sha256"], baseline_sha256=record["baseline_sha256"],
+                       target_sha256=dig(self.surface.target), **self.op.key)
+        board = dig("synthetic control")
+        self.world.updated = "2026-10-07T12:00:05Z"
+        projected = dict(baseline, updated=self.world.updated)
+        event = dict(case="test-only", case_sha256=dig("test-only"), decision_sha256=dig("fixture"),
+                     original_board_sha256=dig("original"), incident_sha256=dig("incident"),
+                     subject_sha256=dig(subject), app_sha256=self.op.key["app_sha256"],
+                     superseded_deployment_sha256=seed.common.sha256_text(self.ids[0]),
+                     prior_reader_sha256=dig("old reader"), cleanup_utc="2026-10-07T12:00:00Z",
+                     updated_utc=self.world.updated, original_utc=baseline["updated"], issued=intent["issued"],
+                     support_attribution="synthetic", support_excludes_later_queue=False)
+        coverage = dict(from_utc="2026-10-07T11:00:01Z", through="independent-readback-under-continuing-exclusion",
+                        reviewed=["original-rejection", "later-event", "direct-clients-and-console", "access-changes",
+                                  "setup-and-canaries", "exported-inputs", "automation", "dispatch-approval-rerun",
+                                  "provider-rollouts-and-queues", "database-bindings"],
+                        unresolved=[], conflicting_write=False, outstanding_operation=False,
+                        event_assessment="accept-only-the-observed-timestamp-difference",
+                        scope="exclusive-local-recovery-only")
+        reports = {k: dig(["fixture", k]) for k in
+                   ("subject_check", "deployment_check", "signed_observation", "portal_summary")}
+        note = dict(event=event, coverage=coverage, reports=reports, board_sha256=board,
+                    active_sha256=self.prior_id, original_literal=baseline["updated"],
+                    observed_literal=self.world.updated, observed_surface_sha256=dig(projected))
+        cleanup = dict(note, review_evidence_sha256=seed.common.sha256_bytes(seed.common.canonical_file_bytes(note)))
+        del cleanup["board_sha256"]
+        review = dict(case_sha256=event["case_sha256"], decision_sha256=event["decision_sha256"],
+                      subject=subject, authority="exclusive-local-recovery", board_sha256=board, cleanup=cleanup)
+        first = dict(schema=1, result="provider-rejected", review_sha256=dig(review),
+                     resolver_sha256=dig("fixture resolver"), original_sha256=originals,
+                     history_sha256=history, state_sha256=record["state_sha256"], baseline_sha256=record["baseline_sha256"])
+        self.op.publish("install-rejection", first)
+        self.private.write_bytes(seed.encoded(self.original_state))
+        last = dict(schema=1, result="provider-rejection-verified", rejection_sha256=dig(first),
+                    state_sha256=record["state_sha256"], deployment_sha256=self.prior_id)
+        self.op.publish("rejection-closed", last)
+        self.six = self.leaves + ("install-rejection", "rejection-closed")
+        self.assertEqual(self.original_bytes, {p: p.read_bytes() for p in self.original_bytes})
+        self.before = {self.op.path(k): self.op.path(k).read_bytes() for k in self.six}
+        self.digest = dig(self.rejection_digests(self.six))
+        readback = dict(commitment=self.digest, review_sha256=dig(review), resolver_sha256=first["resolver_sha256"],
+                        subject_sha256=dig(subject), history_sha256=history, state_sha256=record["state_sha256"],
+                        baseline_sha256=record["baseline_sha256"],
+                        next_baseline_sha256=dig(dict(self.op.key, original=projected)))
+        self.document = dict(schema=1, nonce=dig("disposable nonce"), commitment=self.digest, event=event,
+                             transfer=dict(board_sha256=board, observed_literal=self.world.updated,
+                                           readback_sha256=dig(readback)),
+                             reports=reports, coverage=coverage, history_count=len(intent["history"]),
+                             disabled_resolver_sha256=dig("disabled fixture resolver"))
+        self.review_path = self.directory / "reviewed-closure.json"
+        self.pin = self.enterContext(mock.patch.object(seed, "reviewed_rejection_pin"))
+        self.seal_fixture()
+
+    def seal_fixture(self, *, raw=None):
+        self.document["commitment"] = seed.common.sha256_value(self.rejection_digests(self.six))
+        if raw is None:
+            raw = seed.common.canonical_file_bytes(self.document)
+        self.review_path.write_bytes(raw)
+        self.pin.return_value = hashlib.sha256(b"ReReply/staging/seed/first-rejection/v1\x00" + raw).hexdigest()
+
+    def confirm_private_review_snapshot(self, target):
+        self.synthetic_rejection()
+        successor = self.reopen("reserve")
+        send = seed.SeedClient.send_once
+        touched = []
+
+        def at_transport(client, spec, deadline, **kwargs):
+            # Exercise the final boundary using a replacement of the same bytes
+            # after the authenticated reads have completed.
+            original = seed.Installation.check_install_slot
+
+            def check(op, source, registration, before, intent):
+                result = original(op, source, registration, before, intent)
+                path = {
+                    "review": self.review_path,
+                    "initial": self.op.path("baseline"),
+                    "successor": successor.path("baseline"),
+                    "intent": successor.path("install-intent"),
+                    "state": self.private,
+                }[target]
+                copy_path = path.with_name("next-review.json")
+                copy_path.write_bytes(path.read_bytes())
+                copy_path.replace(path)
+                touched.append(target)
+                return result
+
+            with mock.patch.object(seed.Installation, "check_install_slot", check):
+                return send(client, spec, deadline, **kwargs)
+
+        with mock.patch.object(seed.SeedClient, "send_once", at_transport):
+            with self.assertRaisesRegex(seed.setup.Refused, "^installation-file-drift$"):
+                self.reopen("install")
+        self.assertEqual(touched, [target])
+        self.assertTrue(successor.path("install-intent").exists())
+        self.assertEqual(self.provider.sent, [])
+        self.assertFalse(successor.path("install-ack").exists())
+
+    def test_private_review_final_install_snapshot_review(self):
+        self.confirm_private_review_snapshot("review")
+
+    def test_private_review_final_install_snapshot_initial(self):
+        self.confirm_private_review_snapshot("initial")
+
+    def test_private_review_final_install_snapshot_successor(self):
+        self.confirm_private_review_snapshot("successor")
+
+    def test_private_review_final_install_snapshot_intent(self):
+        self.confirm_private_review_snapshot("intent")
+
+    def test_private_review_final_install_snapshot_state(self):
+        self.confirm_private_review_snapshot("state")
+
+    def test_private_review_all_first_files_lost(self):
+        self.synthetic_rejection()
+        for path in self.before:
+            path.unlink()
+        self.rejection_refused()
+        with self.assertRaisesRegex(seed.setup.Refused, "reviewed-prepare-predecessor"):
+            self.op.prepare(self.client(False))
+        self.assertFalse(any(p.exists() for p in self.before))
+
+    def test_private_review_sealed_document_contract(self):
+        self.synthetic_rejection()
+        document = copy.deepcopy(self.document)
+        for section, key, value in (
+            ("transfer", "readback_sha256", "f"*64), ("transfer", "board_sha256", "e"*64),
+            ("transfer", "observed_literal", "mismatch"), ("reports", "subject_check", "a"*64),
+            ("coverage", "conflicting_write", True), ("coverage", "outstanding_operation", True),
+            ("event", "subject_sha256", "c"*64), ("event", "updated_utc", "bad"),
+            (None, "history_count", 1), (None, "nonce", "0"*64), (None, "extra", True),
+            (None, "disabled_resolver_sha256", self.op.saved("install-rejection")["resolver_sha256"]),
+        ):
+            with self.subTest(key=key):
+                self.document = copy.deepcopy(document)
+                (self.document[section] if section else self.document)[key] = value
+                self.seal_fixture()
+                self.rejection_refused()
+        raw = seed.common.canonical_file_bytes(document)
+        for damaged in (b"", raw[:-1], raw+b" ", b'{"schema":1,'+raw[1:], b"x"*16385):
+            self.seal_fixture(raw=damaged)
+            self.rejection_refused()
+        self.assertFalse((self.directory / (self.op.prefix+"2-owner.json")).exists())
+
+    def test_private_review_path_and_permissions(self):
+        self.synthetic_rejection()
+        copy_path = self.directory / "fixture-copy.json"
+        copy_path.hardlink_to(self.review_path)
+        self.rejection_refused()
+        copy_path.unlink()
+        checked = []
+
+        def fail_second(path, runner):
+            if path == self.review_path:
+                checked.append(path)
+                if len(checked) == 2:
+                    raise PermissionError("mock-private-filename")
+        with mock.patch.object(seed.setup, "check_private_state", side_effect=fail_second):
+            with self.assertRaisesRegex(seed.setup.Refused, "^private-review-unavailable$"):
+                self.reopen("reserve")
+        self.assertEqual(len(checked), 2)
+        self.assertEqual(self.provider.sent, [])
+
+    def test_private_review_same_bytes_replaced_at_acl(self):
+        self.synthetic_rejection()
+        other = self.directory / "substitute.json"
+        other.write_bytes(self.review_path.read_bytes())
+
+        def switch(path, runner):
+            if path == self.review_path and other.exists():
+                other.replace(path)
+        with mock.patch.object(seed.setup, "check_private_state", side_effect=switch):
+            self.rejection_refused()
+        self.assertFalse(other.exists())
+
+    def test_private_review_changed_during_health(self):
+        self.synthetic_rejection()
+        self.runner.health.side_effect = lambda *_: self.review_path.write_bytes(b"{}\n")
+        self.rejection_refused()
+        self.assertFalse((self.directory / (self.op.prefix+"2-owner.json")).exists())
+
+    def changed_review(self, *, late, lost):
+        self.synthetic_rejection()
+        successor = self.reopen("reserve")
+        before = self.private.read_bytes()
+        history, send = seed.SeedClient.history, seed.SeedClient.send_once
+
+        def change():
+            if lost:
+                self.review_path.unlink()
+            else:
+                self.review_path.write_bytes(seed.common.canonical_file_bytes(dict(self.document, nonce="f"*64)))
+
+        def after_history(client):
+            result = history(client)
+            if not late:
+                change()
+            return result
+
+        def at_transport(client, spec, deadline, **kwargs):
+            self.assertTrue(late)
+            self.assertTrue(successor.path("install-intent").exists())
+            change()
+            return send(client, spec, deadline, **kwargs)
+
+        with mock.patch.object(seed.SeedClient, "history", after_history), \
+             mock.patch.object(seed.SeedClient, "send_once", at_transport):
+            with self.assertRaisesRegex(seed.setup.Refused, "^private-review-unavailable$"):
+                self.reopen("install")
+        self.assertEqual(successor.path("install-intent").exists(), late)
+        for name in ("install-unsent", "install-ack", "install-readback", "install-http", "cleanup"):
+            self.assertFalse(successor.path(name).exists())
+        self.assertEqual(self.requests, ["PUT"])
+        self.assertEqual(self.provider.sent, [])
+        self.assertEqual(before, self.private.read_bytes())
+        self.assertEqual(self.before, {p: p.read_bytes() for p in self.before})
+
+    def test_private_review_missing_after_history(self):
+        self.changed_review(late=False, lost=True)
+
+    def test_private_review_changed_after_history(self):
+        self.changed_review(late=False, lost=False)
+
+    def test_private_review_missing_before_open(self):
+        self.changed_review(late=True, lost=True)
+
+    def test_private_review_changed_before_open(self):
+        self.changed_review(late=True, lost=False)
+
+    def rejection_refused(self, command="reserve", **kwargs):
+        state = self.private.read_bytes()
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen(command, **kwargs)
+        self.assertEqual(self.private.read_bytes(), state)
+        self.assertEqual(self.requests, ["PUT"])
+        self.assertEqual(self.provider.sent, [])
+
+    def test_rejection_successor_second_and_third_windows(self):
+        self.synthetic_rejection()
+        second = self.reopen("reserve")
+        self.assertEqual(second.prefix, self.op.prefix + "2-")
+        self.assertEqual(second.saved("owner")["previous_sha256"], self.digest)
+        history = seed.common.sha256_value(self.op.saved("install-intent")["history"])
+        self.assertEqual(second.saved("owner")["history_sha256"], history)
+        self.assertEqual(self.reopen("reserve").saved("owner"), second.saved("owner"))
+        self.assertEqual(seed.owner_report(self.runner, self.private, self.new_id),
+                         {"result": "not-started", "cleanup": "no-update-issued"})
+        self.rejection_refused(identity=self.third_id)
+        self.reopen("cancel-before-install")
+        third = self.reopen("reserve", identity=self.third_id, deadline=self.next_deadline+100)
+        self.assertEqual(third.prefix, self.op.prefix + "3-")
+        self.assertEqual(third.saved("owner")["history_sha256"], history)
+        self.reopen("cancel-before-install", identity=self.third_id)
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        self.assertEqual(self.before, {p: p.read_bytes() for p in self.before})
+        self.assertEqual(self.requests, ["PUT"])
+        self.assertEqual(self.provider.sent, [])
+
+    def test_rejection_successor_distinct_install_cycle(self):
+        self.synthetic_rejection()
+        second = self.reopen("reserve")
+        self.reopen("install")
+        self.assertEqual(second.saved("install-intent")["window"]["id"], self.new_id)
+        self.assertEqual(self.provider.sent[0]["jobs"][-1]["envs"][-1]["value"], self.new_id)
+        self.reopen("close-observation")
+        self.reopen("remove")
+        self.reopen("finish")
+        self.assertEqual(seed.owner_report(self.runner, self.private, self.new_id),
+                         {"result": "indeterminate", "cleanup": "original-spec-and-health-verified"})
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        self.assertEqual(self.before, {p: p.read_bytes() for p in self.before})
+        self.assertEqual(len(self.requests), 3)
+        self.assertEqual(len(self.provider.sent), 2)
+        with self.assertRaises(seed.setup.Refused):
+            self.reopen("reserve", identity=self.third_id)
+
+    def test_rejection_successor_unknown_submission_stays_held(self):
+        self.rejected_first_attempt()
+        self.rejection_refused()
+        self.assertEqual(self.original_bytes, {p: p.read_bytes() for p in self.original_bytes})
+        self.assertEqual(json.loads(self.private.read_bytes())["pending_operation"], "seed:"+self.first_id)
+
+    def test_rejection_successor_no_companion_pin_authority(self):
+        self.synthetic_rejection()
+        (self.directory / "reviewed-rejection-pin.json").write_bytes(seed.encoded(self.digest))
+        for candidate in (None, True, "f"*64, self.digest, self.pin.return_value.upper(), self.pin.return_value[:-1]):
+            with self.subTest(candidate=type(candidate).__name__):
+                self.pin.return_value = candidate
+                self.rejection_refused()
+
+    def test_rejection_successor_no_pin_by_default(self):
+        self.assertIsNone(getattr(seed, "reviewed_rejection_pin", lambda: None)())
+        self.synthetic_rejection()
+        self.pin.return_value = None
+        self.rejection_refused()
+
+    def test_rejection_successor_missing_or_partial_custody(self):
+        self.synthetic_rejection()
+        for name in self.six:
+            with self.subTest(name=name):
+                path = self.op.path(name)
+                path.unlink()
+                try:
+                    self.rejection_refused()
+                finally:
+                    path.write_bytes(self.before[path])
+
+    def test_rejection_successor_no_spurious_evidence(self):
+        self.synthetic_rejection()
+        for name in ("install-http.json", "install-unsent.json", "install-ack.json", "install-readback.json",
+                     "remove-intent.json", "cleanup.json", "result.sqlite", "result.sqlite-wal", "orphan.json"):
+            with self.subTest(name=name):
+                path = self.directory / (self.op.prefix + name)
+                path.write_bytes(b"")
+                try:
+                    self.rejection_refused()
+                finally:
+                    path.unlink()
+
+    def test_rejection_successor_exact_bytes_not_reencoded(self):
+        self.synthetic_rejection()
+        for path, data in self.before.items():
+            with self.subTest(name=path.name.removeprefix(self.op.prefix)):
+                path.write_bytes(data + b" ")
+                try:
+                    self.rejection_refused()
+                finally:
+                    path.write_bytes(data)
+
+    def test_rejection_successor_receipt_semantics_even_with_matching_pin(self):
+        self.synthetic_rejection()
+        for field, value in (("schema", True), ("result", "pending"), ("review_sha256", "not-reviewed"),
+                             ("resolver_sha256", 123), ("history_sha256", "e"*64),
+                             ("baseline_sha256", "e"*64), ("state_sha256", "e"*64),
+                             ("original_sha256", {}), ("count", 0)):
+            with self.subTest(first=field):
+                first = {**json.loads(self.before[self.op.path("install-rejection")]), field: value}
+                last = {**json.loads(self.before[self.op.path("rejection-closed")]),
+                        "rejection_sha256": seed.common.sha256_value(first)}
+                self.op.path("install-rejection").write_bytes(seed.common.canonical_file_bytes(first))
+                self.op.path("rejection-closed").write_bytes(seed.common.canonical_file_bytes(last))
+                self.seal_fixture()
+                self.rejection_refused()
+        self.op.path("install-rejection").write_bytes(self.before[self.op.path("install-rejection")])
+        for field, value in (("schema", True), ("result", "pending"), ("rejection_sha256", "e"*64),
+                             ("deployment_sha256", "e"*64), ("state_sha256", "e"*64), ("count", 0)):
+            with self.subTest(last=field):
+                last = {**json.loads(self.before[self.op.path("rejection-closed")]), field: value}
+                self.op.path("rejection-closed").write_bytes(seed.common.canonical_file_bytes(last))
+                self.seal_fixture()
+                self.rejection_refused()
+
+    def test_rejection_successor_prior_eligibility_and_ancestry(self):
+        self.synthetic_rejection()
+        self.ancestry = False
+        self.rejection_refused()
+        self.ancestry = True
+        self.clock.return_value = self.held_until-1
+        self.rejection_refused()
+        self.clock.return_value = self.held_until+96000
+        self.rejection_refused(identity=self.first_id)
+        for marker in ("seed:" + self.first_id, "restore-switch:" + "a"*64):
+            self.private.write_bytes(seed.encoded({**self.original_state, "pending_operation": marker}))
+            self.rejection_refused()
+
+    def test_rejection_successor_history_substitution(self):
+        self.synthetic_rejection()
+        del self.world.deployments[self.ids[-1]]
+        self.world.deployments[INSTALL] = {}
+        self.assertEqual(len(self.world.deployments), 84)
+        self.rejection_refused()
+        self.assertFalse((self.directory / (self.op.prefix + "2-owner.json")).exists())
+
+    def test_rejection_successor_archive_change_during_health(self):
+        self.synthetic_rejection()
+        path = self.op.path("install-rejection")
+        self.runner.health.side_effect = lambda *_: path.write_bytes(self.before[path] + b" ")
+        self.rejection_refused()
+        self.runner.health.assert_called()
+        self.assertNotEqual(path.read_bytes(), self.before[path])
+        self.assertFalse((self.directory / (self.op.prefix + "2-owner.json")).exists())
+
+    def reserve_install_slot(self, kind):
+        if kind == "first":
+            self.private = self.directory / "canonical.json"
+            self.private.write_bytes(seed.encoded(setup_state()))
+            self.runner.release_idle = mock.Mock()
+            self.runner.git = mock.Mock(side_effect=lambda *args: "" if args[0] == "status" else "a" * 40)
+            self.new_id = self.window["id"]
+            self.next_deadline = self.window["stop_collection"]
+        elif kind == "second":
+            self.next_window()
+        else:
+            self.assertEqual(kind, "rejected")
+            self.synthetic_rejection()
+        return self.reopen("reserve")
+
+    def check_orphan_install(self, kind, name, *, late=False):
+        current = self.reserve_install_slot(kind)
+        if name == "later":
+            number = "2" if kind == "first" else "3"
+            path = self.directory / (self.op.prefix + number + "-baseline.json")
+        else:
+            path = self.directory / (current.prefix + name)
+        self.assertFalse(path.exists())
+        before = {p: p.read_bytes() for p in self.directory.iterdir()}
+        stages = []
+
+        def appear(stage):
+            stages.append(stage)
+            if late == (stage == "transport"):
+                with path.open("xb") as f:
+                    f.write(b"{}")
+
+        history, send = seed.SeedClient.history, seed.SeedClient.send_once
+
+        def read_then_change(client):
+            result = history(client)
+            self.assertTrue(client.allow_put)
+            appear("history")
+            return result
+
+        def send_then_change(client, spec, deadline, **kwargs):
+            self.assertTrue(current.path("install-intent").exists())
+            appear("transport")
+            return send(client, spec, deadline, **kwargs)
+
+        error = None
+        with mock.patch.object(seed.SeedClient, "history", read_then_change),              mock.patch.object(seed.SeedClient, "send_once", send_then_change):
+            try:
+                self.reopen("install")
+            except (seed.setup.Refused, FileExistsError) as exc:
+                error = exc
+        self.assertEqual(path.read_bytes(), b"{}")
+        self.assertEqual(self.provider.sent, [], "orphan-reached-provider")
+        self.assertEqual(stages, ["history", "transport"] if late else ["history"])
+        self.assertIsInstance(error, seed.setup.Refused)
+        self.assertEqual(str(error), "unexpected-installation-evidence")
+        self.assertEqual({p: p.read_bytes() for p in before}, before)
+        written = set(self.directory.iterdir()) - set(before)
+        expected = {path}
+        if late:
+            expected.add(current.path("install-intent"))
+            self.assertEqual(current.saved("install-intent")["window"]["id"], self.new_id)
+        self.assertEqual(written, expected)
+        if kind == "rejected":
+            self.assertEqual(self.requests, ["PUT"])
+        self.assertEqual(self.world.active, OLD_ID)
+
+    def test_install_refuses_fresh_orphan_ack_after_history(self):
+        self.check_orphan_install("first", "install-ack.json")
+
+    def test_install_refuses_fresh_result_after_history(self):
+        self.check_orphan_install("first", "result.sqlite")
+
+    def test_install_refuses_fresh_later_window_after_history(self):
+        self.check_orphan_install("first", "later")
+
+    def test_install_refuses_successor_orphan_ack_after_history(self):
+        self.check_orphan_install("second", "install-ack.json")
+
+    def test_install_refuses_successor_remove_intent_after_history(self):
+        self.check_orphan_install("second", "remove-intent.json")
+
+    def test_install_refuses_successor_later_window_after_history(self):
+        self.check_orphan_install("second", "later")
+
+    def test_install_refuses_rejection_successor_orphan_ack_after_history(self):
+        self.check_orphan_install("rejected", "install-ack.json")
+
+    def test_install_refuses_rejection_successor_later_window_after_history(self):
+        self.check_orphan_install("rejected", "later")
+
+    def test_install_refuses_fresh_orphan_at_transport(self):
+        self.check_orphan_install("first", "install-ack.json", late=True)
+
+    def test_install_refuses_successor_orphan_at_transport(self):
+        self.check_orphan_install("second", "result.sqlite-wal", late=True)
+
+    def test_install_refuses_rejection_successor_later_window_at_transport(self):
+        self.check_orphan_install("rejected", "later", late=True)
+
+    def test_install_guard_fresh_window_normal_cycle(self):
+        current = self.reserve_install_slot("first")
+        self.reopen("install")
+        self.assertEqual(current.saved("install-ack")["to"], INSTALL)
+        self.reopen("close-observation")
+        self.reopen("remove")
+        self.reopen("finish")
+        self.assertEqual(self.provider.sent[-1], self.base)
+        self.assertEqual(len(self.provider.sent), 2)
+        self.assertFalse(json.loads(self.private.read_bytes()).get("pending_operation"))
+
+    def changed_during_successor_history(self, *, marker):
+        self.synthetic_rejection()
+        successor = self.reopen("reserve")
+        path = self.private if marker else self.op.path("rejection-closed")
+        changed = (seed.encoded(dict(self.original_state, pending_operation="seed:" + self.third_id))
+                   if marker else self.before[path] + b" ")
+        state = changed if marker else self.private.read_bytes()
+        history = seed.SeedClient.history
+
+        def read_then_change(client):
+            result = history(client)
+            self.assertEqual(result, self.op.saved("install-intent")["history"])
+            self.assertTrue(client.allow_put)
+            path.write_bytes(changed)
+            return result
+
+        error = "owner-marker-lost" if marker else "rejection-file-drift"
+        with mock.patch.object(seed.SeedClient, "history", read_then_change):
+            with self.assertRaisesRegex(seed.setup.Refused, error):
+                self.reopen("install")
+        self.assertEqual(path.read_bytes(), changed)
+        self.assertEqual(self.private.read_bytes(), state)
+        self.assertFalse(successor.path("install-intent").exists())
+        self.assertFalse(successor.path("cleanup").exists())
+        self.assertEqual(self.requests, ["PUT"])
+        self.assertEqual(self.provider.sent, [])
+
+    def test_rejection_successor_archive_drift_during_install_history(self):
+        self.changed_during_successor_history(marker=False)
+
+    def test_rejection_successor_marker_drift_during_install_history(self):
+        self.changed_during_successor_history(marker=True)
+
+    def test_rejection_successor_archive_and_history_rechecked_after_restart(self):
+        self.synthetic_rejection()
+        successor = self.reopen("reserve")
+        self.pin.return_value = None
+        self.rejection_refused("install")
+        self.seal_fixture()
+        path = self.op.path("rejection-closed")
+        path.write_bytes(self.before[path] + b" ")
+        self.rejection_refused("install")
+        with self.assertRaises(seed.setup.Refused):
+            seed.owner_report(self.runner, self.private, self.new_id)
+        path.write_bytes(self.before[path])
+        del self.world.deployments[self.ids[-1]]
+        self.world.deployments[INSTALL] = {}
+        self.rejection_refused("install")
+        self.assertFalse(successor.path("install-intent").exists())
+
+    def test_rejection_successor_no_later_exception(self):
+        self.synthetic_rejection()
+        successor = self.reopen("reserve")
+        self.private.write_bytes(seed.encoded(self.original_state))
+        # Give the second reservation seemingly identical evidence and no marker.
+        # The exception is exclusive to the original, unnumbered slot.
+        for key in self.six:
+            if key not in {"owner", "baseline"}:
+                successor.path(key).write_bytes(self.before[self.op.path(key)])
+        self.rejection_refused(identity=self.third_id)
+
+    def test_rejection_successor_originals_cross_checked_independently(self):
+        self.synthetic_rejection()
+        scenarios = (
+            ("owner", "operator_sha", self.head),
+            ("owner", "pending_present", 1),
+            ("owner", "previous_sha256", None),
+            ("install-incident", "phase", "remove"),
+            ("install-incident", "status", "resolved"),
+            ("install-incident", "foreign", True),
+            ("install-intent", "issued", self.held_until),
+            ("install-intent", "target_sha256", "0"*64),
+            ("install-intent", "from", self.ids[0]),
+            ("install-intent", "window", {**self.op.saved("owner")["window"], "id": self.new_id}),
+        )
+        for name, key, value in scenarios:
+            with self.subTest(record=name, key=key):
+                for path, data in self.before.items():
+                    path.write_bytes(data)
+                item = {**self.op.saved(name), key: value}
+                self.op.path(name).write_bytes(seed.common.canonical_file_bytes(item))
+                first = {**self.op.saved("install-rejection"), "original_sha256": self.rejection_digests(self.leaves)}
+                last = {**self.op.saved("rejection-closed"), "rejection_sha256": seed.common.sha256_value(first)}
+                self.op.path("install-rejection").write_bytes(seed.common.canonical_file_bytes(first))
+                self.op.path("rejection-closed").write_bytes(seed.common.canonical_file_bytes(last))
+                self.seal_fixture()
+                self.rejection_refused()
