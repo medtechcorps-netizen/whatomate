@@ -1,8 +1,11 @@
 package handlers
 
 import (
+	"context"
+	"fmt"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"sync/atomic"
 	"testing"
 	"time"
@@ -629,6 +632,246 @@ func TestMetaMessengerAmbiguousProviderTimeoutCannotBeOvertakenByOppositeOperati
 	})
 }
 
+func configureMessengerReconciliationGraph(t *testing.T, root *App, graph *httptest.Server) {
+	t.Helper()
+	root.Config.MetaRegistry.Enabled = true
+	root.Config.MetaMessenger.Enabled = true
+	root.Config.MetaMessenger.AppID = "123"
+	root.Config.MetaMessenger.ConfigID = "456"
+	root.Config.MetaMessenger.AppSecret = metaLifecycleTestAppSecret
+	root.Config.MetaMessenger.GraphAPIVersion = "v25.0"
+	root.Config.MetaMessenger.GraphBaseURL = "https://graph.meta.test"
+	root.Config.MetaMessenger.ReReplyBaseURL = "https://app.example.test"
+	root.Config.MetaMessenger.RelayBaseURL = "https://relay.example.test"
+	root.HTTPClient = testutil.NewHTTPSRewriteClient(t, map[string]*httptest.Server{
+		"https://graph.meta.test": graph,
+	})
+}
+
+func TestMetaMessengerReconciliationReturnsBusyUntilRecoveryIsAvailable(t *testing.T) {
+	client := testutil.SetupTestRedis(t)
+	if client == nil && os.Getenv("TEST_REDIS_URL") == "" {
+		t.Skip("TEST_REDIS_URL is required for the Messenger reconciliation endpoint")
+	}
+	require.NotNil(t, client)
+	root, fixture := newMetaMessengerSubscriptionFenceFixture(t, fmt.Sprintf("78%010d", uuid.New().ID()))
+	orgID, accountID := fixture.account.OrganizationID, fixture.account.ID
+	role := testutil.CreateTestRoleWithKeys(t, root.DB, orgID, "messenger-recovery", []string{
+		models.ResourceChannelAccounts + ":" + models.ActionWrite,
+		models.ResourceChannelAccounts + ":" + models.ActionDelete,
+		models.ResourceSettingsIntegrations + ":" + models.ActionWrite,
+	})
+	user := testutil.CreateTestUser(t, root.DB, orgID, testutil.WithRoleID(&role.ID))
+	enableBookingCommerceTestEntitlement(t, root.DB, orgID, user.ID, "omnichannel.enabled")
+	root.Redis = client
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		assert.NoError(t, client.Del(ctx,
+			userPermissionsCachePrefix+user.ID.String()+":"+orgID.String(),
+			"meta-messenger:rate:reconcile:"+orgID.String()+":"+user.ID.String(),
+		).Err())
+	})
+	_, err := claimMetaMessengerReconnectForTest(t, root, fixture, uuid.New(), time.Now().UTC().Add(metaMessengerSubscriptionOperationLease))
+	require.NoError(t, err)
+	var posts, reads atomic.Int32
+	graph := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodPost:
+			posts.Add(1)
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case http.MethodGet:
+			reads.Add(1)
+			_, _ = w.Write([]byte(`{"data":[{"id":"123","subscribed_fields":["messages"]}]}`))
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer graph.Close()
+	configureMessengerReconciliationGraph(t, root, graph)
+	attempt := func(want int) map[string]any {
+		t.Helper()
+		request := testutil.NewJSONRequest(t, map[string]any{})
+		testutil.SetAuthContext(request, orgID, user.ID)
+		testutil.SetHeader(request, "X-Organization-ID", orgID.String())
+		testutil.SetPathParam(request, "id", accountID.String())
+		require.NoError(t, root.ReconcileMetaMessengerSubscription(request))
+		require.Equal(t, want, testutil.GetResponseStatusCode(request))
+		var body map[string]any
+		testutil.ParseJSONResponse(t, request, &body)
+		return body
+	}
+	require.Equal(t, "messenger_subscription_in_progress", attempt(http.StatusConflict)["error_type"])
+	require.Zero(t, posts.Load())
+	require.Zero(t, reads.Load())
+	expireMetaMessengerAmbiguityFenceForTest(t, root, accountID)
+	attempt(http.StatusOK)
+	assert.NotEqual(t, "messenger_subscription_in_progress", attempt(http.StatusConflict)["error_type"])
+	assert.Equal(t, int32(1), posts.Load())
+	assert.Equal(t, int32(1), reads.Load())
+}
+
+func takeMessengerRecoveryForTest(root *App, fixture metaRegistryFixture) (metaMessengerReconciliationClaim, error) {
+	var claim metaMessengerReconciliationClaim
+	orgID := fixture.account.OrganizationID
+	err := database.WithTenantReadCommitted(root.DB, orgID, func(tx *gorm.DB) error {
+		var err error
+		claim, err = root.scopedApp(tx, orgID).claimMetaMessengerReconciliation(orgID, fixture.account.ID)
+		return err
+	})
+	return claim, err
+}
+
+func TestMetaMessengerReconciliationPreflightRechecksTimeAfterLock(t *testing.T) {
+	root, fixture := newMetaMessengerSubscriptionFenceFixture(t, fmt.Sprintf("78%010d", uuid.New().ID()))
+	// The call began with a full lease. Simulate a delayed preflight by
+	// supplying the original start time while the row has less time left.
+	expires := time.Now().UTC().Add(30 * time.Second)
+	started := expires.Add(-metaMessengerSubscriptionOperationLease)
+	claim, err := claimMetaMessengerDisconnectForTest(t, root, fixture, uuid.New(), expires)
+	require.NoError(t, err)
+	require.ErrorIs(t, root.preflightMetaMessengerSubscriptionOperation(
+		fixture.account.OrganizationID, fixture.account.ID, claim.Operation,
+		metaMessengerSubscriptionUnsubscribePending, started,
+	), errMetaMessengerSubscriptionFence)
+}
+
+func TestMetaMessengerReconciliationDoesNotRepeatLiveProviderRequest(t *testing.T) {
+	root, fixture := newMetaMessengerSubscriptionFenceFixture(t, fmt.Sprintf("78%010d", uuid.New().ID()))
+	orgID, accountID := fixture.account.OrganizationID, fixture.account.ID
+	linked, err := claimMetaMessengerReconnectForTest(
+		t, root, fixture, uuid.New(), time.Now().UTC().Add(metaMessengerSubscriptionOperationLease),
+	)
+	require.NoError(t, err)
+	var mutations atomic.Int32
+	entered, release := make(chan struct{}), make(chan struct{})
+	graph := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, request *http.Request) {
+		switch request.Method {
+		case http.MethodPost:
+			if mutations.Add(1) == 1 {
+				close(entered)
+				<-release
+			}
+			_, _ = w.Write([]byte(`{"success":true}`))
+		case http.MethodGet:
+			_, _ = w.Write([]byte(`{"data":[{"id":"123","subscribed_fields":["messages"]}]}`))
+		default:
+			http.Error(w, "unexpected method", http.StatusMethodNotAllowed)
+		}
+	}))
+	defer graph.Close()
+	configureMessengerReconciliationGraph(t, root, graph)
+	done := make(chan error, 1)
+	go func() {
+		done <- root.subscribeMetaMessengerPage(t.Context(), fixture.account.ExternalAccountID, "new-page-token")
+	}()
+	select {
+	case <-entered:
+	case err := <-done:
+		t.Fatalf("initial subscription ended before POST: %v", err)
+	case <-time.After(5 * time.Second):
+		close(release)
+		t.Fatal("initial subscription did not reach the provider")
+	}
+	// The browser has lost the response, but the original POST is still running.
+	second, claimErr := takeMessengerRecoveryForTest(root, fixture)
+	if claimErr == nil {
+		assert.NoError(t, root.subscribeMetaMessengerPage(t.Context(), second.Account.ExternalAccountID, second.PageToken))
+	}
+	close(release)
+	require.NoError(t, <-done)
+	assert.ErrorIs(t, claimErr, errMetaMessengerSubscriptionBusy)
+	assert.Equal(t, int32(1), mutations.Load())
+	require.NoError(t, root.WithCommittedTenantApp(orgID, func(scoped *App) error {
+		_, err := scoped.finalizeMetaMessengerSubscribeOperation(
+			orgID, fixture.userID, accountID, linked.SubscriptionOperation, time.Now().UTC(),
+		)
+		return err
+	}))
+	_, err = takeMessengerRecoveryForTest(root, fixture)
+	require.ErrorIs(t, err, errMetaMessengerSubscriptionFence)
+}
+
+func TestMetaMessengerReconciliationSerializesRecoveryOfFailedOrExpiredOperations(t *testing.T) {
+	for _, tc := range []struct {
+		name                string
+		unsubscribe, failed bool
+	}{
+		{"expired_subscribe", false, false},
+		{"failed_subscribe", false, true},
+		{"expired_unsubscribe", true, false},
+		{"failed_unsubscribe", true, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, fixture := newMetaMessengerSubscriptionFenceFixture(t, fmt.Sprintf("78%010d", uuid.New().ID()))
+			orgID, accountID := fixture.account.OrganizationID, fixture.account.ID
+			var op metaMessengerSubscriptionOperation
+			deadline := time.Now().UTC().Add(metaMessengerSubscriptionOperationLease)
+			failure := metaMessengerSubscriptionSubscribeFailed
+			if tc.unsubscribe {
+				claim, err := claimMetaMessengerDisconnectForTest(t, root, fixture, uuid.New(), deadline)
+				require.NoError(t, err)
+				op = claim.Operation
+				failure = metaMessengerSubscriptionUnsubscribeFailed
+			} else {
+				claim, err := claimMetaMessengerReconnectForTest(t, root, fixture, uuid.New(), deadline)
+				require.NoError(t, err)
+				op = claim.SubscriptionOperation
+			}
+			_, err := takeMessengerRecoveryForTest(root, fixture)
+			assert.ErrorIs(t, err, errMetaMessengerSubscriptionBusy, "the original operation must get its full provider window")
+			if tc.failed {
+				require.NoError(t, root.WithCommittedTenantApp(orgID, func(scoped *App) error {
+					return scoped.recordMetaMessengerSubscriptionOperationFailure(
+						orgID, accountID, op, op.State, failure, time.Now().UTC(),
+					)
+				}))
+			} else {
+				expireMetaMessengerAmbiguityFenceForTest(t, root, accountID)
+			}
+
+			// Two staff members retry the same committed intent at the same time.
+			type result struct {
+				claim metaMessengerReconciliationClaim
+				err   error
+			}
+			start, results := make(chan struct{}), make(chan result, 2)
+			for range 2 {
+				go func() {
+					<-start
+					claim, err := takeMessengerRecoveryForTest(root, fixture)
+					results <- result{claim, err}
+				}()
+			}
+			close(start)
+			win, lose := <-results, <-results
+			if win.err != nil {
+				win, lose = lose, win
+			}
+			require.NoError(t, win.err)
+			require.ErrorIs(t, lose.err, errMetaMessengerSubscriptionBusy, "only one recovery may call Meta")
+			assert.Equal(t, op.ID, win.claim.Operation.ID)
+			assert.Equal(t, op.DesiredState, win.claim.Operation.DesiredState)
+			assert.True(t, win.claim.Operation.ExpiresAt.After(time.Now().UTC().Add(metaMessengerProviderOperationLimit)))
+			// A second crash allows eventual recovery. Its old finalizer is stale.
+			expireMetaMessengerAmbiguityFenceForTest(t, root, accountID)
+			next, err := takeMessengerRecoveryForTest(root, fixture)
+			require.NoError(t, err)
+			require.NotEqual(t, win.claim.Operation.ExpiresAt, next.Operation.ExpiresAt)
+			require.ErrorIs(t, root.WithCommittedTenantApp(orgID, func(scoped *App) error {
+				return scoped.acknowledgeMetaMessengerSubscriptionReconciliation(
+					orgID, fixture.userID, accountID, win.claim.Operation, time.Now().UTC(),
+				)
+			}), errMetaMessengerSubscriptionFence)
+			require.NoError(t, root.WithCommittedTenantApp(orgID, func(scoped *App) error {
+				return scoped.acknowledgeMetaMessengerSubscriptionReconciliation(
+					orgID, fixture.userID, accountID, next.Operation, time.Now().UTC(),
+				)
+			}))
+		})
+	}
+}
+
 func TestMetaMessengerPendingCrashRequiresExactProviderReconciliationBeforeOppositeClaim(t *testing.T) {
 	root, fixture := newMetaMessengerSubscriptionFenceFixture(t, "780000000000109")
 	reconnect, err := claimMetaMessengerReconnectForTest(
@@ -670,24 +913,13 @@ func TestMetaMessengerPendingCrashRequiresExactProviderReconciliationBeforeOppos
 		}
 	}))
 	defer graph.Close()
-	root.Config.MetaRegistry.Enabled = true
-	root.Config.MetaMessenger.Enabled = true
-	root.Config.MetaMessenger.AppID = "123"
-	root.Config.MetaMessenger.ConfigID = "456"
-	root.Config.MetaMessenger.AppSecret = metaLifecycleTestAppSecret
-	root.Config.MetaMessenger.GraphAPIVersion = "v25.0"
-	root.Config.MetaMessenger.GraphBaseURL = "https://graph.meta.test"
-	root.Config.MetaMessenger.ReReplyBaseURL = "https://app.example.test"
-	root.Config.MetaMessenger.RelayBaseURL = "https://relay.example.test"
-	root.HTTPClient = testutil.NewHTTPSRewriteClient(t, map[string]*httptest.Server{
-		"https://graph.meta.test": graph,
-	})
+	configureMessengerReconciliationGraph(t, root, graph)
 
 	var claim metaMessengerReconciliationClaim
 	require.NoError(t, database.WithTenantReadCommitted(root.DB, fixture.account.OrganizationID, func(tx *gorm.DB) error {
 		var loadErr error
 		claim, loadErr = root.scopedApp(tx, fixture.account.OrganizationID).
-			loadMetaMessengerReconciliationClaim(fixture.account.OrganizationID, fixture.account.ID)
+			claimMetaMessengerReconciliation(fixture.account.OrganizationID, fixture.account.ID)
 		return loadErr
 	}))
 	require.Equal(t, reconnect.SubscriptionOperation.ID, claim.Operation.ID)

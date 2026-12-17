@@ -3,13 +3,21 @@ package metarelay
 import (
 	"bytes"
 	"context"
+	"encoding/json"
+	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
+	"os"
 	"strings"
 	"testing"
+	"time"
 
+	"github.com/google/uuid"
 	channelapi "github.com/shridarpatil/whatomate/internal/channel"
+	"github.com/shridarpatil/whatomate/internal/metaregistry"
 	"github.com/shridarpatil/whatomate/internal/models"
+	"github.com/stretchr/testify/require"
 )
 
 type warmRegistryProbe struct {
@@ -231,6 +239,222 @@ func TestManagedMessengerWebhookUsesDistinctDynamicCredentialsAndKeepsStaticRout
 	assertWebhook("/v1/meta/messenger/webhook", config.MessengerAppSecret, staticBody, http.StatusOK)
 	if store.acceptCalls != 2 {
 		t.Fatalf("durable accept called %d times, want managed+legacy only", store.acceptCalls)
+	}
+}
+
+// The database-side health and approval transitions are covered by
+// TestMetaRegistryPendingBindingIsHealthOnlyUntilExplicitApproval and
+// TestManagedMessengerActivationRequiresFreshHealthAndCredentialFences.
+// Exercise their two registry responses through the managed relay here.
+func TestManagedMessengerInboundPendingThenApprovedTextRetry(t *testing.T) {
+	config := newTestConfig(t)
+	config.RegistryEnabled = true
+	config.RegistryQueueReader = InboundJobSchemaVersion
+	config.RegistryURL = "https://app.example.test" + metaregistry.ResolvePath
+	config.RegistrySecret = registryClientTestSecret
+	config.RegistryEdgeSecret = "synthetic-registry-edge-secret-at-least-32-bytes"
+	config.RegistryCacheTTL = 10 * time.Second
+	config.RegistryTimeout = time.Second
+	config.ManagedMessengerAppID = "123456"
+	config.ManagedMessengerAppSecret = "synthetic-managed-messenger-secret-for-tests"
+	config.ManagedMessengerVerifyToken = "synthetic-managed-messenger-verification"
+
+	now := time.Date(2026, 8, 15, 2, 0, 0, 0, time.UTC)
+	binding := metaregistry.Binding{
+		SchemaVersion: metaregistry.SchemaVersion, LeaseID: uuid.New(), LeaseExpiresAt: now.Add(30 * time.Second),
+		OrganizationID: uuid.New(), ChannelAccountID: uuid.New(),
+		Channel: models.ChannelMessenger, ExternalAccountID: "200", PlatformAppID: config.ManagedMessengerAppID,
+		ReReplyWebhookURL: "https://app.example.test/api/webhooks/channels/account",
+		AccessToken:       "fixture-page", InboundSecret: "fixture-inbound", OutboundSecret: "fixture-outbound",
+		CredentialID: uuid.New(), CredentialVersion: 4, WebhookCredentialID: uuid.New(), WebhookCredentialVersion: 7,
+		OwnershipCheckedAt: now,
+	}
+	approved := false
+	var purposes []string
+	registryHTTP := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		defer func() { _ = request.Body.Close() }()
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		nonce := request.Header.Get(metaregistry.NonceHeader)
+		if err := metaregistry.VerifyRequest(config.RegistrySecret, request.Method, request.URL.Path,
+			request.Header.Get(metaregistry.TimestampHeader), nonce, request.Header.Get(metaregistry.SignatureHeader), body, now); err != nil {
+			return nil, err
+		}
+		var lookup metaregistry.ResolveRequest
+		if err := json.Unmarshal(body, &lookup); err != nil {
+			return nil, err
+		}
+		if request.URL.String() != config.RegistryURL || request.Method != http.MethodPost ||
+			lookup.Channel != binding.Channel || lookup.ExternalAccountID != binding.ExternalAccountID {
+			return nil, errors.New("unexpected managed Page lookup")
+		}
+		purposes = append(purposes, lookup.Purpose)
+		status, payload := http.StatusConflict, []byte(`{"error":"binding_stale"}`)
+		if approved {
+			status = http.StatusOK
+			payload, err = json.Marshal(binding)
+			if err != nil {
+				return nil, err
+			}
+		}
+		response := httptest.NewRecorder()
+		response.Header().Set(metaregistry.ResponseHeader, metaregistry.SignResponse(config.RegistrySecret, nonce, status, payload))
+		response.WriteHeader(status)
+		_, _ = response.Write(payload)
+		return response.Result(), nil
+	})}
+	registry, err := NewRegistryClient(config, registryHTTP)
+	require.NoError(t, err)
+	registry.now = func() time.Time { return now }
+	store := newMemoryServerStore()
+	server, err := NewServer(config, store)
+	require.NoError(t, err)
+	server.registry = registry
+	handler := server.Handler()
+
+	raw := []byte(`{"object":"page","entry":[{"id":"200","time":1770000000,"messaging":[{
+		"sender":{"id":"300"},"recipient":{"id":"200"},"timestamp":1770000000123,
+		"message":{"mid":"mid-first","text":"First review message"}
+	}]}]}`)
+	deliver := func(t *testing.T, status int, body string) {
+		t.Helper()
+		req := httptest.NewRequest(http.MethodPost, "/v1/meta/messenger/managed-webhook", bytes.NewReader(raw))
+		req.Header.Set(MetaSignatureHeader, signBody(config.ManagedMessengerAppSecret, raw))
+		response := httptest.NewRecorder()
+		handler.ServeHTTP(response, req)
+		require.Equal(t, status, response.Code)
+		require.Equal(t, body, response.Body.String())
+	}
+
+	// A subscription and even a passing health check leave the Page pending.
+	deliver(t, http.StatusServiceUnavailable, `{"error":"registry_binding_stale"}`)
+	require.Zero(t, store.acceptCalls)
+	require.Empty(t, store.accepted)
+	require.Equal(t, []string{metaregistry.ResolvePurposeInbound}, purposes)
+
+	// Model provider redelivery after approval, then an identical HTTP retry.
+	// The acceptance-store boundary sees both calls but stores one job.
+	approved = true
+	for attempt := 1; attempt <= 2; attempt++ {
+		deliver(t, http.StatusOK, "EVENT_RECEIVED")
+		require.Equal(t, attempt, store.acceptCalls)
+		require.Len(t, store.accepted, 1)
+		require.Len(t, store.accepted[digestHex(raw)], 1)
+	}
+	job := store.accepted[digestHex(raw)][0]
+	require.NotEmpty(t, job.ID)
+	require.Equal(t, InboundJobSchemaVersion, job.SchemaVersion)
+	require.Equal(t, "registry."+binding.ChannelAccountID.String(), job.AccountKey)
+	require.Equal(t, binding.CredentialID.String()+":4:"+binding.WebhookCredentialID.String()+":7", job.RegistryFence)
+
+	// Hand off exactly what the acceptance store retained. The worker must
+	// resolve the current binding and forward one signed canonical text.
+	queue := &fakeQueueStore{jobs: []InboundJob{job}}
+	var forwarded [][]byte
+	receiver := &http.Client{Transport: roundTripFunc(func(request *http.Request) (*http.Response, error) {
+		defer func() { _ = request.Body.Close() }()
+		body, err := io.ReadAll(request.Body)
+		if err != nil {
+			return nil, err
+		}
+		if request.Method != http.MethodPost || request.URL.String() != binding.ReReplyWebhookURL ||
+			!verifySignedBody(binding.InboundSecret, request.Header.Get(channelapi.RelaySignatureHeader), body) {
+			return nil, errors.New("unexpected relay delivery")
+		}
+		forwarded = append(forwarded, body)
+		response := httptest.NewRecorder()
+		response.WriteHeader(http.StatusOK)
+		_, _ = response.WriteString(`{"data":{"accepted":true,"duplicate":false,"retry":false,"event_count":1}}`)
+		return response.Result(), nil
+	})}
+	worker, err := NewWorker(config, queue, WithWorkerHTTPClient(receiver))
+	require.NoError(t, err)
+	worker.registry = registry
+	require.NoError(t, worker.ProcessOnce(t.Context()))
+	require.NoError(t, worker.ProcessOnce(t.Context()))
+	require.Equal(t, []string{metaregistry.ResolvePurposeInbound, metaregistry.ResolvePurposeInbound, metaregistry.ResolvePurposeWorker}, purposes)
+	require.Equal(t, []string{job.ID}, queue.completed)
+	require.Empty(t, queue.retried)
+	require.Empty(t, queue.parked)
+	require.Empty(t, queue.dead)
+	require.Len(t, forwarded, 1)
+	require.Equal(t, job.Body, forwarded[0])
+
+	adapter := channelapi.NewRelayAdapter(models.ChannelMessenger, nil, "")
+	events, err := adapter.NormalizeWebhook(t.Context(), &models.ChannelAccount{ExternalAccountID: binding.ExternalAccountID}, forwarded[0])
+	require.NoError(t, err)
+	require.Len(t, events, 1)
+	event := events[0]
+	require.Equal(t, "meta:messenger:200:message:mid-first", event.DedupeKey)
+	require.Equal(t, "mid-first", event.ProviderEventID)
+	require.Equal(t, channelapi.NormalizedEventTypeMessage, event.Type)
+	require.NotNil(t, event.Message)
+	require.Equal(t, "mid-first", event.Message.ExternalMessageID)
+	require.Equal(t, "300", event.Message.Sender.ExternalID)
+	require.Equal(t, "300", event.Message.Conversation.ExternalID)
+	require.Equal(t, models.DirectionIncoming, event.Message.Direction)
+	require.Len(t, event.Message.Parts, 1)
+	require.Equal(t, models.MessagePartTypeText, event.Message.Parts[0].Type)
+	require.Equal(t, "First review message", event.Message.Parts[0].Text)
+
+	// With the isolated test Redis, exercise the same webhook through the
+	// durable store. Use a separate store client for the worker to rule out local state.
+	if endpoint := os.Getenv("TEST_REDIS_URL"); endpoint != "" {
+		t.Run("redis", func(t *testing.T) {
+			config.RedisURL = endpoint
+			config.RedisPrefix = "test:messenger:" + uuid.NewString() + ":"
+			durable, err := NewRedisStore(config)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, durable.Close()) })
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), 3*time.Second)
+				defer cancel()
+				keys := []string{durable.inboundJobKey(job.ID)}
+				for _, suffix := range []string{"accepted:" + digestHex(raw), "completed:" + job.ID, "due", "processing", "attempts"} {
+					keys = append(keys, config.RedisPrefix+"inbound:"+suffix)
+				}
+				_, err := durable.client.Del(ctx, keys...).Result()
+				require.NoError(t, err)
+			})
+			real, err := NewServer(config, durable)
+			require.NoError(t, err)
+			handler = real.Handler()
+			approved = false
+			// Clear the previous approval's cached fixture by using a fresh client.
+			fresh, err := NewRegistryClient(config, registryHTTP)
+			require.NoError(t, err)
+			fresh.now = func() time.Time { return now }
+			real.registry = fresh
+			deliver(t, http.StatusServiceUnavailable, `{"error":"registry_binding_stale"}`)
+			acceptedKey := config.RedisPrefix + "inbound:accepted:" + digestHex(raw)
+			require.Zero(t, durable.client.Exists(t.Context(), acceptedKey).Val())
+			approved = true
+			deliver(t, http.StatusOK, "EVENT_RECEIVED")
+			deliver(t, http.StatusOK, "EVENT_RECEIVED")
+			require.EqualValues(t, 1, durable.client.ZCard(t.Context(), config.RedisPrefix+"inbound:due").Val())
+			require.EqualValues(t, 1, durable.client.Exists(t.Context(), acceptedKey).Val())
+			queued, err := durable.client.Get(t.Context(), durable.inboundJobKey(job.ID)).Bytes()
+			require.NoError(t, err)
+			var stored InboundJob
+			require.NoError(t, json.Unmarshal(queued, &stored))
+			require.Equal(t, job.Body, stored.Body)
+			require.Equal(t, job.RegistryFence, stored.RegistryFence)
+			reopened, err := NewRedisStore(config)
+			require.NoError(t, err)
+			t.Cleanup(func() { require.NoError(t, reopened.Close()) })
+			next, err := NewWorker(config, reopened, WithWorkerHTTPClient(receiver))
+			require.NoError(t, err)
+			next.registry = real.registry
+			forwarded = nil
+			require.NoError(t, next.ProcessOnce(t.Context()))
+			deliver(t, http.StatusOK, "EVENT_RECEIVED")
+			require.NoError(t, next.ProcessOnce(t.Context()))
+			require.Equal(t, [][]byte{job.Body}, forwarded)
+			require.Equal(t, "1", reopened.client.Get(t.Context(), config.RedisPrefix+"inbound:completed:"+job.ID).Val())
+			require.Zero(t, reopened.client.Exists(t.Context(), durable.inboundJobKey(job.ID)).Val())
+		})
 	}
 }
 

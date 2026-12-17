@@ -637,7 +637,7 @@ const builders: Record<
     connectionRequirement(
       integration,
       "Mailbox relay connection",
-      "Create an Email signed-relay connection in the Omnichannel Inbox.",
+      "Email requires a signed-relay connection in the Omnichannel Inbox.",
     ),
     {
       key: "relay_signing",
@@ -652,7 +652,7 @@ const builders: Record<
     connectionRequirement(
       integration,
       "Webchat relay connection",
-      "Create a Webchat signed-relay connection in the Omnichannel Inbox.",
+      "Webchat requires a signed-relay connection in the Omnichannel Inbox.",
     ),
     {
       key: "relay_signing",

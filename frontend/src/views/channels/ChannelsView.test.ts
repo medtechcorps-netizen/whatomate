@@ -2,6 +2,8 @@
 
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { nextTick, ref } from 'vue'
+import { i18n } from '@/i18n'
+import type { MetaMessengerPage } from '@/services/metaMessengerOnboarding'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import type { InternalAxiosRequestConfig } from 'axios'
 import { api, messagesService } from '@/services/api'
@@ -22,6 +24,13 @@ const mocks = vi.hoisted(() => ({
   sendLegacyWhatsAppReply: vi.fn(),
   setAIState: vi.fn(),
   updateAccount: vi.fn(),
+  testAccount: vi.fn(),
+  messengerStatus: vi.fn(),
+  messengerBegin: vi.fn(),
+  messengerReconnect: vi.fn(),
+  messengerSelect: vi.fn(),
+  messengerReconcile: vi.fn(),
+  messengerApprove: vi.fn(),
   hasPermission: vi.fn(),
   hasProductEntitlement: vi.fn(),
   connectWebSocket: vi.fn(),
@@ -127,17 +136,26 @@ vi.mock('@/services/productSuite', async importOriginal => ({
     replyLegacyWhatsApp: mocks.sendLegacyWhatsAppReply,
     setAIState: mocks.setAIState,
     updateAccount: mocks.updateAccount,
+    testAccount: mocks.testAccount,
   },
 }))
 
-vi.mock('@/services/metaMessengerOnboarding', () => {
+vi.mock('@/services/metaMessengerOnboarding', async importOriginal => {
+  const service = await importOriginal<typeof import('@/services/metaMessengerOnboarding')>()
   class MetaMessengerAuthorizationCancelledError extends Error {}
   class MetaMessengerOrganizationChangedError extends Error {}
   return {
+    messengerSupportDetail: service.messengerSupportDetail,
+    validMessengerSupportReference: service.validMessengerSupportReference,
     MetaMessengerAuthorizationCancelledError,
     MetaMessengerOrganizationChangedError,
     metaMessengerOnboarding: {
-      status: vi.fn().mockResolvedValue(false),
+      status: mocks.messengerStatus,
+      begin: mocks.messengerBegin,
+      reconnect: mocks.messengerReconnect,
+      select: mocks.messengerSelect,
+      reconcile: mocks.messengerReconcile,
+      approve: mocks.messengerApprove,
     },
   }
 })
@@ -235,6 +253,7 @@ function delayLegacyReplyDigestForValidation() {
 function setInbox(options: InboxOptions = {}) {
   const selectedAccount = {
     id: 'channel-account-selected',
+    organization_id: mocks.organizationStore.selectedOrgId,
     channel: options.channel ?? 'whatsapp',
     provider: options.selectedProvider ?? 'meta_legacy',
     name: 'Selected WhatsApp',
@@ -278,6 +297,7 @@ function setInbox(options: InboxOptions = {}) {
   }
   const conversation = {
     id: 'conversation-1',
+    organization_id: mocks.organizationStore.selectedOrgId,
     channel_account_id: selectedAccount.id,
     contact_id: 'contact-1',
     channel: options.channel ?? 'whatsapp',
@@ -366,10 +386,10 @@ function respondWithAttachment(body: Blob | Promise<Blob>) {
   return adapter
 }
 
-async function mountAndSelectConversation() {
+async function mountAndSelectConversation(localize = false) {
   wrapper = mount(ChannelsView, {
     global: {
-      mocks: { $t: (key: string) => key },
+      mocks: { $t: localize ? i18n.global.t : (key: string) => key },
       stubs: {
         CustomerRevenueWorkspace: true,
         RouterLink: {
@@ -399,6 +419,14 @@ async function mountAndSelectConversation() {
 describe('ChannelsView messaging behavior', () => {
   beforeEach(() => {
     vi.clearAllMocks()
+    mocks.conversations.mockReset()
+    mocks.messengerStatus.mockReset().mockResolvedValue(false)
+    mocks.messengerBegin.mockReset()
+    mocks.messengerReconnect.mockReset()
+    mocks.messengerSelect.mockReset()
+    mocks.messengerReconcile.mockReset()
+    mocks.testAccount.mockReset()
+    mocks.messengerApprove.mockReset()
     mocks.resizeObservers = []
     delayLegacyReplyDigestForValidation()
     clearLegacyWhatsAppReplyAttemptNamespace()
@@ -457,9 +485,1840 @@ describe('ChannelsView messaging behavior', () => {
     api.defaults.adapter = defaultAdapter
     restoreAttachmentStorage?.()
     restoreAttachmentStorage = undefined
+    localStorage.removeItem(SELECTED_ORGANIZATION_STORAGE_KEY)
     inboxActivityHandler = null
     vi.restoreAllMocks()
     vi.unstubAllGlobals()
+  })
+
+  const reviewPage: MetaMessengerPage = {
+    business_id: '100', business_name: 'Team', page_id: '200', page_name: 'Review Page', ownership: 'owned', selectable: true,
+  }
+
+  async function openMessengerReconnect() {
+    setInbox()
+    mocks.messengerStatus.mockResolvedValue(true)
+    mocks.accounts.mockResolvedValue({
+      data: { data: { accounts: [{
+        id: 'staged-account', name: 'Review Page', channel: 'messenger', provider: 'relay',
+        organization_id: 'organization-1',
+        external_account_id: '200', status: 'pending',
+        config: { meta_registry_managed: true, outbound_enabled: false, ai_reply_enabled: false },
+        capabilities: {}, last_error: '',
+      }] } },
+    })
+    const view = await mountAndSelectConversation(true)
+    await view.get('[aria-label="Manage Review Page"]').trigger('click')
+    const reconnect = async () => {
+      const settings = view.get('[aria-labelledby="channel-settings-title"]')
+      const action = settings.findAll('button').find(button => button.text().trim() === 'Reconnect Facebook')
+      expect(action, 'Reconnect Facebook should be available in the current settings').toBeDefined()
+      await action!.trigger('click')
+      await flushPromises()
+    }
+    return { view, reconnect }
+  }
+
+  function reconnectSelection(session: string, pages: MetaMessengerPage[]) {
+    return { session_id: session, expires_at: new Date(Date.now() + 600_000).toISOString(), workspace: { organization_id: 'organization-1' }, pages }
+  }
+
+  it('keeps Messenger settings open for a fresh reconnect when Facebook returns only a namesake', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    const other = { ...reviewPage, page_id: '201' }
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('wrong', [other]))
+    await reconnect()
+    expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(false)
+    expect(view.get('[data-testid="messenger-linked-page-missing"]').text()).toContain('Reconnect and choose the Page')
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('fresh', [other, reviewPage]))
+    await reconnect()
+    expect(mocks.messengerReconnect.mock.calls.map(args => args.slice(0, 2))).toEqual([
+      ['staged-account', 'organization-1'], ['staged-account', 'organization-1'],
+    ])
+    const picker = view.get<HTMLSelectElement>('[data-testid="messenger-page-select"]')
+    expect(Array.from(picker.element.options, option => option.value)).toEqual(['', '100:200'])
+    expect(picker.element.value).toBe('100:200')
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'fresh', '100', '200')
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('does not substitute another eligible Messenger Page when the linked Page is disabled', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('blocked', [
+      { ...reviewPage, selectable: false, disabled_reason: 'ownership_not_verified' },
+      { ...reviewPage, page_id: '201' },
+    ]))
+    await reconnect()
+    const picker = view.get<HTMLSelectElement>('[data-testid="messenger-page-select"]')
+    expect(picker.element.value).toBe('')
+    expect(picker.element.options).toHaveLength(2)
+    expect(picker.element.options[1].disabled).toBe(true)
+    expect(picker.element.options[1].text).toContain('Not eligible')
+    const help = view.get('[data-testid="messenger-unavailable-pages"]')
+    expect(help.attributes('open')).toBeDefined()
+    expect(help.text()).toContain('Ownership unavailable')
+    expect(help.text()).not.toContain('Page ID 201')
+    expect(view.get('[aria-labelledby="messenger-page-title"]').text()).not.toContain('After saving')
+    expect(view.get('[data-testid="messenger-no-page"]').text()).toContain('No Page is ready to connect')
+    expect(view.get<HTMLButtonElement>('[data-testid="messenger-page-confirm"]').element.disabled).toBe(true)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('keeps portfolio choice explicit when reconnecting a Messenger Page with multiple matches', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('multiple', [
+      reviewPage, { ...reviewPage, business_id: '101' }, { ...reviewPage, page_id: '201' },
+    ]))
+    await reconnect()
+    const picker = view.get<HTMLSelectElement>('[data-testid="messenger-page-select"]')
+    expect(Array.from(picker.element.options, option => option.value)).toEqual(['', '100:200', '101:200'])
+    expect(picker.element.value).toBe('')
+    expect(view.get<HTMLButtonElement>('[data-testid="messenger-page-confirm"]').element.disabled).toBe(true)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('allows a fresh Messenger reconnect after callback timeout and reconciles a lost selection only once', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockRejectedValueOnce(new Error('Messenger setup timed out'))
+    await reconnect()
+    expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(false)
+    expect(view.get('[data-testid="messenger-reconnect-error"]').text()).toContain('Messenger setup timed out')
+    const settings = view.get('[aria-labelledby="channel-settings-title"]')
+    expect(settings.find('[data-testid="messenger-cancel-facebook"]').exists()).toBe(false)
+    expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    mocks.messengerReconnect.mockResolvedValueOnce({
+      ...reconnectSelection('after-timeout', [reviewPage]),
+      support_reference: 'MR-ab0123456789',
+    })
+    await reconnect()
+    const reads = mocks.accounts.mock.calls.length
+    mocks.messengerSelect.mockRejectedValueOnce({ isAxiosError: true, response: { status: 504, data: {} } })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(false)
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+    expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'after-timeout', '100', '200')
+    expect(mocks.toastError).toHaveBeenCalledWith(
+      'Check channel connections before starting Facebook authorization again',
+      expect.stringContaining('MR-ab0123456789'),
+    )
+    expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('Support reference MR-ab0123456789')
+    expect(mocks.messengerReconnect).toHaveBeenCalledTimes(2)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('ignores a late Messenger reconnect after staff close the account settings', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    const pending = deferred<ReturnType<typeof reconnectSelection>>()
+    mocks.messengerReconnect.mockReturnValueOnce(pending.promise)
+    await reconnect()
+    const settings = view.get('[aria-labelledby="channel-settings-title"]')
+    await settings.findAll('button').find(button => button.text().trim() === 'Close')!.trigger('click')
+    const stillCurrent = mocks.messengerReconnect.mock.calls[0][2]()
+    pending.resolve(reconnectSelection('late', [reviewPage]))
+    await flushPromises()
+    expect(stillCurrent).toBe(false)
+    expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(false)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('does not revive a dismissed Messenger reconnect when the same account is reopened', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    const pending = deferred<ReturnType<typeof reconnectSelection>>()
+    mocks.messengerReconnect.mockReturnValueOnce(pending.promise)
+    await reconnect()
+    const [, , isCurrent, signal] = mocks.messengerReconnect.mock.calls[0]
+    expect(isCurrent()).toBe(true)
+    await view.get('[aria-labelledby="channel-settings-title"]').trigger('click')
+    expect(view.find('#channel-settings-title').exists()).toBe(false)
+    await view.get('[aria-label="Manage Review Page"]').trigger('click')
+    expect(view.get('#channel-settings-title').text()).toBe('Review Page')
+    const revived = isCurrent()
+    pending.resolve(reconnectSelection('dismissed', [reviewPage]))
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(false)
+    expect(revived).toBe(false)
+    expect(signal.aborted).toBe(true)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('new-dialog', [reviewPage]))
+    await reconnect()
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'new-dialog', '100', '200')
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('preserves Messenger reconnect across an automatic refresh of the same open account', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    const pending = deferred<ReturnType<typeof reconnectSelection>>()
+    mocks.messengerReconnect.mockReturnValueOnce(pending.promise)
+    await reconnect()
+    const [, , isCurrent, signal] = mocks.messengerReconnect.mock.calls[0]
+    mocks.accounts.mockResolvedValue({
+      data: { data: { accounts: [{
+        id: 'staged-account', name: 'Review Page refreshed', channel: 'messenger', provider: 'relay',
+        organization_id: 'organization-1',
+        external_account_id: '200', status: 'pending',
+        config: { meta_registry_managed: true, outbound_enabled: false, ai_reply_enabled: false },
+        capabilities: {}, last_error: '',
+      }] } },
+    })
+    window.dispatchEvent(new Event('focus'))
+    await vi.waitFor(() => {
+      expect(view.get('#channel-settings-title').text()).toBe('Review Page refreshed')
+    })
+    expect(isCurrent()).toBe(true)
+    expect(signal.aborted).toBe(false)
+    pending.resolve(reconnectSelection('still-open', [reviewPage]))
+    await flushPromises()
+    expect(view.get<HTMLSelectElement>('[data-testid="messenger-page-select"]').element.value).toBe('100:200')
+    expect(signal.aborted).toBe(false)
+    expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  async function holdFirstLogin() {
+    setInbox()
+    mocks.messengerStatus.mockResolvedValue(true)
+    const pending = deferred<ReturnType<typeof reconnectSelection>>()
+    mocks.messengerBegin.mockReturnValueOnce(pending.promise)
+    const view = await mountAndSelectConversation(true)
+    await openFacebook(view)
+    expect(view.find('[data-testid="messenger-cancel-facebook"]').exists()).toBe(true)
+    const [, current, signal] = mocks.messengerBegin.mock.calls[0]
+    return { view, current, signal, finish: async () => {
+      pending.resolve(reconnectSelection('late', [reviewPage]))
+      await flushPromises()
+    } }
+  }
+
+  it('retires the first Messenger login when the Connect panel closes and reopens', async () => {
+    const { view, current, signal, finish } = await holdFirstLogin()
+    const toggle = () => view.findAll('button').find(button => button.text().trim() === 'Connect')!
+    await toggle().trigger('click')
+    expect(view.find('[data-testid="channel-connect-type"]').exists()).toBe(false)
+    await toggle().trigger('click')
+    const revived = current()
+    await finish()
+    expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(false)
+    expect(revived).toBe(false)
+    expect(signal.aborted).toBe(true)
+    expect(view.get<HTMLButtonElement>('[data-testid="messenger-connect-facebook"]').element.disabled).toBe(false)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('retires the first Messenger login when staff switch channels and return', async () => {
+    const { view, current, signal, finish } = await holdFirstLogin()
+    const channel = view.get('[data-testid="channel-connect-type"]')
+    await channel.setValue('email')
+    await channel.setValue('messenger')
+    const revived = current()
+    await finish()
+    expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(false)
+    expect(revived).toBe(false)
+    expect(signal.aborted).toBe(true)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('localizes the first Messenger authorization title and preserves the error detail', async () => {
+    setInbox()
+    mocks.messengerStatus.mockResolvedValue(true)
+    mocks.messengerBegin.mockRejectedValueOnce(new Error('Synthetic login failure'))
+    const view = await mountAndSelectConversation(true)
+    const previous = i18n.global.locale.value
+    try {
+      i18n.global.locale.value = 'hi'
+      await openFacebook(view)
+      const notice = view.find('[data-testid="messenger-authorization-error"]')
+      expect(notice.exists()).toBe(true)
+      expect(notice.attributes('role')).toBe('alert')
+      expect(notice.text()).toContain('Messenger को अनुमति देने की प्रक्रिया पूरी नहीं हुई')
+      expect(notice.text()).toContain('Synthetic login failure')
+      expect(mocks.toastError).not.toHaveBeenCalled()
+      const button = view.get<HTMLButtonElement>('[data-testid="messenger-connect-facebook"]')
+      expect(button.attributes('aria-describedby')).toBe(notice.attributes('id'))
+      expect(button.element.disabled).toBe(false)
+      expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    } finally {
+      i18n.global.locale.value = previous
+    }
+  })
+
+  it('localizes the Messenger reconnect title and preserves the response detail', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockRejectedValueOnce({
+      isAxiosError: true,
+      response: { status: 409, data: { message: 'Synthetic retry detail', error_type: 'common.save' } },
+    })
+    const previous = i18n.global.locale.value
+    try {
+      i18n.global.locale.value = 'es'
+      await reconnect()
+      const notice = view.get('[data-testid="messenger-reconnect-error"]')
+      expect(notice.text()).toContain('No se pudo volver a conectar Messenger')
+      expect(notice.text()).toContain('Synthetic retry detail')
+      expect(notice.attributes('role')).toBe('alert')
+      expect(mocks.toastError).not.toHaveBeenCalled()
+      expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    } finally {
+      i18n.global.locale.value = previous
+    }
+  })
+
+  it('removes the first login error across retries, channel changes and panel reopens', async () => {
+    setInbox()
+    mocks.messengerStatus.mockResolvedValue(true)
+    const pending = deferred<void>()
+    mocks.messengerBegin.mockRejectedValueOnce(new Error('First failure'))
+      .mockImplementationOnce(async () => {
+        await pending.promise
+        throw new Error('Second failure')
+      })
+      .mockRejectedValueOnce(new Error('Third failure'))
+    const view = await mountAndSelectConversation(true)
+    const notice = () => view.find('[data-testid="messenger-authorization-error"]')
+    const retry = () => view.get('[data-testid="messenger-connect-facebook"]')
+    await openFacebook(view)
+    expect(notice().exists()).toBe(true)
+    await retry().trigger('click')
+    expect(notice().exists()).toBe(false)
+    expect(retry().attributes('aria-describedby')).toBeUndefined()
+    pending.resolve()
+    await flushPromises()
+    expect(notice().text()).toContain('Second failure')
+    const channel = view.get('[data-testid="channel-connect-type"]')
+    await channel.setValue('email')
+    await channel.setValue('messenger')
+    expect(notice().exists()).toBe(false)
+    await retry().trigger('click')
+    await flushPromises()
+    expect(notice().text()).toContain('Third failure')
+    const toggle = () => view.findAll('button').find(button => button.text().trim() === 'Connect')!
+    await toggle().trigger('click')
+    await toggle().trigger('click')
+    expect(notice().exists()).toBe(false)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(3)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('allows a fresh first login after callback timeout without checking a nonexistent selection', async () => {
+    setInbox()
+    mocks.messengerStatus.mockResolvedValue(true)
+    mocks.messengerBegin.mockRejectedValueOnce(new Error('Messenger setup timed out'))
+      .mockResolvedValueOnce(reconnectSelection('fresh', [reviewPage]))
+    const view = await mountAndSelectConversation(true)
+    const reads = mocks.accounts.mock.calls.length
+    await openFacebook(view)
+    expect(view.find('[data-testid="messenger-authorization-error"]').exists()).toBe(true)
+    expect(view.get('[data-testid="messenger-authorization-error"]').text()).toContain('Messenger setup timed out')
+    expect(mocks.toastError).not.toHaveBeenCalled()
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads)
+    await view.get('[data-testid="messenger-connect-facebook"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-authorization-error"]').exists()).toBe(false)
+    expect(view.get<HTMLSelectElement>('[data-testid="messenger-page-select"]').element.value).toBe('100:200')
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  function savedPageResponse() {
+    const page = {
+      id: 'saved', name: 'Review Page', channel: 'messenger', provider: 'relay', external_account_id: '200', status: 'pending',
+      organization_id: 'organization-1',
+      config: { meta_registry_managed: true, outbound_enabled: false, ai_reply_enabled: false },
+      capabilities: {}, last_error: 'Subscription unknown', meta_subscription_reconciliation_required: true,
+    }
+    return { data: { data: { accounts: [{ ...page, id: 'other', external_account_id: '201' }, page] } } }
+  }
+
+  async function openMessengerReconciliation(desired = 'subscribed') {
+    setInbox()
+    mocks.messengerStatus.mockResolvedValue(true)
+    const page = { ...savedPageResponse().data.data.accounts[1], meta_subscription_reconciliation_desired_state: desired }
+    mocks.accounts.mockResolvedValue({ data: { data: { accounts: [page] } } })
+    const confirm = vi.fn(() => true)
+    vi.stubGlobal('confirm', confirm)
+    const view = await mountAndSelectConversation(true)
+    await view.get('[aria-label="Manage Review Page"]').trigger('click')
+    const reconcile = async () => {
+      await view.get('[data-testid="messenger-reconcile-subscription"]').trigger('click')
+      await flushPromises()
+    }
+    return { view, reconcile, confirm, page }
+  }
+
+  it.each([
+    { label: '504', status: 504, outcome: 'pending' },
+    { label: '502', status: 502, outcome: 'still required' },
+    { label: '409', status: 409, outcome: 'missing after unsubscribe' },
+    { label: 'a lost response', status: 0, outcome: 'active' },
+  ])('rechecks only the original Messenger account after reconciliation reports $label', async ({ status, outcome }) => {
+    const missing = outcome === 'missing after unsubscribe'
+    const { view, reconcile, page } = await openMessengerReconciliation(missing ? 'unsubscribed' : 'subscribed')
+    const reads = mocks.accounts.mock.calls.length
+    const conversations = mocks.conversations.mock.calls.length
+    const pending = deferred<unknown>()
+    mocks.conversations.mockReturnValue(pending.promise)
+    mocks.messengerReconcile.mockRejectedValueOnce(status
+      ? { isAxiosError: true, response: { status, data: {} } }
+      : new Error('Response lost'))
+    const current = outcome === 'still required' ? page : {
+      ...page, status: outcome, last_error: '', meta_subscription_reconciliation_required: false,
+    }
+    mocks.accounts.mockResolvedValue({ data: { data: { accounts: missing ? [] : [current] } } })
+    try {
+      await reconcile()
+      expect(mocks.messengerReconcile).toHaveBeenCalledExactlyOnceWith('saved', 'organization-1')
+      expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+      expect(mocks.conversations).toHaveBeenCalledTimes(conversations)
+      expect(view.find('[aria-labelledby="channel-settings-title"]').exists()).toBe(false)
+      const banner = view.get('[data-testid="messenger-save-review"]')
+      expect(banner.text()).toContain(missing ? 'original connection' : 'Page 200 is listed')
+      expect(banner.find('[data-testid="messenger-review-settings"]').exists()).toBe(!missing)
+      if (!missing) {
+        await banner.get('[data-testid="messenger-review-settings"]').trigger('click')
+        expect(view.get('[aria-labelledby="channel-settings-title"]').text()).toContain('Facebook-managed Page 200')
+        expect(view.find('[data-testid="messenger-reconcile-subscription"]').exists()).toBe(outcome === 'still required')
+      }
+      expect(mocks.toastError).not.toHaveBeenCalledWith('Messenger subscription was not reconciled', expect.anything())
+      expect(mocks.toastSuccess).not.toHaveBeenCalled()
+      expect(mocks.testAccount).not.toHaveBeenCalled()
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+      expect(mocks.messengerBegin).not.toHaveBeenCalled()
+      expect(mocks.messengerReconnect).not.toHaveBeenCalled()
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    } finally {
+      pending.resolve({ data: { data: { conversations: [] } } })
+      await flushPromises()
+    }
+  })
+
+
+  describe('confirmed Messenger reconciliation', () => {
+    function confirmed(state = 'subscribed') {
+      return {
+        status: 200,
+        data: { status: 'success', data: { reconciled: true, account_id: 'saved', subscription_state: state } },
+      }
+    }
+
+    it.each(['subscribed', 'unsubscribed'])('retries only the account read after a confirmed %s response', async (desired) => {
+      const { view, page, reconcile, confirm } = await openMessengerReconciliation(desired)
+      const reads = mocks.accounts.mock.calls.length
+      const threads = mocks.conversations.mock.calls.length
+      mocks.messengerReconcile.mockResolvedValueOnce(confirmed(desired))
+      mocks.accounts.mockRejectedValueOnce(new Error('Account refresh failed'))
+      await reconcile()
+      expect(mocks.toastSuccess).toHaveBeenCalledTimes(1)
+      expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('Subscription updated for Facebook Page 200')
+      await view.get('[aria-label="Manage Review Page"]').trigger('click')
+      const settings = view.get('[aria-labelledby="channel-settings-title"]')
+      expect(settings.get('[data-testid="messenger-reconcile-subscription"]').attributes('disabled')).toBeDefined()
+      await reconcile()
+      expect(confirm).toHaveBeenCalledTimes(1)
+      await settings.findAll('button').find(button => button.text().trim() === 'Close')!.trigger('click')
+      const updated = { ...page, last_error: '', meta_subscription_reconciliation_required: false }
+      const accounts = desired === 'subscribed' ? [updated] : []
+      mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts } } })
+      await view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+      await flushPromises()
+      expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+      expect(view.find('[aria-label="Manage Review Page"]').exists()).toBe(desired === 'subscribed')
+      expect(mocks.accounts).toHaveBeenCalledTimes(reads + 2)
+      expect(mocks.conversations).toHaveBeenCalledTimes(threads)
+      expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    })
+
+    it.each([
+      ['wrong account', { account_id: 'other' }],
+      ['opposite operation', { subscription_state: 'unsubscribed' }],
+      ['unknown operation', { subscription_state: 'other' }],
+      ['missing confirmation', { reconciled: undefined }],
+      ['string confirmation', { reconciled: 'true' }],
+      ['superseded operation', { reconciled: false }],
+    ])('reads status without declaring success for %s', async (_, fields) => {
+      const { view, reconcile } = await openMessengerReconciliation()
+      const response = confirmed()
+      Object.assign(response.data.data, fields)
+      mocks.messengerReconcile.mockResolvedValueOnce(response)
+      mocks.accounts.mockRejectedValueOnce(new Error('Account refresh failed'))
+      await reconcile()
+      expect(mocks.toastSuccess).not.toHaveBeenCalled()
+      expect(view.get('[data-testid="messenger-save-review"]').text()).not.toContain('Subscription updated')
+      expect(view.get('[data-testid="messenger-review-refresh"]').text()).toContain('Check connections')
+      expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+    })
+
+    it('uses the new account read even if a stale Inbox refresh completes later', async () => {
+      const { view, page, reconcile } = await openMessengerReconciliation()
+      const older = deferred<unknown>()
+      mocks.accounts.mockReturnValueOnce(older.promise)
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      const updated = { ...page, last_error: '', meta_subscription_reconciliation_required: false }
+      mocks.messengerReconcile.mockResolvedValueOnce(confirmed())
+      mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [updated] } } })
+      await reconcile()
+      const ready = view.text().includes('Test connection to continue')
+      older.resolve({ data: { data: { accounts: [page] } } })
+      await flushPromises()
+      expect(ready).toBe(true)
+      expect(view.text()).toContain('Test connection to continue')
+      expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+      expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+    })
+
+    it('requests an explicit status check when the automatic read still reports reconciliation', async () => {
+      const { view, reconcile } = await openMessengerReconciliation()
+      mocks.messengerReconcile.mockResolvedValueOnce(confirmed())
+      await reconcile()
+      const banner = view.get('[data-testid="messenger-save-review"]')
+      expect(banner.text()).toContain('Subscription updated for Facebook Page 200')
+      await banner.get('[data-testid="messenger-review-refresh"]').trigger('click')
+      await flushPromises()
+      await view.get('[aria-label="Manage Review Page"]').trigger('click')
+      expect(view.get('[data-testid="messenger-reconcile-subscription"]').attributes('disabled')).toBeUndefined()
+      expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not close unrelated settings when the original request completes', async () => {
+      const { view, page, reconcile } = await openMessengerReconciliation()
+      const pending = deferred<unknown>()
+      mocks.messengerReconcile.mockReturnValueOnce(pending.promise)
+      await reconcile()
+      const settings = view.get('[aria-labelledby="channel-settings-title"]')
+      await settings.findAll('button').find(button => button.text().trim() === 'Close')!.trigger('click')
+      const other = { ...page, id: 'elsewhere', external_account_id: '201', name: 'Other Page' }
+      mocks.accounts.mockResolvedValue({ data: { data: { accounts: [page, other] } } })
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      await view.get('[aria-label="Manage Other Page"]').trigger('click')
+      expect(view.get('[aria-labelledby="channel-settings-title"]').text()).toContain('Other Page')
+      pending.resolve(confirmed())
+      await flushPromises()
+      expect(view.get('[aria-labelledby="channel-settings-title"]').text()).toContain('Other Page')
+    })
+  })
+
+  it('shows the two-minute Messenger reconciliation advice while the recorded operation is in progress', async () => {
+    const { view, reconcile, page, confirm } = await openMessengerReconciliation()
+    const message = 'A Messenger subscription change is still in progress. Check connections again in two minutes.'
+    mocks.messengerReconcile.mockRejectedValueOnce({
+      isAxiosError: true, response: { status: 409, data: { error_type: 'messenger_subscription_in_progress', message: 'Server text' } },
+    })
+    const reads = mocks.accounts.mock.calls.length
+    await reconcile()
+    const banner = view.get('[data-testid="messenger-save-review"]')
+    expect(banner.text()).toContain(message)
+    expect(banner.text()).not.toContain('Server text')
+    expect(banner.text()).not.toContain('Close')
+    await banner.get('[data-testid="messenger-review-settings"]').trigger('click')
+    const settings = view.get('[aria-labelledby="channel-settings-title"]')
+    expect(settings.get('[data-testid="messenger-reconcile-subscription"]').attributes('disabled')).toBeDefined()
+    await reconcile()
+    expect(confirm).toHaveBeenCalledTimes(1)
+    await settings.findAll('button').find(button => button.text().trim() === 'Close')!.trigger('click')
+    const refresh = async () => {
+      await banner.get('[data-testid="messenger-review-refresh"]').trigger('click')
+      await flushPromises()
+    }
+    mocks.accounts.mockRejectedValueOnce(new Error('Refresh failed'))
+    await refresh()
+    expect(banner.text()).toContain(message)
+    mocks.accounts.mockResolvedValue({ data: { data: { accounts: [page] } } })
+    await refresh()
+    expect(banner.text()).not.toContain(message)
+    expect(banner.text()).toContain('Page 200 is listed')
+    await banner.get('[data-testid="messenger-review-settings"]').trigger('click')
+    expect(view.get('[data-testid="messenger-reconcile-subscription"]').attributes('disabled')).toBeUndefined()
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads + 3)
+    expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+    expect(mocks.toastSuccess).not.toHaveBeenCalled()
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('does not infer a pending Messenger reconciliation from a plain 409 message', async () => {
+    const { view, reconcile } = await openMessengerReconciliation()
+    const message = 'A Messenger subscription change is still in progress. Check connections again in two minutes.'
+    mocks.messengerReconcile.mockRejectedValueOnce({ isAxiosError: true, response: { status: 409, data: { message } } })
+    await reconcile()
+    const banner = view.get('[data-testid="messenger-save-review"]')
+    expect(banner.text()).not.toContain(message)
+    expect(banner.text()).toContain('Page 200 is listed')
+    await banner.get('[data-testid="messenger-review-settings"]').trigger('click')
+    expect(view.get('[data-testid="messenger-reconcile-subscription"]').attributes('disabled')).toBeUndefined()
+    expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps Messenger reconciliation read-only until a fresh account check succeeds', async () => {
+    const { view, reconcile, page, confirm } = await openMessengerReconciliation()
+    mocks.messengerReconcile.mockRejectedValueOnce({ isAxiosError: true, response: { status: 504, data: {} } })
+    mocks.accounts.mockRejectedValue(new Error('Could not refresh accounts'))
+    await reconcile()
+    expect(view.find('[data-testid="messenger-review-refresh"]').exists()).toBe(true)
+    await view.get('[aria-label="Manage Review Page"]').trigger('click')
+    const settings = view.get('[aria-labelledby="channel-settings-title"]')
+    expect(settings.get('[data-testid="messenger-reconcile-subscription"]').attributes('disabled')).toBeDefined()
+    await reconcile()
+    expect(confirm).toHaveBeenCalledTimes(1)
+    await settings.findAll('button').find(button => button.text().trim() === 'Close')!.trigger('click')
+    const refresh = async () => {
+      await view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+      await flushPromises()
+    }
+    const mismatches = [{ ...page, id: 'replacement' }, { ...page, external_account_id: '201' }]
+    mocks.accounts.mockResolvedValue({ data: { data: { accounts: mismatches } } })
+    await refresh()
+    expect(view.find('[data-testid="messenger-review-settings"]').exists()).toBe(false)
+    mocks.accounts.mockResolvedValue({ data: { data: { accounts: [page] } } })
+    await refresh()
+    await view.get('[data-testid="messenger-review-settings"]').trigger('click')
+    expect(view.get('[data-testid="messenger-reconcile-subscription"]').attributes('disabled')).toBeUndefined()
+    expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('discards a late Messenger reconciliation check when the workspace changes', async () => {
+    const { view, reconcile } = await openMessengerReconciliation()
+    const old = deferred<unknown>()
+    mocks.messengerReconcile.mockRejectedValueOnce({ isAxiosError: true, response: { status: 502, data: {} } })
+    mocks.accounts.mockReturnValue(old.promise)
+    await reconcile()
+    const check = view.find('[data-testid="messenger-review-refresh"]')
+    const checking = check.exists() && check.attributes('disabled') !== undefined
+    mocks.accounts.mockResolvedValue({ data: { data: { accounts: [] } } })
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    await flushPromises()
+    old.resolve(savedPageResponse())
+    await flushPromises()
+    expect(checking).toBe(true)
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+    expect(view.find('[aria-label="Manage Review Page"]').exists()).toBe(false)
+    expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('leaves Messenger reconciliation manual after cancellation and a permission refusal', async () => {
+    const { view, reconcile, confirm } = await openMessengerReconciliation()
+    const reads = mocks.accounts.mock.calls.length
+    confirm.mockReturnValueOnce(false)
+    await reconcile()
+    expect(mocks.messengerReconcile).not.toHaveBeenCalled()
+    mocks.messengerReconcile.mockRejectedValueOnce({ isAxiosError: true, response: { status: 403, data: {} } })
+    await reconcile()
+    expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads)
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+    expect(view.find('[data-testid="messenger-reconcile-subscription"]').exists()).toBe(true)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  async function loseFirstSelection(view: VueWrapper) {
+    mocks.messengerSelect.mockRejectedValueOnce({ isAxiosError: true, response: { status: 504, data: {} } })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(false)
+    expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'selection-1', '100', '200')
+  }
+
+  it('shows the newly connected Messenger Page when the conversation list fails', async () => {
+    const view = await startMessengerSelection()
+    const reads = mocks.accounts.mock.calls.length
+    const page = {
+      ...savedPageResponse().data.data.accounts[1],
+      last_error: '', meta_subscription_reconciliation_required: false,
+    }
+    mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [page] } } })
+    mocks.conversations.mockRejectedValueOnce(new Error('Conversation list unavailable'))
+    mocks.messengerSelect.mockResolvedValueOnce(pendingMessengerResult())
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(view.find('[aria-label="Manage Review Page"]').exists()).toBe(true)
+    expect(view.text()).toContain('Test connection to continue')
+    expect(view.text()).toContain('Customer One')
+    expect(mocks.toastError).toHaveBeenCalledWith('Conversations could not be loaded', 'Conversation list unavailable')
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'selection-1', '100', '200')
+    expect(mocks.testAccount).not.toHaveBeenCalled()
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  async function loseReconnectSelection(view: VueWrapper, status = 504) {
+    mocks.messengerSelect.mockRejectedValueOnce({ isAxiosError: true, response: { status, data: {} } })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(false)
+  }
+
+  it('opens refreshed Page settings after a reconnect timeout without waiting for conversations', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('reconnect', [reviewPage]))
+    await reconnect()
+    const delayed = deferred<unknown>()
+    const before = mocks.conversations.mock.calls.length
+    mocks.conversations.mockReturnValueOnce(delayed.promise)
+    const page = { ...savedPageResponse().data.data.accounts[1], id: 'staged-account' }
+    mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [page] } } })
+    try {
+      await loseReconnectSelection(view)
+      expect(view.text()).toContain('Subscription needs reconciliation')
+      await view.get('[data-testid="messenger-review-settings"]').trigger('click')
+      expect(view.get('[aria-labelledby="channel-settings-title"]').text()).toContain('Facebook-managed Page 200')
+      expect(view.find('[data-testid="messenger-reconcile-subscription"]').exists()).toBe(true)
+      expect(mocks.conversations).toHaveBeenCalledTimes(before)
+      expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'reconnect', '100', '200')
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+      expect(mocks.testAccount).not.toHaveBeenCalled()
+    } finally {
+      delayed.resolve({ data: { data: { conversations: [] } } })
+      await flushPromises()
+    }
+  })
+
+  it('rechecks a lost reconnect only for the original account and Page, without a second login', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('reconnect', [reviewPage]))
+    await reconnect()
+    mocks.accounts.mockRejectedValueOnce(new Error('Could not read accounts'))
+    await loseReconnectSelection(view, 502)
+    expect(view.text()).toContain('Check connections')
+    expect(view.find('[data-testid="messenger-review-settings"]').exists()).toBe(false)
+    await view.get('[aria-label="Manage Review Page"]').trigger('click')
+    const settings = view.get('[aria-labelledby="channel-settings-title"]')
+    const retry = settings.findAll('button').find(button => button.text().trim() === 'Reconnect Facebook')
+    expect(retry?.attributes('disabled')).toBeDefined()
+    await settings.findAll('button').find(button => button.text().trim() === 'Close')!.trigger('click')
+    const page = savedPageResponse().data.data.accounts[1]
+    const wrongPage = { ...page, id: 'staged-account', external_account_id: '201' }
+    mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [page, wrongPage] } } })
+    await view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-review-settings"]').exists()).toBe(false)
+    expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('original connection')
+    const original = { ...page, id: 'staged-account' }
+    mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [original] } } })
+    await view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+    await flushPromises()
+    expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('Page 200 is listed')
+    expect(view.find('[data-testid="messenger-review-settings"]').exists()).toBe(true)
+    expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('shows the delayed Messenger account after a reconnect timeout and conversation failure', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('reconnect', [reviewPage]))
+    await reconnect()
+    const reads = mocks.accounts.mock.calls.length
+    const pending = deferred<unknown>()
+    mocks.messengerSelect.mockRejectedValueOnce({ isAxiosError: true, response: { status: 504, data: {} } })
+    mocks.accounts.mockReturnValueOnce(pending.promise)
+    mocks.conversations.mockRejectedValueOnce(new Error('Conversation list unavailable'))
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    const page = { ...savedPageResponse().data.data.accounts[1], id: 'staged-account' }
+    pending.resolve({ data: { data: { accounts: [page] } } })
+    await flushPromises()
+
+    expect(view.text().includes('Subscription needs reconciliation')).toBe(true)
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(false)
+    await view.get('[aria-label="Manage Review Page"]').trigger('click')
+    expect(view.get('[aria-labelledby="channel-settings-title"]').text()).toContain('Facebook-managed Page 200')
+    expect(view.find('[data-testid="messenger-reconcile-subscription"]').exists()).toBe(true)
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+    expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'reconnect', '100', '200')
+    expect(mocks.testAccount).not.toHaveBeenCalled()
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('ignores a delayed account refresh from the prior workspace after a successful Messenger link', async () => {
+    const view = await startMessengerSelection()
+    const pending = deferred<unknown>()
+    mocks.accounts.mockReturnValueOnce(pending.promise).mockResolvedValue({ data: { data: { accounts: [] } } })
+    mocks.conversations.mockRejectedValueOnce(new Error('Old conversation list unavailable'))
+    mocks.messengerSelect.mockResolvedValueOnce(pendingMessengerResult())
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    await flushPromises()
+    pending.resolve(savedPageResponse())
+    await flushPromises()
+
+    expect(view.find('[aria-label="Manage Review Page"]').exists()).toBe(false)
+    expect(mocks.toastError).not.toHaveBeenCalledWith('Conversations could not be loaded', 'Old conversation list unavailable')
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('keeps the last account list when both Messenger follow-up reads fail', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('reconnect', [reviewPage]))
+    await reconnect()
+    mocks.accounts.mockRejectedValueOnce(new Error('Account list unavailable'))
+    mocks.conversations.mockRejectedValueOnce(new Error('Conversation list unavailable'))
+    mocks.messengerSelect.mockResolvedValueOnce(pendingMessengerResult())
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+
+    expect(view.find('[aria-label="Manage Review Page"]').exists()).toBe(true)
+    expect(mocks.toastError).toHaveBeenCalledWith('Channels could not be loaded', 'Account list unavailable')
+    expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'reconnect', '100', '200')
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('shows the saved Messenger Page after a selection timeout even when conversations cannot load', async () => {
+    const view = await startMessengerSelection()
+    mocks.accounts.mockResolvedValue(savedPageResponse())
+    mocks.conversations.mockRejectedValue(new Error('Transcript service unavailable'))
+    const reads = mocks.conversations.mock.calls.length
+    await loseFirstSelection(view)
+    expect(view.text()).toContain('Subscription needs reconciliation')
+    expect(mocks.conversations).toHaveBeenCalledTimes(reads)
+    await view.get('[data-testid="messenger-review-settings"]').trigger('click')
+    expect(view.get('[aria-labelledby="channel-settings-title"]').text()).toContain('Facebook-managed Page 200')
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('keeps the setup reference in the Page review through a failed read and a read-only retry', async () => {
+    const view = await startMessengerSelection([reviewPage], 'MR-12ab34cd56ef')
+    const banner = () => view.get('[data-testid="messenger-save-review"]')
+    mocks.accounts.mockRejectedValueOnce(new Error('Offline'))
+    await loseFirstSelection(view)
+    expect(banner().text()).toContain('Support reference MR-12ab34cd56ef')
+    const pending = deferred<ReturnType<typeof savedPageResponse>>()
+    mocks.accounts.mockReturnValueOnce(pending.promise)
+    await banner().get('[data-testid="messenger-review-refresh"]').trigger('click')
+    expect(banner().text()).toContain('MR-12ab34cd56ef')
+    pending.resolve(savedPageResponse())
+    await flushPromises()
+    expect(banner().text()).toContain('Page 200 is listed')
+    expect(banner().text()).toContain('Support reference MR-12ab34cd56ef')
+    const original = i18n.global.locale.value
+    try {
+      i18n.global.locale.value = 'es'
+      await nextTick()
+      expect(banner().text()).toContain('Referencia de soporte MR-12ab34cd56ef')
+    } finally {
+      i18n.global.locale.value = original
+    }
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    await flushPromises()
+    expect(view.text()).not.toContain('MR-12ab34cd56ef')
+  })
+
+  it('keeps only the original reference for an ambiguous Page response until a fresh login', async () => {
+    const view = await startMessengerSelection([reviewPage], 'MR-123456abcdef')
+    mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [] } } })
+    mocks.messengerSelect.mockResolvedValueOnce({
+      status: 200, data: { status: 'success', data: { support_reference: 'MR-abcdef123456' } },
+    })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    const banner = view.get('[data-testid="messenger-save-review"]')
+    expect(banner.text()).toContain('Page 200 is not listed')
+    expect(banner.text()).toContain('Support reference MR-123456abcdef')
+    expect(banner.text()).not.toContain('MR-abcdef123456')
+    await openFacebook(view)
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+    expect(view.text()).not.toContain('MR-123456abcdef')
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+  })
+
+  it('omits invalid setup references from the Page review', async () => {
+    const view = await startMessengerSelection([reviewPage], 'MR-123456abcdef extra')
+    await loseFirstSelection(view)
+    const banner = view.get('[data-testid="messenger-save-review"]')
+    expect(banner.text()).not.toContain('Support reference')
+    expect(banner.text()).not.toContain('MR-123456abcdef')
+  })
+
+  it('keeps reconnect guidance by the retry button for this opening of the account only', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockRejectedValueOnce(new Error('Timeout. Support reference MR-bb1234567890'))
+    await reconnect()
+    const settings = view.get('[aria-labelledby="channel-settings-title"]')
+    const notice = settings.get('[data-testid="messenger-reconnect-error"]')
+    const retry = settings.findAll('button').find(button => button.text().trim() === 'Reconnect Facebook')!
+    expect(notice.text()).toContain('MR-bb1234567890')
+    expect(retry.attributes('aria-describedby')).toBe(notice.attributes('id'))
+    expect(retry.attributes('disabled')).toBeUndefined()
+    await settings.findAll('button').find(button => button.text().trim() === 'Close')!.trigger('click')
+    await view.get('[aria-label="Manage Review Page"]').trigger('click')
+    expect(view.find('[data-testid="messenger-reconnect-error"]').exists()).toBe(false)
+    expect(view.text()).not.toContain('MR-bb1234567890')
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('retries only the account read if the first Messenger save result cannot be checked', async () => {
+    const view = await startMessengerSelection()
+    mocks.accounts.mockRejectedValueOnce(new Error('Account read failed'))
+    await loseFirstSelection(view)
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(true)
+    await openMessengerSetup(view)
+    expect(view.get<HTMLButtonElement>('[data-testid="messenger-connect-facebook"]').element.disabled).toBe(true)
+    const reads = mocks.accounts.mock.calls.length
+    mocks.accounts.mockResolvedValue(savedPageResponse())
+    await view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+    expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('Page 200 is listed')
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('shows the initial Inbox when the switcher persists the same home workspace during load', async () => {
+    const { selectedAccount } = setInbox()
+    expect(localStorage.getItem(SELECTED_ORGANIZATION_STORAGE_KEY)).toBeNull()
+    mocks.accounts.mockImplementationOnce(async () => {
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-1')
+      return { data: { data: { accounts: [selectedAccount] } } }
+    })
+    const view = await mountAndSelectConversation()
+    expect(view.text()).toContain('Customer One')
+    expect(mocks.conversations).toHaveBeenCalledTimes(1)
+  })
+
+  it.each(['before retry', 'during retry', 'mixed rows', 'missing workspace'])(
+    'keeps a timed-out Messenger save unresolved when another workspace intervenes (%s)',
+    async phase => {
+      const view = await startMessengerSelection()
+      mocks.accounts.mockRejectedValueOnce(new Error('Offline'))
+      await loseFirstSelection(view)
+      const check = () => view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+      const banner = () => view.get('[data-testid="messenger-save-review"]').text()
+      const reads = mocks.accounts.mock.calls.length
+      const key = SELECTED_ORGANIZATION_STORAGE_KEY
+      const original = localStorage.getItem(key)
+      const pending = deferred<unknown>()
+      mocks.accounts.mockReturnValue(pending.promise)
+      try {
+        // The original tab still has the same Pinia selection and signed-in user.
+        if (phase === 'before retry') localStorage.setItem(key, 'organization-2')
+        await check()
+        if (phase === 'during retry') localStorage.setItem(key, 'organization-2')
+        const rows = savedPageResponse().data.data.accounts.map((row, i) => ({
+          ...row, organization_id: phase === 'missing workspace' ? undefined : i ? 'organization-2' : 'organization-1',
+        }))
+        pending.resolve({ data: { data: { accounts: phase.endsWith('retry') ? [] : rows } } })
+        await flushPromises()
+        expect(banner()).toContain('may already be saved')
+        expect(mocks.accounts).toHaveBeenCalledTimes(reads + (phase === 'before retry' ? 0 : 1))
+        expect(view.find('[data-testid="messenger-review-settings"]').exists()).toBe(false)
+        await openMessengerSetup(view)
+        expect(view.get<HTMLButtonElement>('[data-testid="messenger-connect-facebook"]').element.disabled).toBe(true)
+      } finally {
+        if (original === null) localStorage.removeItem(key)
+        else localStorage.setItem(key, original)
+      }
+      mocks.accounts.mockResolvedValue(savedPageResponse())
+      await check()
+      await flushPromises()
+      expect(banner()).toContain('Page 200 is listed')
+      expect(mocks.accounts.mock.calls.at(-1)?.[0]).toMatchObject({ organizationId: 'organization-1' })
+      expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  it.each(['workspace', 'user', 'foreign row'])(
+    'keeps the confirmed Page when a partial Inbox refresh is stale (%s)',
+    async change => {
+      const view = await startMessengerSelection()
+      const pending = deferred<unknown>()
+      mocks.accounts.mockReturnValueOnce(pending.promise)
+      mocks.conversations.mockRejectedValueOnce(new Error('Unavailable'))
+      mocks.messengerSelect.mockResolvedValueOnce(pendingMessengerResult())
+      await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+      await flushPromises()
+      const key = change === 'user' ? 'user' : SELECTED_ORGANIZATION_STORAGE_KEY
+      const original = localStorage.getItem(key)
+      try {
+        if (change === 'workspace') localStorage.setItem(key, 'organization-2')
+        if (change === 'user') localStorage.setItem(key, JSON.stringify({ id: 'other', organization_id: 'organization-1' }))
+        const page = {
+          ...savedPageResponse().data.data.accounts[1],
+          name: 'Foreign Page',
+          organization_id: change === 'foreign row' ? 'organization-2' : 'organization-1',
+        }
+        pending.resolve({ data: { data: { accounts: [page] } } })
+        await flushPromises()
+        expect(view.find('[aria-label="Manage Foreign Page"]').exists()).toBe(false)
+        expect(view.find('[aria-label="Manage Review Page"]').exists()).toBe(true)
+        expect(view.text()).toContain('Customer One')
+        expect(mocks.accounts.mock.calls.at(-1)?.[0]).toMatchObject({ organizationId: 'organization-1' })
+        expect(mocks.conversations.mock.calls.at(-1)?.[1]).toMatchObject({ organizationId: 'organization-1' })
+      } finally {
+        if (original === null) localStorage.removeItem(key)
+        else localStorage.setItem(key, original)
+      }
+    },
+  )
+
+  it('distinguishes an unavailable Messenger account list from a verified empty response', async () => {
+    const view = await startMessengerSelection()
+    mocks.accounts.mockResolvedValueOnce({ data: { data: {} } })
+    await loseFirstSelection(view)
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(true)
+    expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('may already be saved')
+    mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [] } } })
+    await view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+    await flushPromises()
+    expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('Page 200 is not listed')
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    await openFacebook(view)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(2)
+    expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(true)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+  })
+
+  it('keeps a verified Messenger account visible when an earlier inbox refresh finishes late', async () => {
+    const view = await startMessengerSelection()
+    const old = deferred<unknown>()
+    mocks.accounts.mockReturnValueOnce(old.promise).mockResolvedValue(savedPageResponse())
+    await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+    await flushPromises()
+    await loseFirstSelection(view)
+    const visible = view.find('[data-testid="messenger-review-settings"]').exists()
+    old.resolve({ data: { data: { accounts: [] } } })
+    await flushPromises()
+    expect(visible).toBe(true)
+    expect(view.find('[data-testid="messenger-review-settings"]').exists()).toBe(true)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+  })
+
+  it('discards a late Messenger save check after a workspace change', async () => {
+    const view = await startMessengerSelection()
+    const old = deferred<unknown>()
+    mocks.accounts.mockReturnValueOnce(old.promise)
+    await loseFirstSelection(view)
+    const reviewing = view.find('[data-testid="messenger-save-review"]').exists()
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    await flushPromises()
+    old.resolve(savedPageResponse())
+    await flushPromises()
+    expect(reviewing).toBe(true)
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+    expect(view.find('[aria-label="Manage Review Page"]').exists()).toBe(false)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+  })
+
+  async function startMessengerSelection(pages: MetaMessengerPage[] = [reviewPage], reference?: string, expiresAt?: string) {
+    setInbox()
+    mocks.messengerStatus.mockResolvedValue(true)
+    mocks.messengerBegin.mockImplementation(async () => ({
+      session_id: `selection-${mocks.messengerBegin.mock.calls.length}`,
+      workspace: { organization_id: 'organization-1' },
+      pages,
+      expires_at: expiresAt ?? new Date(Date.now() + 600_000).toISOString(),
+      support_reference: reference,
+    }))
+    const view = await mountAndSelectConversation(true)
+    await openFacebook(view)
+    return view
+  }
+
+  async function openMessengerSetup(view: VueWrapper) {
+    await view.findAll('button').find(button => button.text().trim() === 'Connect')!.trigger('click')
+    await view.get('[data-testid="channel-connect-type"]').setValue('messenger')
+  }
+
+  it('rechecks Messenger setup after a status timeout without opening Facebook or selecting a Page', async () => {
+    setInbox()
+    const retry = deferred<boolean>()
+    mocks.messengerStatus
+      .mockRejectedValueOnce({ isAxiosError: true, response: { status: 504 } })
+      .mockReturnValueOnce(retry.promise)
+    const view = await mountAndSelectConversation(true)
+    await openMessengerSetup(view)
+    const panel = () => view.get('[data-testid="messenger-onboarding-unavailable"]')
+    expect(panel().text()).toContain('We couldn’t check Messenger setup')
+    expect(panel().text()).not.toContain('administrator must enable')
+    expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
+    expect(mocks.messengerStatus).toHaveBeenCalledExactlyOnceWith('organization-1')
+    await panel().get('[data-testid="messenger-retry-status"]').trigger('click')
+    expect(panel().text()).toContain('Checking Messenger setup')
+    expect(view.find('[data-testid="messenger-retry-status"]').exists()).toBe(false)
+    expect(mocks.messengerStatus.mock.calls).toEqual([['organization-1'], ['organization-1']])
+    retry.resolve(true)
+    await flushPromises()
+    expect(view.get('[data-testid="messenger-connect-facebook"]').text()).toContain('Continue with Facebook')
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('keeps Messenger unavailable when a previous workspace status retry finishes late', async () => {
+    setInbox()
+    const previous = deferred<boolean>()
+    mocks.messengerStatus.mockResolvedValueOnce(false).mockReturnValueOnce(previous.promise)
+    const view = await mountAndSelectConversation(true)
+    await openMessengerSetup(view)
+    expect(view.get('[data-testid="messenger-onboarding-unavailable"]').text()).toContain('unavailable for this workspace')
+    await view.get('[data-testid="messenger-retry-status"]').trigger('click')
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    await flushPromises()
+    expect(mocks.messengerStatus).toHaveBeenLastCalledWith('organization-2')
+    previous.resolve(true)
+    await flushPromises()
+    await openMessengerSetup(view)
+    expect(view.get('[data-testid="messenger-onboarding-unavailable"]').text()).toContain('unavailable for this workspace')
+    expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+  })
+
+  it('shows an unavailable workspace when Messenger status returns 404', async () => {
+    setInbox()
+    mocks.messengerStatus.mockRejectedValueOnce({ isAxiosError: true, response: { status: 404 } })
+    const view = await mountAndSelectConversation(true)
+    await openMessengerSetup(view)
+    expect(view.get('[data-testid="messenger-onboarding-unavailable"]').text()).toContain('unavailable for this workspace')
+    expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+  })
+
+  it('does not offer Messenger retry or login without integration write access', async () => {
+    setInbox()
+    mocks.hasPermission.mockImplementation((resource: string) => resource !== 'settings.integrations')
+    mocks.messengerStatus.mockRejectedValueOnce(new Error('temporary'))
+    const view = await mountAndSelectConversation(true)
+    await openMessengerSetup(view)
+    expect(view.get('[data-testid="messenger-onboarding-unavailable"]').text()).toContain('permission to edit channel accounts')
+    expect(view.find('[data-testid="messenger-retry-status"]').exists()).toBe(false)
+    expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+  })
+
+  async function openFacebook(view: VueWrapper) {
+    await openMessengerSetup(view)
+    await view.get('[data-testid="messenger-connect-facebook"]').trigger('click')
+    await flushPromises()
+  }
+
+  it.each(['backdrop', 'Page selector'])('keeps the pending Facebook connection stable at the %s', async control => {
+    const other = { ...reviewPage, business_id: '101', page_id: '201' }
+    const view = await startMessengerSelection([reviewPage, other])
+    const select = () => view.get<HTMLSelectElement>('[data-testid="messenger-page-select"]')
+    const confirm = () => view.get<HTMLButtonElement>('[data-testid="messenger-page-confirm"]')
+    await select().setValue('100:200')
+    const pending = deferred<void>()
+    mocks.messengerSelect.mockImplementationOnce(async () => {
+      await pending.promise
+      throw { isAxiosError: true, response: { status: 429 } }
+    })
+    await confirm().trigger('click')
+    try {
+      if (control === 'backdrop') {
+        await view.get('[aria-labelledby="messenger-page-title"]').trigger('click')
+        expect(view.find('[data-testid="messenger-page-select"]').exists()).toBe(true)
+      } else {
+        expect(select().element.disabled).toBe(true)
+      }
+      expect(mocks.messengerSelect.mock.calls).toEqual([['organization-1', 'selection-1', '100', '200']])
+    } finally {
+      pending.resolve()
+      await flushPromises()
+    }
+    expect(select().element.disabled).toBe(false)
+    expect(select().element.value).toBe('100:200')
+    expect(confirm().element.disabled).toBe(false)
+    await select().setValue('101:201')
+    await confirm().trigger('click')
+    await flushPromises()
+    expect(mocks.messengerSelect).toHaveBeenLastCalledWith('organization-1', 'selection-1', '101', '201')
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+  })
+
+  it('explains an empty Messenger inventory without suggesting a Page was saved', async () => {
+    const view = await startMessengerSelection([], 'MR-123456abcdef')
+    const dialog = view.get('[aria-labelledby="messenger-page-title"]')
+    const status = dialog.get('[data-testid="messenger-no-page"]')
+    expect(status.attributes('role')).toBe('status')
+    expect(status.text()).toContain('Facebook returned no Pages')
+    expect(status.text()).toContain('Support reference MR-123456abcdef')
+    expect(dialog.text()).not.toContain('After saving')
+    expect(dialog.find('select').exists()).toBe(false)
+    expect(dialog.find('[data-testid="messenger-page-confirm"]').exists()).toBe(false)
+    await dialog.findAll('button').find(button => button.text() === 'Close')!.trigger('click')
+    expect(view.find('[aria-labelledby="messenger-page-title"]').exists()).toBe(false)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  const unavailableReasons = [
+    ['client_access_only', 'client access'],
+    ['ownership_not_verified', 'Ownership unavailable'],
+    ['system_user_assignment_missing', 'assigned to this integration'],
+    ['page_token_missing', 'Facebook login'],
+    ['permission_target_mismatch', 'include this Page'],
+    ['required_page_tasks_missing', 'messaging and moderation'],
+  ] as const
+
+  it('explains each blocked Page with its exact IDs and keeps unavailable selections disabled', async () => {
+    const pages = unavailableReasons.map(([reason], index) => ({
+      ...reviewPage, business_id: String(100 + index), page_id: String(200 + index),
+      selectable: false, disabled_reason: reason,
+    }))
+    const view = await startMessengerSelection(pages, 'MR-012345abcdef')
+    const dialog = view.get('[aria-labelledby="messenger-page-title"]')
+    expect(dialog.get('[data-testid="messenger-no-page"]').text()).toContain('Support reference MR-012345abcdef')
+    const help = dialog.get('[data-testid="messenger-unavailable-pages"]')
+    expect(help.attributes('open')).toBeDefined()
+    const entries = help.findAll('li')
+    expect(entries).toHaveLength(pages.length)
+    unavailableReasons.forEach(([code, guidance], index) => {
+      const entry = entries[index].text()
+      expect(entry).toContain('Page ID ' + (200 + index))
+      expect(entry).toContain('Portfolio ID ' + (100 + index))
+      expect(entry).toContain(guidance)
+      expect(dialog.text()).not.toContain(code)
+    })
+    expect(dialog.get<HTMLSelectElement>('select').element.disabled).toBe(true)
+    expect(dialog.get<HTMLButtonElement>('[data-testid="messenger-page-confirm"]').element.disabled).toBe(true)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('uses a general explanation for unknown reasons and missing portfolios', async () => {
+    const view = await startMessengerSelection([
+      { ...reviewPage, selectable: false, disabled_reason: 'unexpected_code' },
+      { ...reviewPage, business_id: undefined, page_id: '201' },
+    ], 'MR-012345abcdef invalid')
+    const dialog = view.get('[aria-labelledby="messenger-page-title"]')
+    expect(dialog.text()).not.toContain('unexpected_code')
+    expect(dialog.text()).not.toContain('MR-')
+    expect(dialog.text()).toContain('No Business Portfolio')
+    expect(dialog.get('[data-testid="messenger-unavailable-pages"]').findAll('li')).toHaveLength(2)
+    expect(dialog.get<HTMLButtonElement>('[data-testid="messenger-page-confirm"]').element.disabled).toBe(true)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it.each(['ar', 'es', 'hi', 'ta'] as const)('updates unavailable Page guidance in %s without another Facebook login', async locale => {
+    const view = await startMessengerSelection(unavailableReasons.map(([reason], index) => ({
+      ...reviewPage, page_id: String(200 + index), selectable: false, disabled_reason: reason,
+    })), 'MR-012345abcdef')
+    const previous = i18n.global.locale.value
+    const dialog = view.get('[aria-labelledby="messenger-page-title"]')
+    const entries = () => dialog.get('[data-testid="messenger-unavailable-pages"]').findAll('li p').map(row => row.text())
+    const english = entries()
+    try {
+      i18n.global.locale.value = locale
+      await flushPromises()
+      const localized = entries()
+      expect(localized).toHaveLength(6)
+      expect(new Set(localized).size).toBe(6)
+      localized.forEach((label, index) => {
+        expect(label).not.toBe(english[index])
+        expect(label).not.toContain('accounts.messengerPagePicker')
+        expect(label).not.toContain(unavailableReasons[index][0])
+      })
+      expect(dialog.get('[data-testid="messenger-no-page"]').text()).toContain('MR-012345abcdef')
+      expect(dialog.text()).not.toContain('No Page is ready to connect')
+      expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    } finally {
+      i18n.global.locale.value = previous
+    }
+  })
+
+  it('distinguishes identically named Pages and portfolios in the visible option text', async () => {
+    const view = await startMessengerSelection([reviewPage, { ...reviewPage, business_id: '101', page_id: '201' }])
+    const picker = view.get('[data-testid="messenger-page-select"]')
+    const options = picker.findAll('option').slice(1)
+    expect(options.map(option => option.text())).toEqual([
+      'Review Page · Page ID 200 · Team · Portfolio ID 100',
+      'Review Page · Page ID 201 · Team · Portfolio ID 101',
+    ])
+    expect(picker.element.closest('label')?.textContent).toContain('Owned Page')
+  })
+
+  it('requires a deliberate Messenger Page choice before submitting its portfolio and Page IDs', async () => {
+    const view = await startMessengerSelection([reviewPage, { ...reviewPage, business_id: '101', page_id: '201' }])
+    const picker = view.get<HTMLSelectElement>('[data-testid="messenger-page-select"]')
+    const confirm = view.get<HTMLButtonElement>('[data-testid="messenger-page-confirm"]')
+    expect(picker.element.value).toBe('')
+    expect(confirm.element.disabled).toBe(true)
+    await confirm.trigger('click')
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    const intended = Array.from(picker.element.options).find(option =>
+      option.text.includes('Page ID 201') && option.text.includes('Portfolio ID 101'))
+    expect(intended).toBeDefined()
+    await picker.setValue(intended!.value)
+    expect(confirm.element.disabled).toBe(false)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    await confirm.trigger('click')
+    await flushPromises()
+    expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'selection-1', '101', '201')
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it('keeps the only eligible Messenger Page selected and identifies the disabled option', async () => {
+    const view = await startMessengerSelection([
+      { ...reviewPage, business_id: undefined, business_name: undefined, page_id: '202', selectable: false, disabled_reason: 'required_page_tasks_missing' },
+      reviewPage,
+    ])
+    const picker = view.get<HTMLSelectElement>('[data-testid="messenger-page-select"]')
+    expect(picker.element.value).toBe('100:200')
+    const disabled = picker.get('option[value=":202"]')
+    expect(disabled.attributes('disabled')).toBeDefined()
+    expect(disabled.text()).toBe('Review Page · Page ID 202 · No Business Portfolio · Not eligible')
+    const help = view.get('[data-testid="messenger-unavailable-pages"]')
+    expect(help.attributes('open')).toBeUndefined()
+    expect(help.text()).toContain('messaging and moderation')
+    expect(help.text()).toContain('Page ID 202')
+    expect(help.text()).not.toContain('Page ID 200')
+    expect(view.find('[data-testid="messenger-no-page"]').exists()).toBe(false)
+    expect(view.get('[aria-labelledby="messenger-page-title"]').text()).toContain('After saving')
+    expect(view.get<HTMLButtonElement>('[data-testid="messenger-page-confirm"]').element.disabled).toBe(false)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('restarts Messenger authorization after the server consumes a refused Page selection', async () => {
+    const view = await startMessengerSelection()
+    const message = 'Meta authorization changed; start again'
+    mocks.messengerSelect.mockRejectedValueOnce({ isAxiosError: true, response: { status: 400, data: { message } } })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(false)
+    expect(mocks.toastError.mock.lastCall?.[1]).toContain(message)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    await openFacebook(view)
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mocks.messengerSelect.mock.calls).toEqual([
+      ['organization-1', 'selection-1', '100', '200'],
+      ['organization-1', 'selection-2', '100', '200'],
+    ])
+  })
+
+  it.each([
+    { label: 'a gateway timeout', error: {
+      isAxiosError: true, response: { status: 504, data: { message: 'Synthetic gateway timeout' } },
+    }, message: 'Facebook Page 200 may already be saved. Check connections before trying again.' },
+    { label: 'an unverified subscription', error: {
+      isAxiosError: true, response: { status: 502, data: { message: 'Meta did not verify the Page messages subscription' } },
+    }, message: 'Meta did not verify the Page messages subscription' },
+    { label: 'a lost response', error: new Error('Connection interrupted'), message: 'Connection interrupted' },
+  ])('refreshes the saved pending Messenger Page after $label', async ({ error, message }) => {
+    const view = await startMessengerSelection()
+    mocks.messengerSelect.mockRejectedValueOnce(error)
+    mocks.accounts.mockResolvedValue({
+      data: { data: { accounts: [{
+        id: 'staged-account', name: 'Review Page', channel: 'messenger', provider: 'relay', status: 'pending',
+        organization_id: 'organization-1',
+        config: { meta_registry_managed: true, outbound_enabled: false, ai_reply_enabled: false },
+        capabilities: {}, last_error: 'Messenger subscription could not be verified', meta_subscription_reconciliation_required: true,
+      }] } },
+    })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(false)
+    expect(mocks.toastError.mock.lastCall?.[1]).toContain(message)
+    expect(view.find('[aria-label="Test Review Page"]').exists()).toBe(true)
+    expect(view.text()).toContain('Subscription needs reconciliation')
+    expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
+    await view.get('[aria-label="Manage Review Page"]').trigger('click')
+    expect(view.get('[data-testid="messenger-reconcile-subscription"]').text()).toContain('Reconcile Meta subscription')
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+  })
+
+  it.each([401, 403, 429])('retains a Messenger Page selection on a pre-selection HTTP %s refusal', async status => {
+    const view = await startMessengerSelection()
+    mocks.messengerSelect.mockRejectedValueOnce({
+      isAxiosError: true, response: { status, data: { message: 'Selection is unavailable' } },
+    })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mocks.messengerSelect.mock.calls).toEqual([
+      ['organization-1', 'selection-1', '100', '200'],
+      ['organization-1', 'selection-1', '100', '200'],
+    ])
+  })
+
+  describe('Messenger picker deadline', () => {
+    beforeEach(() => {
+      vi.useFakeTimers({ toFake: ['Date', 'setTimeout', 'clearTimeout'] })
+    })
+
+    afterEach(() => {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    })
+
+    const timeoutNotice = '[data-testid="messenger-authorization-error"]'
+    const submit = '[data-testid="messenger-page-confirm"]'
+    const login = '[data-testid="messenger-connect-facebook"]'
+
+    it('returns to first login at expiry even with no Page chosen and waits for a click', async () => {
+      const second = { ...reviewPage, page_id: '201' }
+      const view = await startMessengerSelection([reviewPage, second], 'MR-012345abcdef')
+      const reads = mocks.accounts.mock.calls.length
+      await vi.advanceTimersByTimeAsync(599_999)
+      expect(view.find(submit).exists()).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      await flushPromises()
+      expect(view.find(submit).exists()).toBe(false)
+      expect(view.get(timeoutNotice).text()).toContain('Messenger setup timed out')
+      expect(view.get(timeoutNotice).text()).toContain('MR-012345abcdef')
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+      expect(mocks.accounts).toHaveBeenCalledTimes(reads)
+      expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+      await view.get(login).trigger('click')
+      await flushPromises()
+      expect(mocks.messengerBegin).toHaveBeenCalledTimes(2)
+      expect(view.find(submit).exists()).toBe(true)
+      expect(view.find(timeoutNotice).exists()).toBe(false)
+    })
+
+    it('checks the deadline on click after the browser suspends timers', async () => {
+      const view = await startMessengerSelection()
+      vi.setSystemTime(Date.now() + 600_001)
+      await view.get(submit).trigger('click')
+      await flushPromises()
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+      expect(view.get(timeoutNotice).text()).toContain('Messenger setup timed out')
+      expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+    })
+
+    it('respects a shorter reconnect deadline and restores the original account', async () => {
+      const { view, reconnect } = await openMessengerReconnect()
+      mocks.messengerReconnect.mockResolvedValueOnce({
+        ...reconnectSelection('short', [reviewPage]), expires_at: new Date(Date.now() + 7_500).toISOString(),
+        support_reference: 'MR-012345abcdef',
+      }).mockResolvedValueOnce(reconnectSelection('fresh', [reviewPage]))
+      await reconnect()
+      await vi.advanceTimersByTimeAsync(7_499)
+      expect(view.find(submit).exists()).toBe(true)
+      await vi.advanceTimersByTimeAsync(1)
+      await flushPromises()
+      expect(view.get('#channel-settings-title').text()).toBe('Review Page')
+      expect(view.get('[data-testid="messenger-reconnect-error"]').text()).toContain('MR-012345abcdef')
+      expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+      await reconnect()
+      expect(view.find(submit).exists()).toBe(true)
+      expect(mocks.messengerReconnect).toHaveBeenCalledTimes(2)
+    })
+
+    it.each(['already expired', 'unreadable'])('rejects an %s picker on arrival', async mode => {
+      const deadline = mode === 'already expired' ? new Date(Date.now() - 1).toISOString() : 'not a timestamp'
+      const view = await startMessengerSelection([reviewPage], undefined, deadline)
+      expect(view.find(submit).exists()).toBe(false)
+      expect(view.get(timeoutNotice).text()).toContain('Messenger setup timed out')
+      expect(view.find(login).exists()).toBe(true)
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    })
+
+    it('keeps an in-flight save on the account review path when its response is lost', async () => {
+      const view = await startMessengerSelection()
+      const pending = deferred<void>()
+      mocks.messengerSelect.mockImplementationOnce(async () => {
+        await pending.promise
+        throw { isAxiosError: true, response: { status: 504 } }
+      })
+      await view.get(submit).trigger('click')
+      await vi.advanceTimersByTimeAsync(600_001)
+      expect(view.get<HTMLButtonElement>(submit).element.disabled).toBe(true)
+      expect(view.find(timeoutNotice).exists()).toBe(false)
+      pending.resolve()
+      await flushPromises()
+      expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(true)
+      expect(view.find(timeoutNotice).exists()).toBe(false)
+      expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not reopen a dismissed picker or show its notice in a new workspace', async () => {
+      const view = await startMessengerSelection()
+      await view.get('[aria-labelledby="messenger-page-title"]').trigger('click')
+      await flushPromises()
+      expect(view.find(submit).exists()).toBe(false)
+      await vi.advanceTimersByTimeAsync(600_001)
+      expect(view.find(timeoutNotice).exists()).toBe(false)
+      expect(view.find(login).exists()).toBe(false)
+      await openFacebook(view)
+      expect(view.find(submit).exists()).toBe(true)
+      mocks.organizationStore.selectedOrgId = 'organization-2'
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(600_001)
+      expect(view.find(timeoutNotice).exists()).toBe(false)
+      expect(view.find(login).exists()).toBe(false)
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    })
+  })
+
+  const beforeSaveTimeout = {
+    isAxiosError: true,
+    response: { status: 400, data: { status: 'error', error_type: 'messenger_selection_timeout', message: 'synthetic server detail' } },
+  }
+
+  it('offers a fresh Facebook login only after a confirmed pre-save selection timeout', async () => {
+    const view = await startMessengerSelection([reviewPage], 'MR-012345abcdef')
+    const reads = mocks.accounts.mock.calls.length
+    mocks.messengerSelect.mockRejectedValueOnce(beforeSaveTimeout)
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    const alert = view.get('[data-testid="messenger-authorization-error"]')
+    expect(alert.text()).toContain('Messenger setup timed out')
+    expect(alert.text()).toContain('Support reference MR-012345abcdef')
+    expect(alert.text()).not.toContain('synthetic server detail')
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(false)
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    await view.get('[data-testid="messenger-connect-facebook"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-authorization-error"]').exists()).toBe(false)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(2)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(true)
+  })
+
+  it('returns to the original Page settings when verification times out before reconnect saves', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockResolvedValueOnce({
+      ...reconnectSelection('first-attempt', [reviewPage]), support_reference: 'MR-012345abcdef',
+    }).mockResolvedValueOnce(reconnectSelection('second-attempt', [reviewPage]))
+    await reconnect()
+    const reads = mocks.accounts.mock.calls.length
+    mocks.messengerSelect.mockRejectedValueOnce(beforeSaveTimeout)
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(view.get('#channel-settings-title').text()).toBe('Review Page')
+    expect(view.get('[data-testid="messenger-reconnect-error"]').text()).toContain('Messenger setup timed out')
+    expect(view.get('[data-testid="messenger-reconnect-error"]').text()).toContain('Support reference MR-012345abcdef')
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(false)
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads)
+    expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+    await reconnect()
+    expect(mocks.messengerReconnect).toHaveBeenCalledTimes(2)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(true)
+  })
+
+  it('still checks the saved account on a gateway 504 even if the response contains a selection hint', async () => {
+    const view = await startMessengerSelection()
+    const reads = mocks.accounts.mock.calls.length
+    mocks.messengerSelect.mockRejectedValueOnce({
+      ...beforeSaveTimeout, response: { ...beforeSaveTimeout.response, status: 504 },
+    })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+    expect(view.find('[data-testid="messenger-save-review"]').exists()).toBe(true)
+    expect(view.find('[data-testid="messenger-authorization-error"]').exists()).toBe(false)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+  })
+
+  function pendingMessengerResult() {
+    return {
+      status: 200, data: { status: 'success', data: {
+        onboarding_state: 'awaiting_health_and_approval',
+        subscription_verified: true, registry_recognized: true,
+        account: {
+          id: 'staged-account', organization_id: 'organization-1', external_account_id: '200',
+          name: 'Review Page', channel: 'messenger', provider: 'relay', status: 'pending',
+          config: { meta_registry_managed: true, outbound_enabled: false, ai_reply_enabled: false },
+          meta_subscription_reconciliation_required: false,
+          capabilities: {}, last_health_check_at: null as string | null, last_error: '',
+        },
+      } },
+    }
+  }
+
+  it.each([
+    'empty', 'wrong workspace', 'wrong Page', 'unverified subscription', 'unknown registry',
+    'already active', 'unmanaged', 'reconciliation', 'outbound on', 'AI on', 'failed response',
+  ])('rechecks connections on an ambiguous Messenger save without resubmitting (%s)', async (issue) => {
+    const view = await startMessengerSelection()
+    const response = pendingMessengerResult()
+    const result = response.data.data
+    const account = result.account
+    if (issue === 'wrong workspace') account.organization_id = 'organization-2'
+    if (issue === 'wrong Page') account.external_account_id = '201'
+    if (issue === 'unverified subscription') result.subscription_verified = false
+    if (issue === 'unknown registry') result.registry_recognized = false
+    if (issue === 'already active') account.status = 'active'
+    if (issue === 'unmanaged') account.config.meta_registry_managed = false
+    if (issue === 'reconciliation') account.meta_subscription_reconciliation_required = true
+    if (issue === 'outbound on') account.config.outbound_enabled = true
+    if (issue === 'AI on') account.config.ai_reply_enabled = true
+    if (issue === 'failed response') response.data.status = 'error'
+    mocks.messengerSelect.mockResolvedValueOnce(issue === 'empty' ? { status: 200, data: {} } : response)
+    const reads = mocks.accounts.mock.calls.length
+    const conversations = mocks.conversations.mock.calls.length
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mocks.toastSuccess).not.toHaveBeenCalled()
+    expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+    expect(mocks.conversations).toHaveBeenCalledTimes(conversations)
+    expect(view.find('[data-testid="messenger-page-confirm"]').exists()).toBe(false)
+    expect(view.text()).toContain('Facebook Page 200 is not listed yet')
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    expect(mocks.testAccount).not.toHaveBeenCalled()
+  })
+
+  it('checks the original Messenger account when reconnect returns the right Page on another record', async () => {
+    const { view, reconnect } = await openMessengerReconnect()
+    mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('reconnect', [reviewPage]))
+    await reconnect()
+    const result = pendingMessengerResult()
+    result.data.data.account.id = 'different-account'
+    mocks.messengerSelect.mockResolvedValueOnce(result)
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(mocks.toastSuccess).not.toHaveBeenCalled()
+    expect(view.find('[data-testid="messenger-review-settings"]').exists()).toBe(true)
+    expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  it.each(['wrong account', 'timeout', 'active flag missing', 'AI enabled'])(
+    'does not claim Messenger activation after an uncertain reply (%s)', async (issue) => {
+      const view = await startMessengerSelection()
+      const saved = pendingMessengerResult()
+      const account = saved.data.data.account
+      mocks.messengerSelect.mockResolvedValueOnce(saved)
+      mocks.accounts.mockImplementation(async () => ({ data: { data: { accounts: [{ ...account }] } } }))
+      account.last_health_check_at = new Date().toISOString()
+      await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+      await flushPromises()
+      mocks.toastSuccess.mockClear()
+      const reads = mocks.accounts.mock.calls.length
+      const active = {
+        ...account, id: issue === 'wrong account' ? 'another' : account.id,
+        status: 'active', config: { ...account.config, outbound_enabled: true, ai_reply_enabled: issue === 'AI enabled' },
+      }
+      if (issue === 'timeout') mocks.messengerApprove.mockRejectedValueOnce({ response: { status: 504 } })
+      else mocks.messengerApprove.mockResolvedValueOnce({
+        status: 200, data: { status: 'success', data: { account: active, activated: issue !== 'active flag missing' } },
+      })
+      await view.get('[data-testid="messenger-approve-activation"]').trigger('click')
+      await flushPromises()
+      expect(mocks.toastSuccess).not.toHaveBeenCalled()
+      expect(mocks.toastError.mock.lastCall?.[0]).toContain('Check the Page status')
+      expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+      expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+    },
+  )
+
+  async function openPendingActivation(needsReconciliation = false) {
+    setInbox()
+    mocks.messengerStatus.mockResolvedValue(true)
+    const page = pendingMessengerResult().data.data.account
+    page.last_health_check_at = new Date().toISOString()
+    page.meta_subscription_reconciliation_required = needsReconciliation
+    mocks.accounts.mockImplementation(async () => ({ data: { data: { accounts: [{ ...page }] } } }))
+    const view = await mountAndSelectConversation(true)
+    const activation = () => view.get('[data-testid="messenger-approve-activation"]')
+    const rail = () => view.get('[data-testid="messenger-approve-activation-rail"]')
+    const settings = async () => {
+      await view.get('[aria-label="Manage Review Page"]').trigger('click')
+      const dialog = view.get('[aria-labelledby="channel-settings-title"]')
+      return dialog.findAll('button').find(button => button.text().trim() === 'Approve activation')!
+    }
+    return { view, page, activation, rail, settings }
+  }
+
+  it.each(['pending', 'active'])('checks the original Page before allowing another activation after a failed refresh (%s)', async (status) => {
+    const { view, page, activation, rail, settings } = await openPendingActivation()
+    mocks.messengerApprove.mockRejectedValueOnce({ response: { status: 504 } })
+    mocks.accounts.mockRejectedValueOnce(new Error('Account check unavailable'))
+    await activation().trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-review-refresh"]').exists()).toBe(true)
+    for (const action of [activation(), rail()]) {
+      expect(action.attributes('disabled')).toBeDefined()
+      await action.trigger('click')
+    }
+    expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+    page.status = status
+    page.config.outbound_enabled = status === 'active'
+    await view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-review-refresh"]').exists()).toBe(false)
+    expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    expect(mocks.testAccount).not.toHaveBeenCalled()
+    if (status === 'pending') {
+      expect(activation().attributes('disabled')).toBeUndefined()
+      expect(rail().attributes('disabled')).toBeUndefined()
+      expect((await settings()).attributes('disabled')).toBeUndefined()
+    } else {
+      expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
+      expect(view.find('[data-testid="messenger-approve-activation-rail"]').exists()).toBe(false)
+    }
+  })
+
+  it('reveals Check connections after an uncertain Settings approval and keeps Test available', async () => {
+    const { view, settings } = await openPendingActivation()
+    mocks.messengerApprove.mockResolvedValueOnce({ status: 200, data: {} })
+    mocks.accounts.mockRejectedValueOnce(new Error('Account check unavailable'))
+    await (await settings()).trigger('click')
+    await flushPromises()
+    expect(view.find('[aria-labelledby="channel-settings-title"]').exists()).toBe(false)
+    expect(view.get('[data-testid="messenger-review-refresh"]').attributes('disabled')).toBeUndefined()
+    const approval = await settings()
+    expect(approval.attributes('disabled')).toBeDefined()
+    await approval.trigger('click')
+    expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+    const test = view.get('[aria-labelledby="channel-settings-title"]').findAll('button')
+      .find(button => button.text().trim() === 'Test connection')
+    expect(test).toBeDefined()
+    expect(test!.attributes('disabled')).toBeUndefined()
+  })
+
+  it('holds Messenger activation while a tested Page still needs subscription reconciliation', async () => {
+    const { activation, rail, settings } = await openPendingActivation(true)
+    for (const action of [activation(), rail(), await settings()]) {
+      expect(action.attributes('disabled')).toBeDefined()
+      await action.trigger('click')
+    }
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+  })
+
+  describe('confirmed Messenger Page', () => {
+    it('keeps the saved Page available for testing if the first list read fails', async () => {
+      const view = await startMessengerSelection()
+      mocks.messengerSelect.mockResolvedValueOnce(pendingMessengerResult())
+      mocks.accounts.mockRejectedValueOnce(new Error('Account list unavailable'))
+      await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+      await flushPromises()
+
+      expect(view.find('[aria-label="Test Review Page"]').exists()).toBe(true)
+      expect(view.text()).toContain('Selected WhatsApp')
+      expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
+      expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+      expect(mocks.testAccount).not.toHaveBeenCalled()
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    })
+
+    it('updates the reconnected row in place if the account list is unavailable', async () => {
+      const { view, reconnect } = await openMessengerReconnect()
+      mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('reconnect', [reviewPage]))
+      await reconnect()
+      const result = pendingMessengerResult()
+      result.data.data.account.name = 'Renamed Page'
+      mocks.messengerSelect.mockResolvedValueOnce(result)
+      mocks.accounts.mockRejectedValueOnce(new Error('Account list unavailable'))
+      await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+      await flushPromises()
+
+      expect(view.find('[aria-label="Manage Renamed Page"]').exists()).toBe(true)
+      expect(view.find('[aria-label="Manage Review Page"]').exists()).toBe(false)
+      expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    })
+
+    it.each(['list', 'rail', 'settings'])('removes every approval action after success from %s even if refresh fails', async source => {
+      const { view, page, activation, rail, settings } = await openPendingActivation()
+      const active = { ...page, status: 'active', config: { ...page.config, outbound_enabled: true } }
+      mocks.messengerApprove.mockResolvedValueOnce({
+        status: 200, data: { status: 'success', data: { activated: true, account: active } },
+      })
+      mocks.accounts.mockRejectedValueOnce(new Error('Cannot refresh accounts'))
+      const action = source === 'settings' ? await settings() : source === 'rail' ? rail() : activation()
+      await action.trigger('click')
+      await flushPromises()
+
+      expect(mocks.messengerApprove).toHaveBeenCalledExactlyOnceWith('staged-account', 'organization-1')
+      expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
+      expect(view.find('[data-testid="messenger-approve-activation-rail"]').exists()).toBe(false)
+      if (source !== 'settings') await view.get('[aria-label="Manage Review Page"]').trigger('click')
+      const dialog = view.get('[aria-labelledby="channel-settings-title"]')
+      expect(dialog.text()).not.toContain('Approve activation')
+      expect(dialog.text()).toContain('Test connection')
+    })
+
+    it('ignores an older pending list response but accepts a later account update', async () => {
+      const { view, page, activation } = await openPendingActivation()
+      const pending = deferred<unknown>()
+      const active = { ...page, status: 'active', config: { ...page.config, outbound_enabled: true } }
+      mocks.accounts.mockReturnValueOnce(pending.promise)
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      mocks.messengerApprove.mockResolvedValueOnce({
+        status: 200, data: { status: 'success', data: { activated: true, account: active } },
+      })
+      await activation().trigger('click')
+      await flushPromises()
+      const hiddenDuringRefresh = !view.find('[data-testid="messenger-approve-activation"]').exists()
+      mocks.accounts.mockRejectedValueOnce(new Error('Next account read unavailable'))
+      pending.resolve({ data: { data: { accounts: [page] } } })
+      await flushPromises()
+      expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
+      expect(hiddenDuringRefresh).toBe(true)
+      mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [page] } } })
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      expect(activation().attributes('disabled')).toBeUndefined()
+      expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+    })
+  })
+
+  it('keeps Messenger activation manual after Page selection and a successful health check', async () => {
+    const view = await startMessengerSelection()
+    const saved = pendingMessengerResult()
+    const page = saved.data.data.account
+    mocks.messengerSelect.mockResolvedValueOnce(saved)
+    expect(view.text()).toContain('before new messages reach Inbox and staff can reply')
+    mocks.accounts.mockImplementation(async () => ({ data: { data: { accounts: [{ ...page }] } } }))
+    mocks.testAccount.mockImplementation(async () => {
+      page.last_health_check_at = new Date().toISOString()
+      return { data: { data: { success: true } } }
+    })
+    await view.get('[data-testid="messenger-page-confirm"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
+    expect(mocks.testAccount).not.toHaveBeenCalled()
+    expect(mocks.toastSuccess.mock.lastCall?.[0]).toBe('Page saved. Activation pending.')
+    expect(mocks.toastSuccess.mock.lastCall?.[1]).toContain('before new messages reach Inbox')
+    await view.get('[aria-label="Test Review Page"]').trigger('click')
+    await flushPromises()
+    expect(mocks.testAccount).toHaveBeenCalledExactlyOnceWith('staged-account')
+    expect(mocks.toastSuccess.mock.lastCall?.[1]).toContain('Approve activation to receive new messages')
+    const active = { ...page, status: 'active', config: { ...page.config, outbound_enabled: true } }
+    mocks.messengerApprove.mockResolvedValueOnce({
+      status: 200, data: { status: 'success', data: { activated: true, account: active } },
+    })
+    mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [active] } } })
+    expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    await view.get('[data-testid="messenger-approve-activation"]').trigger('click')
+    await flushPromises()
+    expect(mocks.messengerApprove).toHaveBeenCalledExactlyOnceWith('staged-account', 'organization-1')
+    expect(mocks.toastSuccess.mock.lastCall?.[1]).toBe('New messages can now reach Inbox and staff can reply. AI replies are off.')
+    expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
   })
 
   it.each(['pending', 'loaded'] as const)(
@@ -956,6 +2815,7 @@ describe('ChannelsView messaging behavior', () => {
 
     firstView.unmount()
     wrapper = null
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
     mocks.organizationStore.selectedOrgId = 'organization-2'
     setInbox()
     const remounted = await mountAndSelectConversation()
@@ -1301,7 +3161,7 @@ describe('ChannelsView messaging behavior', () => {
         conversation_id: 'conversation-2',
         page: 1,
         limit: 1,
-      })
+      }, expect.objectContaining({ organizationId: 'organization-1' }))
       expect((view.vm as any).conversationTotal).toBe(1)
       expect((view.vm as any).conversations.map((item: { id: string }) => item.id))
         .toEqual(['conversation-1'])
@@ -1317,6 +3177,20 @@ describe('ChannelsView messaging behavior', () => {
       wrapper = null
       vi.useRealTimers()
     }
+  })
+
+  it('blocks a stale AI decision when the canonical Inbox refresh returns another workspace', async () => {
+    const { conversation } = setInbox()
+    const view = await mountAndSelectConversation()
+    const foreign = { ...conversation, organization_id: 'organization-2', last_message_preview: 'Foreign preview' }
+    mocks.conversations
+      .mockResolvedValueOnce({ data: { data: { conversations: [], total: 0 } } })
+      .mockResolvedValueOnce({ data: { data: { conversations: [foreign], total: 1 } } })
+    await (view.vm as any).load(true)
+    expect((view.vm as any).selectedConversation.last_message_preview).not.toBe('Foreign preview')
+    expect((view.vm as any).selectedConversation.identity_review_ai_state).toMatchObject({
+      known: false, ai_allowed: false, blocked: true, reason: 'identity_review_state_unavailable',
+    })
   })
 
   it('retains an off-page selection fail-closed when its canonical lookup fails', async () => {
@@ -1337,7 +3211,7 @@ describe('ChannelsView messaging behavior', () => {
       conversation_id: 'conversation-1',
       page: 1,
       limit: 1,
-    })
+    }, expect.objectContaining({ organizationId: 'organization-1' }))
     expect((view.vm as any).selectedConversation.id).toBe('conversation-1')
     expect((view.vm as any).selectedConversation.identity_review_ai_state).toEqual({
       known: false,
@@ -1490,7 +3364,7 @@ describe('ChannelsView messaging behavior', () => {
     const oldConversations = deferred<unknown>()
     mocks.accounts
       .mockReturnValueOnce(oldAccounts.promise)
-      .mockResolvedValue({ data: { data: { accounts: [{ ...selectedAccount, name: 'New workspace account' }] } } })
+      .mockResolvedValue({ data: { data: { accounts: [{ ...selectedAccount, organization_id: 'organization-2', name: 'New workspace account' }] } } })
     mocks.conversations
       .mockReturnValueOnce(oldConversations.promise)
       .mockResolvedValue({
@@ -1498,6 +3372,7 @@ describe('ChannelsView messaging behavior', () => {
           data: {
             conversations: [{
               ...conversation,
+              organization_id: 'organization-2',
               contact: { ...conversation.contact, profile_name: 'New workspace customer' },
             }],
             total: 1,
@@ -1507,6 +3382,7 @@ describe('ChannelsView messaging behavior', () => {
 
     void (view.vm as any).load(true)
     await Promise.resolve()
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
     mocks.organizationStore.selectedOrgId = 'organization-2'
     await nextTick()
 

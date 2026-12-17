@@ -1,5 +1,5 @@
 <script setup lang="ts">
-import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, watch } from 'vue'
+import { computed, nextTick, onBeforeUnmount, onMounted, reactive, ref, shallowRef, watch } from 'vue'
 import { useMediaQuery } from '@vueuse/core'
 import { onBeforeRouteLeave } from 'vue-router'
 import {
@@ -49,6 +49,7 @@ import { useAppToast } from '@/composables/useAppToast'
 import { useAuthStore } from '@/stores/auth'
 import { useOrganizationsStore } from '@/stores/organizations'
 import { useOmnichannelUnreadStore } from '@/stores/omnichannelUnread'
+import { i18n } from '@/i18n'
 import { getErrorMessage, unwrapItemResponse, unwrapListResponse } from '@/lib/api-utils'
 import {
   effectiveAIIsAllowed,
@@ -71,6 +72,8 @@ import {
   type WebSocketConnectionState,
 } from '@/services/websocket'
 import {
+  messengerSupportDetail,
+  validMessengerSupportReference,
   metaMessengerOnboarding,
   MetaMessengerAuthorizationCancelledError,
   MetaMessengerOrganizationChangedError,
@@ -178,10 +181,38 @@ const createdConnection = ref<CreatedConnection | null>(null)
 const metaMessengerSelection = ref<MetaMessengerSelection | null>(null)
 const selectedMetaMessengerPageKey = ref('')
 const metaMessengerBusy = ref(false)
-const metaMessengerReconnectName = ref('')
-const metaMessengerOnboardingReady = ref(false)
+const messengerLoginError = ref<{ title: string; detail: string } | null>(null)
+const metaMessengerMissingPage = ref(false)
+const messengerReconnectError = ref<string | null>(null)
+const messengerSaveReview = ref<{
+  recheckLater?: boolean
+  confirmedSubscription?: 'subscribed' | 'unsubscribed'
+  supportReference?: string
+  pageId: string
+  reconnectAccountId?: string
+  state: 'checking' | 'unknown' | 'checked'
+} | null>(null)
+function needsMessengerSaveCheck(account?: ChannelAccount) {
+  const review = messengerSaveReview.value
+  if (!review || (review.state === 'checked' && !review.recheckLater)) return false
+  // First login has no known target. Reconciliation belongs to one linked Page.
+  return !account || !review.reconnectAccountId || review.reconnectAccountId === account.id
+}
+const reviewedMessengerAccount = computed(() => {
+  const review = messengerSaveReview.value
+  return review?.state === 'checked'
+    ? accounts.value.find(row =>
+        isManagedMetaMessenger(row) && row.external_account_id === review.pageId &&
+        (review.reconnectAccountId === undefined || row.id === review.reconnectAccountId),
+      )
+    : undefined
+})
+let accountListRevision = 0
+const metaMessengerReconnectTarget = ref<Pick<ChannelAccount, 'id' | 'name'> | null>(null)
+const metaMessengerAvailability = ref<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
+const metaMessengerOnboardingReady = computed(() => metaMessengerAvailability.value === 'ready')
 const metaMessengerSelectionOrganizationId = ref('')
-const metaMessengerAuthorizationController = ref<AbortController | null>(null)
+const metaMessengerAuthorizationController = shallowRef<AbortController | null>(null)
 const metaInstagramBusy = ref(false)
 const metaInstagramState = ref<MetaInstagramAvailabilityState>({
   availability: 'loading',
@@ -611,6 +642,13 @@ function managedMetaActionBusy(account: ChannelAccount) {
   return false
 }
 
+function managedMetaActivationDisabled(account: ChannelAccount) {
+  if (managedMetaActionBusy(account)) return true
+  if (!isManagedMetaMessenger(account)) return false
+  // The last known healthy row can predate an approval that already committed.
+  return needsMessengerSaveCheck(account) || Boolean(metaMessengerNeedsSubscriptionReconciliation(account))
+}
+
 function approveManagedMeta(account: ChannelAccount) {
   if (isManagedMetaMessenger(account)) return approveMetaMessenger(account)
   if (isManagedMetaInstagram(account)) return approveMetaInstagram(account)
@@ -618,6 +656,30 @@ function approveManagedMeta(account: ChannelAccount) {
 
 function metaMessengerPageKey(page: MetaMessengerPage) {
   return `${page.business_id ?? ''}:${page.page_id}`
+}
+
+function canSelectMessengerPage(page: MetaMessengerPage) {
+  return page.selectable && !!page.business_id
+}
+
+const unavailableMessengerPages = computed(() =>
+  metaMessengerSelection.value?.pages.filter(page => !canSelectMessengerPage(page)) ?? [],
+)
+const hasEligibleMessengerPage = computed(() => metaMessengerSelection.value?.pages.some(canSelectMessengerPage))
+const messengerPickerReference = computed(() =>
+  validMessengerSupportReference(metaMessengerSelection.value?.support_reference),
+)
+
+function messengerPageGuidance(reason: MetaMessengerPage['disabled_reason']) {
+  switch (reason) {
+    case 'client_access_only': return i18n.global.t('accounts.messengerPagePicker.clientAccess')
+    case 'ownership_not_verified': return i18n.global.t('accounts.messengerPagePicker.unverifiedOwner')
+    case 'system_user_assignment_missing': return i18n.global.t('accounts.messengerPagePicker.assignmentMissing')
+    case 'page_token_missing': return i18n.global.t('accounts.messengerPagePicker.missingPageAccess')
+    case 'permission_target_mismatch': return i18n.global.t('accounts.messengerPagePicker.permissionsMismatch')
+    case 'required_page_tasks_missing': return i18n.global.t('accounts.messengerPagePicker.missingTasks')
+    default: return i18n.global.t('accounts.messengerPagePicker.accessUnknown')
+  }
 }
 
 const selectedMetaMessengerPage = computed(() =>
@@ -628,6 +690,7 @@ const selectedMetaMessengerPage = computed(() =>
 
 function accountConnectionLabel(account: ChannelAccount) {
   if (isManagedMetaAccount(account) && account.status === 'pending') {
+    if (metaMessengerNeedsSubscriptionReconciliation(account)) return 'Subscription needs reconciliation'
     return account.last_health_check_at && !account.last_error
       ? 'Awaiting admin approval'
       : 'Test connection to continue'
@@ -651,27 +714,28 @@ function conversationName(conversation: InboxConversation) {
   )
 }
 
-function captureInboxReadOwner(organizationContext: OrganizationRequestContext) {
+// A second tab can switch the shared workspace while this tab still has its
+// previous Pinia selection. Check both before dispatch and before publishing,
+// including for an empty list, where no row can identify the workspace.
+function captureChannelReadOwner(organizationContext: OrganizationRequestContext) {
   const { organizationId } = organizationContext
   const userId = authStore.user?.id
   const homeOrganization = authStore.organizationId
   const session = currentTabSession()
   const storedOrganization = readSelectedOrganizationId()
   const browserIdentity = readWorkspaceIdentity(homeOrganization, userId)
-  if (!organizationId || !userId || session === null || session === endingInboxSession || !canReadConversations.value
-    || (storedOrganization && storedOrganization !== organizationId)
-    || browserIdentity !== JSON.stringify([storedOrganization || homeOrganization || '', homeOrganization ?? '', userId])) return
+  if (!organizationId || !userId || session === null || session === endingInboxSession
+    || (storedOrganization || homeOrganization) !== organizationId
+    || browserIdentity !== JSON.stringify([organizationId, homeOrganization ?? '', userId])) return
   return {
     organizationId,
-    userId,
-    session,
-    browserIdentity,
     isCurrent: () => isCurrentOrganizationContext(organizationContext)
-      && canReadConversations.value
+      && session !== endingInboxSession
       && authStore.user?.id === userId
       && currentTabSession() === session
-      && readSelectedOrganizationId() === storedOrganization
+      && (readSelectedOrganizationId() || authStore.organizationId) === organizationId
       && readWorkspaceIdentity(authStore.organizationId, authStore.user?.id) === browserIdentity,
+    ownsRow: (row: ChannelAccount | InboxConversation) => Boolean(row?.id && row.organization_id === organizationId),
   }
 }
 
@@ -689,7 +753,7 @@ function captureReplyContext() {
   const viewSequence = conversationViewSequence
   const generation = replyContextGeneration.value
   const organizationContext = captureOrganizationContext()
-  const quoteReadOwner = captureInboxReadOwner(organizationContext)
+  const quoteReadOwner = captureChannelReadOwner(organizationContext)
   const isCurrent = () => viewMounted
     && generation === replyContextGeneration.value
     && isCurrentConversationView(viewSequence, id, organizationContext)
@@ -907,6 +971,58 @@ function replaceLocalConversationSnapshot(
   if (selectedConversation.value?.id === conversationId) selectedConversation.value = snapshot
 }
 
+function publishChannelAccounts(rows: ChannelAccount[]) {
+  accounts.value = rows
+  if (settingsAccount.value) {
+    settingsAccount.value = rows.find(account => account.id === settingsAccount.value?.id) ?? null
+  }
+}
+
+async function checkSavedMessengerPage(manual = false) {
+  const review = messengerSaveReview.value
+  if (!review || review.state === 'checking' || !canManageMetaMessenger.value) return
+  const context = captureOrganizationContext()
+  const owner = captureChannelReadOwner(context)
+  if (!owner) {
+    if (manual) toast.error('Check the active workspace', 'Return to this workspace and reload before checking connections.')
+    return
+  }
+  review.state = 'checking'
+  try {
+    // Selection and reconciliation can both commit before the response reaches us.
+    // Only read the account list here. Transcript availability is unrelated.
+    const response = await channelsService.accounts(owner)
+    if (!owner.isCurrent() || messengerSaveReview.value !== review || !canManageMetaMessenger.value) return
+    const rows = unwrapItemResponse<{ accounts?: ChannelAccount[] }>(response)?.accounts
+    if (!Array.isArray(rows) || !rows.every(owner.ownsRow)) return
+    // A normal inbox refresh started before this check must not overwrite its result.
+    accountListRevision++
+    publishChannelAccounts(rows)
+    if (review.confirmedSubscription) {
+      const current = rows.find(row => row.id === review.reconnectAccountId)
+      if (!current) {
+        if (review.confirmedSubscription === 'unsubscribed') messengerSaveReview.value = null
+        return
+      }
+      if (current.external_account_id !== review.pageId || !isManagedMetaMessenger(current)) return
+      // If the first read still shows the warning, request an explicit refresh
+      // before offering to repeat an operation that just succeeded.
+      if (current.meta_subscription_reconciliation_required === false) {
+        messengerSaveReview.value = null
+        return
+      }
+      if (!manual || current.meta_subscription_reconciliation_required !== true) return
+      delete review.confirmedSubscription
+    }
+    review.state = 'checked'
+    if (manual) review.recheckLater = false
+  } catch {
+    // Keep the read-only retry visible until a fresh account list is available.
+  } finally {
+    if (review.state === 'checking') review.state = 'unknown'
+  }
+}
+
 async function load(silent = false, append = false) {
   if (refreshInFlight) {
     // Realtime events can arrive while the canonical fetch is in flight. Keep
@@ -915,7 +1031,10 @@ async function load(silent = false, append = false) {
     return
   }
   const organizationContext = captureOrganizationContext()
+  const owner = captureChannelReadOwner(organizationContext)
+  if (!owner) return
   const projectionGeneration = conversationProjectionGeneration
+  const accountRevision = accountListRevision
   refreshInFlight = true
   if (!silent) loading.value = true
   if (append) loadingMore.value = true
@@ -925,20 +1044,28 @@ async function load(silent = false, append = false) {
     if (channelFilter.value !== 'all') conversationParams.channel = channelFilter.value
     if (unreadOnly.value) conversationParams.unread = 'true'
     if (search.value.trim()) conversationParams.search = search.value.trim()
-    const [accountResponse, conversationResponse] = await Promise.all([
-      channelsService.accounts(),
-      channelsService.conversations(conversationParams),
+    // A Page may already be linked even if the conversation list is unavailable.
+    const [accountResult, conversationResult] = await Promise.allSettled([
+      channelsService.accounts(owner),
+      channelsService.conversations(conversationParams, owner),
     ])
     if (
-      !isCurrentOrganizationContext(organizationContext)
+      !owner.isCurrent()
       || projectionGeneration !== conversationProjectionGeneration
     ) return
-    accounts.value = unwrapListResponse<ChannelAccount>(accountResponse, 'accounts')
-    if (settingsAccount.value) {
-      settingsAccount.value =
-        accounts.value.find(account => account.id === settingsAccount.value?.id) ?? null
+    if (accountResult.status === 'rejected') throw accountResult.reason
+    if (accountRevision === accountListRevision) {
+      const rows = unwrapListResponse<ChannelAccount>(accountResult.value, 'accounts')
+      if (!rows.every(owner.ownsRow)) return
+      publishChannelAccounts(rows)
     }
+    if (conversationResult.status === 'rejected') {
+      if (!silent) toast.error('Conversations could not be loaded', getErrorMessage(conversationResult.reason))
+      return
+    }
+    const conversationResponse = conversationResult.value
     const incoming = unwrapListResponse<InboxConversation>(conversationResponse, 'conversations')
+    if (!incoming.every(owner.ownsRow)) return
     const incomingIDs = new Set(incoming.map((item) => item.id))
     conversationTotal.value = totalFromResponse(conversationResponse)
     if (append) {
@@ -985,18 +1112,20 @@ async function load(silent = false, append = false) {
           conversation_id: conversationId,
           page: 1,
           limit: 1,
-        })
+        }, owner)
         const selectedRows = unwrapListResponse<InboxConversation>(selectedResponse, 'conversations')
-        canonicalConversation = selectedRows.length === 1 && selectedRows[0]?.id === conversationId
-          ? selectedRows[0]
-          : null
-        canonicalLookupSucceeded = true
+        if (selectedRows.every(owner.ownsRow)) {
+          canonicalConversation = selectedRows.length === 1 && selectedRows[0]?.id === conversationId
+            ? selectedRows[0]
+            : null
+          canonicalLookupSucceeded = true
+        }
       } catch {
         // A selected conversation outside page one must never retain a stale
         // allow decision when its canonical projection cannot be refreshed.
       }
       if (
-        !isCurrentConversationView(viewSequence, conversationId, organizationContext)
+        !owner.isCurrent() || !isCurrentConversationView(viewSequence, conversationId, organizationContext)
         || projectionGeneration !== conversationProjectionGeneration
       ) return
       if (canonicalConversation) replaceLocalConversationSnapshot(conversationId, canonicalConversation)
@@ -1012,8 +1141,8 @@ async function load(silent = false, append = false) {
       const conversationId = selectedConversation.value.id
       const viewSequence = conversationViewSequence
       const quoteOwner = captureReplyContext()
-      const messageResponse = await channelsService.messages(conversationId, { limit: 100 }, quoteOwner)
-      if (quoteOwner && !quoteOwner.isCurrent()) return
+      const messageResponse = await channelsService.messages(conversationId, { limit: 100 }, quoteOwner ?? owner.organizationId)
+      if (!owner.isCurrent() || (quoteOwner && !quoteOwner.isCurrent())) return
       if (
         !isCurrentConversationView(viewSequence, conversationId, organizationContext)
         || projectionGeneration !== conversationProjectionGeneration
@@ -1037,6 +1166,7 @@ async function load(silent = false, append = false) {
       }
       if (
         shouldFollowLatestMessage
+        && owner.isCurrent()
         && document.visibilityState === 'visible'
         && document.hasFocus()
         && isMessageViewportNearBottom()
@@ -1054,7 +1184,7 @@ async function load(silent = false, append = false) {
       }
     }
   } catch (error) {
-    if (!silent && isCurrentOrganizationContext(organizationContext)) {
+    if (!silent && owner.isCurrent()) {
       toast.error('Channels could not be loaded', getErrorMessage(error))
     }
   } finally {
@@ -1229,6 +1359,7 @@ function resetOrganizationScopedInboxState(organizationId: string | null) {
   stopMessagesContentResizeObserver()
   messageViewportFollowingBottom = true
   accounts.value = []
+  messengerSaveReview.value = null
   conversations.value = []
   selectedConversation.value = null
   messages.value = []
@@ -1592,22 +1723,30 @@ function metaInstagramCanReconcile(account: ChannelAccount) {
 function setMetaMessengerSelection(
   selection: MetaMessengerSelection,
   organizationId: string,
-  reconnectName = '',
+  reconnectTarget: Pick<ChannelAccount, 'id' | 'name'> | null = null,
 ) {
   if (selection.workspace.organization_id !== organizationId) {
     throw new MetaMessengerOrganizationChangedError()
   }
   metaMessengerSelection.value = selection
   metaMessengerSelectionOrganizationId.value = organizationId
-  metaMessengerReconnectName.value = reconnectName
-  const firstSelectable = selection.pages.find(page => page.selectable && page.business_id)
-  selectedMetaMessengerPageKey.value = firstSelectable
-    ? metaMessengerPageKey(firstSelectable)
-    : ''
+  metaMessengerReconnectTarget.value = reconnectTarget
+  const eligible = selection.pages.filter(canSelectMessengerPage)
+  selectedMetaMessengerPageKey.value = eligible.length === 1 ? metaMessengerPageKey(eligible[0]) : ''
 }
+
+// Keep first-login guidance beside the action. A top-right toast covers
+// the Facebook button on desktop and can stay open under the pointer.
+watch(
+  [showConnect, () => newAccount.channel, activeOrganizationId, () => authStore.user?.id,
+    canManageMetaMessenger, metaMessengerOnboardingReady],
+  () => { messengerLoginError.value = null },
+  { flush: 'sync' },
+)
 
 async function connectMetaMessenger() {
   if (
+    needsMessengerSaveCheck() ||
     !canManageMetaMessenger.value ||
     !metaMessengerOnboardingReady.value ||
     metaMessengerBusy.value
@@ -1619,27 +1758,43 @@ async function connectMetaMessenger() {
   }
   const contextVersion = metaMessengerContextVersion
   const controller = new AbortController()
+  const isCurrent = () => !controller.signal.aborted && isMetaMessengerContextCurrent(organizationId, contextVersion)
+    && metaMessengerOnboardingReady.value
+    && showConnect.value && newAccount.channel === 'messenger' && canManageMetaMessenger.value
+  messengerSaveReview.value = null
+  messengerLoginError.value = null
+  // The login belongs to this opening of the Connect panel, even if the user returns immediately.
+  const stopWatching = watch(
+    [showConnect, () => newAccount.channel, canManageMetaMessenger, metaMessengerOnboardingReady],
+    () => controller.abort(),
+    { flush: 'sync' },
+  )
   metaMessengerAuthorizationController.value?.abort()
   metaMessengerAuthorizationController.value = controller
   metaMessengerBusy.value = true
   try {
     const selection = await metaMessengerOnboarding.begin(
       organizationId,
-      () => isMetaMessengerContextCurrent(organizationId, contextVersion),
+      isCurrent,
       controller.signal,
     )
-    if (!isMetaMessengerContextCurrent(organizationId, contextVersion)) return
+    if (!isCurrent()) return
+    stopWatching()
     setMetaMessengerSelection(selection, organizationId)
     showConnect.value = false
   } catch (error) {
     if (
-      isMetaMessengerContextCurrent(organizationId, contextVersion) &&
+      isCurrent() &&
       !(error instanceof MetaMessengerAuthorizationCancelledError) &&
       !(error instanceof MetaMessengerOrganizationChangedError)
     ) {
-      toast.error('Messenger authorization did not finish', getErrorMessage(error))
+      messengerLoginError.value = {
+        title: i18n.global.t('accounts.messengerPagePicker.authorizationFailed'),
+        detail: getErrorMessage(error),
+      }
     }
   } finally {
+    stopWatching()
     if (metaMessengerAuthorizationController.value === controller) {
       metaMessengerAuthorizationController.value = null
     }
@@ -1649,8 +1804,18 @@ async function connectMetaMessenger() {
   }
 }
 
+// Keep the error next to the retry control until this account is closed,
+// the staff context changes or a fresh attempt begins.
+watch(
+  [() => settingsAccount.value?.id, () => settingsAccount.value?.external_account_id,
+    activeOrganizationId, () => authStore.user?.id, canManageMetaMessenger, metaMessengerOnboardingReady],
+  () => { messengerReconnectError.value = null },
+  { flush: 'sync' },
+)
+
 async function reconnectMetaMessenger(account: ChannelAccount) {
   if (
+    needsMessengerSaveCheck(account) ||
     !canManageMetaMessenger.value ||
     !metaMessengerOnboardingReady.value ||
     !isManagedMetaMessenger(account) ||
@@ -1659,29 +1824,57 @@ async function reconnectMetaMessenger(account: ChannelAccount) {
   const organizationId = activeOrganizationId.value
   if (!organizationId) return
   const contextVersion = metaMessengerContextVersion
+  const pageId = account.external_account_id
   const controller = new AbortController()
+  const isCurrent = () => {
+    const current = settingsAccount.value
+    return !controller.signal.aborted && isMetaMessengerContextCurrent(organizationId, contextVersion)
+      && canManageMetaMessenger.value && metaMessengerOnboardingReady.value
+      && current?.id === account.id && current.external_account_id === pageId
+      && isManagedMetaMessenger(current)
+  }
+  messengerReconnectError.value = null
+  if (messengerSaveReview.value?.pageId === pageId && !needsMessengerSaveCheck()) {
+    messengerSaveReview.value = null
+  }
+  metaMessengerMissingPage.value = false
   metaMessengerAuthorizationController.value?.abort()
   metaMessengerAuthorizationController.value = controller
   metaMessengerBusy.value = true
+  // Closing settings ends this attempt even if the same account is immediately reopened.
+  // Refreshing an open account with unchanged IDs must not interrupt Facebook login.
+  const stopWatching = watch(
+    [() => settingsAccount.value?.id, () => settingsAccount.value?.external_account_id],
+    () => controller.abort(),
+    { flush: 'sync' },
+  )
   try {
     const selection = await metaMessengerOnboarding.reconnect(
       account.id,
       organizationId,
-      () => isMetaMessengerContextCurrent(organizationId, contextVersion),
+      isCurrent,
       controller.signal,
     )
-    if (!isMetaMessengerContextCurrent(organizationId, contextVersion)) return
-    setMetaMessengerSelection(selection, organizationId, account.name)
+    if (!isCurrent()) return
+    // Facebook can return other owned Pages. Reconnect can only rotate the saved Page.
+    const pages = selection.pages.filter(page => pageId && page.page_id === pageId)
+    if (!pages.length) {
+      metaMessengerMissingPage.value = true
+      return
+    }
+    setMetaMessengerSelection({ ...selection, pages }, organizationId, { id: account.id, name: account.name })
+    stopWatching()
     settingsAccount.value = null
   } catch (error) {
     if (
-      isMetaMessengerContextCurrent(organizationId, contextVersion) &&
+      isCurrent() &&
       !(error instanceof MetaMessengerAuthorizationCancelledError) &&
       !(error instanceof MetaMessengerOrganizationChangedError)
     ) {
-      toast.error('Messenger reconnect did not finish', getErrorMessage(error))
+      messengerReconnectError.value = getErrorMessage(error)
     }
   } finally {
+    stopWatching()
     if (metaMessengerAuthorizationController.value === controller) {
       metaMessengerAuthorizationController.value = null
     }
@@ -1705,8 +1898,108 @@ function closeMetaMessengerSelection() {
   metaMessengerSelection.value = null
   metaMessengerSelectionOrganizationId.value = ''
   selectedMetaMessengerPageKey.value = ''
-  metaMessengerReconnectName.value = ''
+  metaMessengerReconnectTarget.value = null
 }
+
+// A fulfilled request alone cannot prove a Page was saved or activated.
+// Never use a response for a different workspace, Page or linked record.
+function applyConfirmedMessengerResult(
+  response: { status: number; data: { status?: string; data?: {
+    account?: ChannelAccount & { organization_id?: string }
+    onboarding_state?: string
+    registry_recognized?: boolean
+    subscription_verified?: boolean
+    activated?: boolean
+  } } },
+  organizationId: string,
+  pageId: string | undefined,
+  accountId: string | undefined,
+  phase: 'save' | 'activate',
+) {
+  const result = response?.data?.data
+  const account = result?.account
+  if (
+    response?.status !== 200 || response.data?.status !== 'success' || !result || !account ||
+    typeof account.id !== 'string' || !account.id.trim() || account.organization_id !== organizationId ||
+    !pageId || account.external_account_id !== pageId || !isManagedMetaMessenger(account) ||
+    (accountId !== undefined && account.id !== accountId) ||
+    account.meta_subscription_reconciliation_required !== false || account.config?.ai_reply_enabled !== false
+  ) return false
+  const confirmed = phase === 'activate'
+    ? result.activated === true && account.status === 'active' && account.config.outbound_enabled === true
+    : result.onboarding_state === 'awaiting_health_and_approval' &&
+      result.registry_recognized === true && result.subscription_verified === true &&
+      account.status === 'pending' && account.config.outbound_enabled === false
+  if (!confirmed || typeof account.name !== 'string' || !account.name.trim()) return false
+
+  // The write returned the committed Page. A failed refresh must not hide it
+  // or bring back an approval that already succeeded. Only the list query
+  // computes outbox counts, so retain those until its next successful read.
+  const rows = [...accounts.value]
+  const index = rows.findIndex(row => row.id === account.id)
+  if (index === -1) {
+    rows.unshift(account)
+  } else {
+    const previous = rows[index]!
+    if (previous.external_account_id !== pageId || !isManagedMetaMessenger(previous)) return false
+    rows[index] = { ...account, outbox_pending: previous.outbox_pending, outbox_failed: previous.outbox_failed }
+  }
+  accountListRevision++
+  publishChannelAccounts(rows)
+  return true
+}
+
+// Both a local expiry before submission and a confirmed pre-save timeout
+// can offer a new login. Ambiguous responses must still check the account.
+function retryMessengerSelection(selection: MetaMessengerSelection, pageId: string, reconnectAccountId?: string) {
+  const detail = messengerSupportDetail(
+    i18n.global.t('accounts.messengerPagePicker.setupTimeout'), selection.support_reference,
+  )
+  const title = i18n.global.t('accounts.messengerPagePicker.authorizationFailed')
+  if (!reconnectAccountId && newAccount.channel === 'messenger') {
+    showConnect.value = true
+    messengerLoginError.value = { title, detail }
+    return
+  }
+  const original = accounts.value.find(row =>
+    row.id === reconnectAccountId && row.external_account_id === pageId && isManagedMetaMessenger(row),
+  )
+  if (original && !settingsAccount.value && !bookingSettingsSaving.value) {
+    openAccountSettings(original)
+    messengerReconnectError.value = detail
+  } else {
+    toast.error(title, detail)
+  }
+}
+
+function remainingMessengerSelectionTime(selection: MetaMessengerSelection) {
+  const deadline = Date.parse(selection.expires_at)
+  return Number.isFinite(deadline) ? Math.max(0, deadline - Date.now()) : 0
+}
+
+function expireMessengerSelection(selection: MetaMessengerSelection) {
+  if (metaMessengerSelection.value !== selection || metaMessengerBusy.value) return
+  const target = metaMessengerReconnectTarget.value
+  const current = activeOrganizationId.value === metaMessengerSelectionOrganizationId.value
+  closeMetaMessengerSelection()
+  if (!current || !canManageMetaMessenger.value || !metaMessengerOnboardingReady.value) return
+  // Reconnect was limited to the saved Page when this picker opened.
+  retryMessengerSelection(selection, selection.pages[0]?.page_id, target?.id)
+}
+
+watch([metaMessengerSelection, metaMessengerBusy], ([selection, busy], _, onCleanup) => {
+  if (!selection || busy || !selection.pages.some(canSelectMessengerPage)) return
+  // Leave read-only explanations open for staff. Stop the timer as soon
+  // as a save begins, when the picker closes or when the view unmounts.
+  let timer: number | undefined
+  const check = () => {
+    const remaining = remainingMessengerSelectionTime(selection)
+    if (!remaining) return expireMessengerSelection(selection)
+    timer = window.setTimeout(check, Math.min(remaining, 2_147_483_647))
+  }
+  onCleanup(() => window.clearTimeout(timer))
+  check()
+})
 
 async function confirmMetaMessengerPage() {
   const selection = metaMessengerSelection.value
@@ -1725,25 +2018,75 @@ async function confirmMetaMessengerPage() {
     closeMetaMessengerSelection()
     return
   }
+  // A suspended tab may deliver this click before its expiry timer.
+  if (!remainingMessengerSelectionTime(selection)) {
+    expireMessengerSelection(selection)
+    return
+  }
+  // Capture only the original login reference and Page identity before
+  // closing the picker. A lost response can outlive the notification.
+  const reconnectAccountId = metaMessengerReconnectTarget.value?.id
+  const checkSelection = () => {
+    messengerSaveReview.value = {
+      pageId: page.page_id,
+      reconnectAccountId,
+      supportReference: validMessengerSupportReference(selection.support_reference),
+      state: 'unknown',
+    }
+    return checkSavedMessengerPage()
+  }
   metaMessengerBusy.value = true
   try {
-    await metaMessengerOnboarding.select(
+    const response = await metaMessengerOnboarding.select(
       organizationId,
       selection.session_id,
       page.business_id,
       page.page_id,
     )
     if (!isMetaMessengerContextCurrent(organizationId, contextVersion)) return
-    const reconnected = Boolean(metaMessengerReconnectName.value)
     closeMetaMessengerSelection()
+    if (!applyConfirmedMessengerResult(response, organizationId, page.page_id, reconnectAccountId, 'save')) {
+      await checkSelection()
+      return
+    }
+    messengerSaveReview.value = null
     toast.success(
-      reconnected ? 'Messenger credentials reconnected' : 'Messenger Page connected safely',
-      'Run Test, review the result, then approve activation. Outbound and AI remain off until then.',
+      i18n.global.t('accounts.messengerPagePicker.savedPending'),
+      i18n.global.t('accounts.messengerPagePicker.pending'),
     )
     await load()
   } catch (error) {
-    if (isMetaMessengerContextCurrent(organizationId, contextVersion)) {
-      toast.error('Messenger Page was not connected', getErrorMessage(error))
+    if (!isMetaMessengerContextCurrent(organizationId, contextVersion)) return
+    const response = (error as {
+      response?: { status?: number; data?: { status?: string; error_type?: string } }
+    })?.response
+    const status = response?.status
+    if (status === 401 || status === 403 || status === 429) {
+      toast.error('Messenger Page selection is unavailable', getErrorMessage(error))
+      return
+    }
+    // Selection is single-use. A Page can already be saved even if its subscription failed.
+    closeMetaMessengerSelection()
+    // Only the server can confirm that verification stopped before saving.
+    // An ordinary gateway timeout can still mean the Page was saved.
+    if (
+      status === 400 && response?.data?.status === 'error' &&
+      response.data.error_type === 'messenger_selection_timeout'
+    ) {
+      retryMessengerSelection(selection, page.page_id, reconnectAccountId)
+      return
+    }
+    const detail = status === 504
+      ? i18n.global.t('accounts.messengerPagePicker.saveUnknown', { id: page.page_id })
+      : getErrorMessage(error)
+    toast.error(
+      'Check channel connections before starting Facebook authorization again',
+      messengerSupportDetail(detail, selection.support_reference),
+    )
+    if (!status || status === 409 || status >= 500) {
+      await checkSelection()
+    } else {
+      await load()
     }
   } finally {
     if (isMetaMessengerContextCurrent(organizationId, contextVersion)) {
@@ -1834,9 +2177,13 @@ async function testAccount(account: ChannelAccount) {
     }
     toast.success(
       `${account.name} is reachable`,
-      account.provider === 'relay'
-        ? 'Review the result, then explicitly approve outbound delivery.'
-        : undefined,
+      isManagedMetaMessenger(account)
+        ? account.status === 'pending' && !metaMessengerNeedsSubscriptionReconciliation(account)
+          ? i18n.global.t('accounts.messengerPagePicker.testedPending')
+          : undefined
+        : account.provider === 'relay'
+          ? 'Review the result, then explicitly approve outbound delivery.'
+          : undefined,
     )
     await load()
   } catch (error) {
@@ -1862,22 +2209,42 @@ async function approveMetaMessenger(account: ChannelAccount) {
     !canManageMetaMessenger.value ||
     !metaMessengerOnboardingReady.value ||
     !isManagedMetaMessenger(account) ||
-    metaMessengerBusy.value
+    managedMetaActivationDisabled(account)
   ) return
   const organizationId = activeOrganizationId.value
   if (!organizationId) return
   const contextVersion = metaMessengerContextVersion
+  const pageId = account.external_account_id
+  const checkActivation = async () => {
+    toast.error(i18n.global.t('accounts.messengerPagePicker.checkActivation'))
+    if (!pageId) return
+    // Surface Check connections without closing settings for a different Page.
+    if (settingsAccount.value?.id === account.id && settingsAccount.value.external_account_id === pageId) {
+      settingsAccount.value = null
+    }
+    messengerSaveReview.value = { pageId, reconnectAccountId: account.id, state: 'unknown' }
+    await checkSavedMessengerPage()
+  }
   metaMessengerBusy.value = true
   try {
-    await metaMessengerOnboarding.approve(account.id, organizationId)
+    const response = await metaMessengerOnboarding.approve(account.id, organizationId)
     if (!isMetaMessengerContextCurrent(organizationId, contextVersion)) return
+    if (!applyConfirmedMessengerResult(response, organizationId, pageId, account.id, 'activate')) {
+      await checkActivation()
+      return
+    }
+    messengerSaveReview.value = null
     toast.success(
       `${account.name} activated`,
-      'Agent replies are enabled. Automatic AI replies remain off until you opt in.',
+      i18n.global.t('accounts.messengerPagePicker.activated'),
     )
     await load()
   } catch (error) {
-    if (isMetaMessengerContextCurrent(organizationId, contextVersion)) {
+    if (!isMetaMessengerContextCurrent(organizationId, contextVersion)) return
+    const status = (error as { response?: { status?: number } })?.response?.status
+    if (!status || status >= 500) {
+      await checkActivation()
+    } else {
       toast.error('Messenger activation was not approved', getErrorMessage(error))
     }
   } finally {
@@ -1922,26 +2289,52 @@ async function reconcileMetaMessenger(account: ChannelAccount) {
     !canReconcileMetaMessenger.value ||
     !metaMessengerOnboardingReady.value ||
     !metaMessengerNeedsSubscriptionReconciliation(account) ||
+    needsMessengerSaveCheck(account) ||
     metaMessengerBusy.value
   ) return
   const organizationId = activeOrganizationId.value
-  if (!organizationId) return
+  const pageId = account.external_account_id
+  if (!organizationId || !pageId) return
   const contextVersion = metaMessengerContextVersion
   if (!window.confirm(
     `Reconcile ${account.name}? ReReply will repeat only the already-recorded Meta subscription operation and verify its exact result.`,
   )) return
+  const desired = account.meta_subscription_reconciliation_desired_state
+  const refreshSubscription = async (confirmed = false, recheckLater = false) => {
+    if (settingsAccount.value?.id === account.id && settingsAccount.value.external_account_id === pageId) {
+      settingsAccount.value = null
+    }
+    // Reconciliation returns an acknowledgement, not an up-to-date account.
+    // Discard reads that started before this response and fetch only the accounts.
+    accountListRevision++
+    messengerSaveReview.value = {
+      pageId, reconnectAccountId: account.id, state: 'unknown', recheckLater,
+      confirmedSubscription: confirmed ? desired : undefined,
+    }
+    await checkSavedMessengerPage()
+  }
   metaMessengerBusy.value = true
   try {
-    await metaMessengerOnboarding.reconcile(account.id, organizationId)
-    if (!isMetaMessengerContextCurrent(organizationId, contextVersion)) return
-    settingsAccount.value = null
-    toast.success(
-      'Messenger subscription reconciled',
-      'The recorded operation was verified. Run Test and approve activation if the account is pending.',
-    )
-    await load()
+    const response = await metaMessengerOnboarding.reconcile(account.id, organizationId)
+    if (!isMetaMessengerContextCurrent(organizationId, contextVersion) || !canReconcileMetaMessenger.value) return
+    const result = response?.data?.data
+    const confirmed = response?.status === 200 && response.data?.status === 'success' &&
+      result?.reconciled === true && result.account_id === account.id &&
+      (desired === 'subscribed' || desired === 'unsubscribed') && result.subscription_state === desired
+    if (confirmed) {
+      toast.success(
+        'Messenger subscription reconciled',
+        'The recorded operation was verified. Run Test and approve activation if the account is pending.',
+      )
+    }
+    await refreshSubscription(confirmed)
   } catch (error) {
-    if (isMetaMessengerContextCurrent(organizationId, contextVersion)) {
+    if (!isMetaMessengerContextCurrent(organizationId, contextVersion) || !canReconcileMetaMessenger.value) return
+    const response = (error as { response?: { status?: number; data?: { error_type?: string } } })?.response
+    const status = response?.status
+    if (!status || status === 409 || status >= 500) {
+      await refreshSubscription(false, status === 409 && response?.data?.error_type === 'messenger_subscription_in_progress')
+    } else {
       toast.error('Messenger subscription was not reconciled', getErrorMessage(error))
     }
   } finally {
@@ -1987,6 +2380,7 @@ async function reconcileMetaInstagram(account: ChannelAccount) {
 function openAccountSettings(account: ChannelAccount) {
   if (bookingSettingsSaving.value) return
   settingsAccount.value = account
+  metaMessengerMissingPage.value = false
   bookingSettingsError.value = ''
   accountSettingsDraft.name = account.name
   accountSettingsDraft.relay_url =
@@ -2179,7 +2573,7 @@ function formatTime(value?: string) {
 async function loadMetaMessengerOnboardingStatus() {
   const organizationId = activeOrganizationId.value
   const requestSequence = ++metaMessengerStatusSequence
-  metaMessengerOnboardingReady.value = false
+  metaMessengerAvailability.value = organizationId ? 'loading' : 'unavailable'
   if (!organizationId) return
   try {
     const enabled = await metaMessengerOnboarding.status(organizationId)
@@ -2187,14 +2581,15 @@ async function loadMetaMessengerOnboardingStatus() {
       requestSequence === metaMessengerStatusSequence &&
       activeOrganizationId.value === organizationId
     ) {
-      metaMessengerOnboardingReady.value = enabled
+      metaMessengerAvailability.value = enabled ? 'ready' : 'unavailable'
     }
-  } catch {
+  } catch (error) {
     if (
       requestSequence === metaMessengerStatusSequence &&
       activeOrganizationId.value === organizationId
     ) {
-      metaMessengerOnboardingReady.value = false
+      const status = (error as { response?: { status?: number } })?.response?.status
+      metaMessengerAvailability.value = status === 404 ? 'unavailable' : 'error'
     }
   }
 }
@@ -2376,7 +2771,6 @@ watch(activeOrganizationId, (organizationId, previousOrganizationId) => {
   )
   metaMessengerBusy.value = false
   metaInstagramBusy.value = false
-  metaMessengerOnboardingReady.value = false
   metaInstagramState.value = {
     availability: organizationId ? 'loading' : 'error',
     organizationId: organizationId ?? '',
@@ -2514,6 +2908,44 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
     </PageHeader>
 
     <div
+      v-if="messengerSaveReview && canManageMetaMessenger"
+      data-testid="messenger-save-review"
+      role="status"
+      class="flex flex-wrap items-center gap-2 border-b border-sky-400/20 px-5 py-3 text-sm"
+    >
+      <span v-if="messengerSaveReview.confirmedSubscription">{{ $t('accounts.messengerPagePicker.subscriptionUpdated', { id: messengerSaveReview.pageId }) }}</span>
+      <span v-else-if="messengerSaveReview.reconnectAccountId && !reviewedMessengerAccount">{{ $t('accounts.messengerPagePicker.checkOriginal', { id: messengerSaveReview.pageId }) }}</span>
+      <span v-else-if="messengerSaveReview.state !== 'checked'">{{ $t('accounts.messengerPagePicker.saveUnknown', { id: messengerSaveReview.pageId }) }}</span>
+      <span v-else-if="reviewedMessengerAccount">{{ $t('accounts.messengerPagePicker.saveListed', { id: messengerSaveReview.pageId }) }}</span>
+      <span v-else>{{ $t('accounts.messengerPagePicker.saveMissing', { id: messengerSaveReview.pageId }) }}</span>
+      <span v-if="messengerSaveReview.supportReference" class="select-text break-words font-medium" dir="auto">
+        {{ $t('accounts.messengerPagePicker.supportReference', { reference: messengerSaveReview.supportReference }) }}
+      </span>
+      <span v-if="messengerSaveReview.recheckLater">{{ $t('accounts.messengerPagePicker.subscriptionInProgress') }}</span>
+      <Button
+        v-if="reviewedMessengerAccount"
+        data-testid="messenger-review-settings"
+        size="sm"
+        @click="reviewedMessengerAccount && openAccountSettings(reviewedMessengerAccount)"
+      >
+        {{ $t('accounts.messengerPagePicker.reviewSettings') }}
+      </Button>
+      <Button
+        v-if="!reviewedMessengerAccount || messengerSaveReview.recheckLater"
+        data-testid="messenger-review-refresh"
+        size="sm"
+        :disabled="messengerSaveReview.state === 'checking' || metaMessengerBusy"
+        @click="checkSavedMessengerPage(true)"
+      >
+        <Loader2 v-if="messengerSaveReview.state === 'checking'" class="mr-2 h-4 w-4 animate-spin" />
+        {{ $t('accounts.messengerPagePicker.checkConnections') }}
+      </Button>
+      <Button v-if="!needsMessengerSaveCheck()" variant="outline" size="sm" @click="messengerSaveReview = null">
+        {{ $t('common.close') }}
+      </Button>
+    </div>
+
+    <div
       v-if="showConnect"
       class="grid gap-3 border-b border-sky-400/20 bg-sky-400/[0.04] px-5 py-4 md:grid-cols-2 xl:grid-cols-[.75fr_1fr_1fr_1.4fr_auto]"
     >
@@ -2541,8 +2973,9 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
           <div class="flex gap-2">
             <Button
               data-testid="messenger-connect-facebook"
+              :aria-describedby="messengerLoginError ? 'messenger-authorization-error' : undefined"
               class="bg-[#1877f2] text-white hover:bg-[#166fe5]"
-              :disabled="metaMessengerBusy"
+              :disabled="metaMessengerBusy || needsMessengerSaveCheck()"
               @click="connectMetaMessenger"
             >
               <Loader2 v-if="metaMessengerBusy" class="mr-2 h-4 w-4 animate-spin" />
@@ -2559,6 +2992,16 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
               Cancel
             </Button>
           </div>
+          <div
+            v-if="messengerLoginError"
+            id="messenger-authorization-error"
+            data-testid="messenger-authorization-error"
+            role="alert"
+            class="min-w-0 break-words rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-sm text-amber-100 light:text-amber-950 md:col-span-2 xl:col-span-5"
+          >
+            <p class="font-medium">{{ messengerLoginError.title }}</p>
+            <p class="mt-1">{{ messengerLoginError.detail }}</p>
+          </div>
           <p
             v-if="metaMessengerAuthorizationController"
             data-testid="messenger-facebook-wait-guidance"
@@ -2574,17 +3017,26 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
           data-testid="messenger-onboarding-unavailable"
           class="md:col-span-1 xl:col-span-4"
         >
-          <p class="text-sm font-medium text-white light:text-slate-950">
-            Messenger connection is not available for this workspace
+          <p role="status" class="text-sm font-medium text-white light:text-slate-950">
+            <template v-if="!canManageMetaMessenger">{{ $t('accounts.messengerPagePicker.permission') }}</template>
+            <template v-else-if="metaMessengerAvailability === 'loading'">{{ $t('accounts.messengerPagePicker.checking') }}</template>
+            <template v-else-if="metaMessengerAvailability === 'error'">{{ $t('accounts.messengerPagePicker.checkFailed') }}</template>
+            <template v-else>{{ $t('accounts.messengerPagePicker.unavailable') }}</template>
           </p>
           <p class="mt-1 text-xs leading-5 text-white/45 light:text-slate-600">
-            {{
-              metaMessengerOnboardingReady
-                ? 'You need both channel and integration administrator permission to connect Facebook.'
-                : 'An administrator must enable managed Facebook authorization for this workspace.'
-            }}
-            Manual Page IDs and relay URLs cannot be used.
+            {{ $t('accounts.messengerPagePicker.managedOnly') }}
           </p>
+          <Button
+            v-if="canManageMetaMessenger && activeOrganizationId && metaMessengerAvailability !== 'loading'"
+            type="button"
+            variant="outline"
+            size="sm"
+            class="mt-2"
+            data-testid="messenger-retry-status"
+            @click="loadMetaMessengerOnboardingStatus"
+          >
+            {{ $t('common.retry') }}
+          </Button>
         </div>
       </template>
       <template
@@ -2805,7 +3257,7 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
             "
             size="sm"
             class="h-8 bg-emerald-300 text-black hover:bg-emerald-200"
-            :disabled="managedMetaActionBusy(account)"
+            :disabled="managedMetaActivationDisabled(account)"
             @click="approveManagedMeta(account)"
           >
             Approve activation
@@ -2918,7 +3370,7 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
                   : 'messenger-approve-activation-rail'
               "
               class="rounded-lg bg-emerald-300/10 px-2 py-1 text-[9px] font-semibold text-emerald-200 transition hover:bg-emerald-300/15"
-              :disabled="managedMetaActionBusy(account)"
+              :disabled="managedMetaActivationDisabled(account)"
               @click.stop="approveManagedMeta(account)"
             >
               Activate
@@ -2976,7 +3428,7 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
                   ? 'OAuth managed in Settings → Integrations'
                   : channel.key === 'instagram' && metaInstagramOnboardingReady
                     ? 'Managed Instagram Login'
-                    : channel.key === 'messenger' && metaMessengerOnboardingReady
+                    : channel.key === 'messenger'
                       ? 'Facebook Login for Business'
                       : channel.connectable
                         ? 'Signed relay'
@@ -3435,9 +3887,9 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
       role="dialog"
       aria-modal="true"
       aria-labelledby="messenger-page-title"
-      @click.self="closeMetaMessengerSelection"
+      @click.self="!metaMessengerBusy && closeMetaMessengerSelection()"
     >
-      <div class="w-full max-w-lg rounded-2xl border border-[#1877f2]/25 bg-[#111416] p-5 shadow-2xl light:border-blue-200 light:bg-white">
+      <div class="max-h-[calc(100dvh-2rem)] w-full max-w-lg overflow-y-auto rounded-2xl border border-[#1877f2]/25 bg-[#111416] p-5 shadow-2xl light:border-blue-200 light:bg-white">
         <div class="flex items-start justify-between gap-4">
           <div>
             <p class="text-[10px] font-semibold uppercase tracking-[0.2em] text-[#65a2ff]">
@@ -3445,13 +3897,13 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
             </p>
             <h2 id="messenger-page-title" class="mt-1 text-lg font-semibold text-white light:text-gray-900">
               {{
-                metaMessengerReconnectName
-                  ? `Reconnect ${metaMessengerReconnectName}`
-                  : 'Choose one Facebook Page'
+                metaMessengerReconnectTarget
+                  ? $t('accounts.messengerPagePicker.reconnect', { name: metaMessengerReconnectTarget.name })
+                  : $t('accounts.messengerPagePicker.choose')
               }}
             </h2>
             <p class="mt-1 text-xs leading-5 text-white/45 light:text-gray-600">
-              Only Pages freshly verified as owned by your Business Portfolio and assigned for messaging can be connected.
+              {{ $t('accounts.messengerPagePicker.eligibility') }}
             </p>
           </div>
           <Button
@@ -3461,42 +3913,82 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
             :disabled="metaMessengerBusy"
             @click="closeMetaMessengerSelection"
           >
-            Close
+            {{ $t('common.close') }}
           </Button>
         </div>
 
-        <label class="mt-5 block">
-          <span class="text-xs font-medium text-white/65 light:text-gray-700">Owned Page</span>
+        <div
+          v-if="!hasEligibleMessengerPage"
+          id="messenger-no-page"
+          role="status"
+          data-testid="messenger-no-page"
+          class="mt-4 space-y-1 rounded-xl border border-amber-300/25 bg-amber-300/5 p-3 text-sm leading-5 text-amber-100 light:border-amber-200 light:bg-amber-50 light:text-amber-900"
+        >
+          <p>{{ metaMessengerSelection.pages.length ? $t('accounts.messengerPagePicker.noneReady') : $t('accounts.messengerPagePicker.empty') }}</p>
+          <p v-if="messengerPickerReference" class="select-text break-words text-xs" dir="auto">
+            {{ $t('accounts.messengerPagePicker.supportReference', { reference: messengerPickerReference }) }}
+          </p>
+        </div>
+
+        <label v-if="metaMessengerSelection.pages.length" class="mt-5 block">
+          <span class="text-xs font-medium text-white/65 light:text-gray-700">{{ $t('accounts.messengerPagePicker.ownedPage') }}</span>
           <select
             v-model="selectedMetaMessengerPageKey"
+            :disabled="metaMessengerBusy || !hasEligibleMessengerPage"
+            :aria-describedby="!hasEligibleMessengerPage ? 'messenger-no-page' : undefined"
             data-testid="messenger-page-select"
             class="mt-1.5 h-11 w-full rounded-md border border-white/10 bg-[#0d0f10] px-3 text-sm text-white light:border-gray-200 light:bg-white light:text-gray-900"
           >
-            <option value="" disabled>Select a Page</option>
+            <option value="" disabled>{{ $t('accounts.messengerPagePicker.selectPage') }}</option>
             <option
               v-for="page in metaMessengerSelection.pages"
               :key="metaMessengerPageKey(page)"
               :value="metaMessengerPageKey(page)"
-              :disabled="!page.selectable || !page.business_id"
+              :disabled="!canSelectMessengerPage(page)"
             >
-              {{ page.page_name }} · {{ page.business_name || page.business_id || 'No Business Portfolio' }}{{
-                page.selectable ? '' : ` · ${page.disabled_reason || 'Not eligible'}`
-              }}
+              {{ [
+                page.page_name,
+                $t('accounts.messengerPagePicker.pageId', { id: page.page_id }),
+                page.business_name,
+                page.business_id
+                  ? $t('accounts.messengerPagePicker.portfolioId', { id: page.business_id })
+                  : $t('accounts.messengerPagePicker.noPortfolio'),
+                canSelectMessengerPage(page) ? '' : $t('accounts.messengerPagePicker.notEligible'),
+              ].filter(Boolean).join(' · ') }}
             </option>
           </select>
         </label>
 
-        <div class="mt-4 rounded-xl border border-amber-300/15 bg-amber-300/[0.04] p-3 text-[11px] leading-5 text-amber-50/70 light:border-amber-200 light:bg-amber-50 light:text-amber-900">
-          The account stays pending with outbound and AI replies off until Test succeeds and an administrator explicitly approves activation.
+        <details
+          v-if="unavailableMessengerPages.length"
+          :open="!hasEligibleMessengerPage"
+          data-testid="messenger-unavailable-pages"
+          class="mt-4 rounded-xl border border-white/10 p-3 text-xs leading-5 text-white/80 light:border-gray-200 light:text-gray-800"
+        >
+          <summary class="cursor-pointer font-medium">{{ $t('accounts.messengerPagePicker.whyUnavailable') }}</summary>
+          <ul class="mt-2 max-h-56 space-y-3 overflow-y-auto break-words">
+            <li v-for="page in unavailableMessengerPages" :key="metaMessengerPageKey(page)">
+              <strong dir="auto">{{ page.page_name }}</strong>
+              <div class="select-text text-white/65 light:text-gray-600">
+                {{ $t('accounts.messengerPagePicker.pageId', { id: page.page_id }) }} ·
+                {{ page.business_id ? $t('accounts.messengerPagePicker.portfolioId', { id: page.business_id }) : $t('accounts.messengerPagePicker.noPortfolio') }}
+              </div>
+              <p>{{ messengerPageGuidance(page.disabled_reason) }}</p>
+            </li>
+          </ul>
+        </details>
+
+        <div v-if="hasEligibleMessengerPage" class="mt-4 rounded-xl border border-amber-300/15 bg-amber-300/[0.04] p-3 text-[11px] leading-5 text-amber-50/70 light:border-amber-200 light:bg-amber-50 light:text-amber-900">
+          {{ $t('accounts.messengerPagePicker.pending') }}
         </div>
-        <div class="mt-5 flex justify-end gap-2">
+        <div v-if="metaMessengerSelection.pages.length" class="mt-5 flex justify-end gap-2">
           <Button
             type="button"
             variant="outline"
             :disabled="metaMessengerBusy"
             @click="closeMetaMessengerSelection"
           >
-            Cancel
+            {{ $t('common.cancel') }}
           </Button>
           <Button
             type="button"
@@ -3506,7 +3998,7 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
             @click="confirmMetaMessengerPage"
           >
             <Loader2 v-if="metaMessengerBusy" class="mr-2 h-4 w-4 animate-spin" />
-            Connect this Page
+            {{ $t('accounts.messengerPagePicker.connect') }}
           </Button>
         </div>
       </div>
@@ -3677,6 +4169,32 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
               Coordinate this value with the relay, save, then run Test before re-approving outbound delivery.
             </span>
           </label>
+          <p
+            v-if="isManagedMetaMessenger(settingsAccount) && settingsAccount.status === 'pending' && !metaMessengerNeedsSubscriptionReconciliation(settingsAccount)"
+            class="text-sm text-white/70 light:text-slate-700"
+          >
+            {{ settingsAccount.last_health_check_at && !settingsAccount.last_error
+              ? $t('accounts.messengerPagePicker.testedPending')
+              : $t('accounts.messengerPagePicker.pending') }}
+          </p>
+          <div
+            v-if="messengerReconnectError !== null && isManagedMetaMessenger(settingsAccount)"
+            id="messenger-reconnect-error"
+            data-testid="messenger-reconnect-error"
+            role="alert"
+            class="select-text break-words rounded-lg border border-amber-400/30 bg-amber-400/10 px-3 py-2 text-sm text-amber-200 light:text-amber-900"
+          >
+            <p class="font-medium">{{ $t('accounts.messengerPagePicker.reconnectFailed') }}</p>
+            <p v-if="messengerReconnectError" class="mt-1">{{ messengerReconnectError }}</p>
+          </div>
+          <p
+            v-if="metaMessengerMissingPage && isManagedMetaMessenger(settingsAccount)"
+            role="alert"
+            data-testid="messenger-linked-page-missing"
+            class="text-sm text-amber-300 light:text-amber-800"
+          >
+            {{ $t('accounts.messengerPagePicker.missingReconnectPage') }}
+          </p>
           <div class="flex flex-wrap gap-2">
             <Button type="submit" :disabled="bookingSettingsSaving" class="bg-sky-300 text-black hover:bg-sky-200">Save changes</Button>
             <Button
@@ -3688,7 +4206,7 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
               type="button"
               variant="outline"
               data-testid="messenger-reconcile-subscription"
-              :disabled="metaMessengerBusy"
+              :disabled="metaMessengerBusy || needsMessengerSaveCheck(settingsAccount) || !settingsAccount.external_account_id"
               @click="reconcileMetaMessenger(settingsAccount)"
             >
               <RefreshCw class="mr-2 h-4 w-4" />
@@ -3713,7 +4231,8 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
               "
               type="button"
               variant="outline"
-              :disabled="metaMessengerBusy"
+              :disabled="metaMessengerBusy || needsMessengerSaveCheck(settingsAccount)"
+              :aria-describedby="messengerReconnectError !== null ? 'messenger-reconnect-error' : undefined"
               @click="reconnectMetaMessenger(settingsAccount)"
             >
               <Loader2 v-if="metaMessengerAuthorizationController" class="mr-2 h-4 w-4 animate-spin" />
@@ -3766,7 +4285,7 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
               "
               type="button"
               class="bg-emerald-300 text-black hover:bg-emerald-200"
-              :disabled="managedMetaActionBusy(settingsAccount)"
+              :disabled="managedMetaActivationDisabled(settingsAccount)"
               @click="approveManagedMeta(settingsAccount)"
             >
               Approve activation

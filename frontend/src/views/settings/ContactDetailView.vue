@@ -9,6 +9,7 @@ import { contactsService, accountsService, type Tag } from '@/services/api'
 import type { Contact } from '@/stores/contacts'
 import { toast } from 'vue-sonner'
 import { getErrorMessage } from '@/lib/api-utils'
+import { readSelectedOrganizationId } from '@/lib/browserIdentity'
 import { getTagColorClass } from '@/lib/constants'
 import { contactAddressDisplay, contactDisplayName } from '@/lib/contactAddress'
 import { useUnsavedChangesGuard } from '@/composables/useUnsavedChangesGuard'
@@ -120,7 +121,9 @@ async function loadContact() {
   isLoading.value = true
   isNotFound.value = false
   try {
-    const response = await contactsService.get(contactId.value)
+    const sessionOrganization = authStore.organizationId
+    const organizationId = sessionOrganization ? readSelectedOrganizationId() || sessionOrganization : undefined
+    const response = await contactsService.get(contactId.value, organizationId)
     const data = (response.data as any).data || response.data
     contact.value = data
     syncForm()

@@ -76,6 +76,7 @@ const dashboardWidgets = [
 
 const account = {
   id: accountId,
+  organization_id: organizationId,
   channel: "whatsapp",
   provider: "mock_fixture",
   name: "Klinik Relive WhatsApp",
@@ -90,6 +91,7 @@ const account = {
 
 const conversation = {
   id: conversationId,
+  organization_id: organizationId,
   channel_account_id: accountId,
   contact_id: contactId,
   channel: "whatsapp",

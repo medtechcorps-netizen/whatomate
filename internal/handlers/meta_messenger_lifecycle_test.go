@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"crypto/hmac"
 	"crypto/sha256"
@@ -18,6 +19,7 @@ import (
 	"sync"
 	"sync/atomic"
 	"testing"
+	"testing/iotest"
 	"time"
 
 	"github.com/google/uuid"
@@ -31,6 +33,8 @@ import (
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
 	"github.com/zerodha/fastglue"
+	"gorm.io/gorm"
+	"gorm.io/gorm/logger"
 )
 
 const (
@@ -708,13 +712,239 @@ func TestMetaMessengerInteractiveProviderBudgetLeavesIngressHeadroom(t *testing.
 	assert.Greater(t, remaining, metaMessengerCallbackOperationLimit-time.Second)
 }
 
+func TestExchangeMetaMessengerPageLookupGuidance(t *testing.T) {
+	redisClient := testutil.SetupTestRedis(t)
+	if redisClient == nil && strings.TrimSpace(os.Getenv("TEST_REDIS_URL")) == "" {
+		t.Skip("TEST_REDIS_URL is required for the callback response test")
+	}
+	require.NotNil(t, redisClient)
+	app, org, _, user := newMetaLifecycleAuthorizationFixture(t)
+	app.Redis = redisClient
+	// Authorization caches this fixture's membership independently of the nonce.
+	permissionKey := userPermissionsCachePrefix + user.ID.String() + ":" + org.ID.String()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		removed, err := redisClient.Del(ctx, permissionKey).Result()
+		assert.NoError(t, err)
+		assert.Equal(t, int64(1), removed)
+	})
+	lastReference := ""
+	for _, tc := range []struct {
+		name   string
+		status int
+		want   string
+	}{
+		{"timeout", http.StatusGatewayTimeout, "messenger_page_lookup_timeout"},
+		{"denied", http.StatusForbidden, "messenger_portfolio_access_denied"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var logs bytes.Buffer
+			app.Log = metaMessengerDebugTestLogger(&logs)
+			var calls atomic.Int32
+			graph := newMetaMessengerInventoryTransportApp(func(req *http.Request) (*http.Response, error) {
+				status, body := http.StatusOK, `{"data":[]}`
+				switch req.URL.Path {
+				case "/v25.0/oauth/access_token":
+					body = `{"access_token":"system-user-token","token_type":"bearer"}`
+				case "/v25.0/debug_token":
+					body = `{"data":{"app_id":"100000000000001","type":"SYSTEM_USER","is_valid":true,"scopes":["public_profile","pages_show_list","pages_manage_metadata","pages_messaging"],"user_id":"900000000000001"}}`
+				case "/v25.0/me":
+					body = `{"id":"900000000000001","client_business_id":"200000000000001"}`
+				case "/v25.0/" + metaLifecycleTestBusinessID + "/owned_pages":
+					calls.Add(1)
+					status, body = tc.status, `{"error":{"code":200,"error_subcode":0,"message":"private"}}`
+				}
+				return &http.Response{Request: req, StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			app.Config, app.HTTPClient = graph.Config, graph.HTTPClient
+			app.Config.MetaMessenger.AllowedOrganizationIDs = org.ID.String()
+			begin := testutil.NewJSONRequest(t, map[string]any{})
+			require.NoError(t, app.beginMetaMessengerOnboarding(t.Context(), begin, org.ID, user.ID, uuid.Nil))
+			var start startMetaMessengerOnboardingResponse
+			testutil.ParseEnvelopeResponse(t, begin, &start)
+			require.NotEmpty(t, start.Nonce)
+			require.Regexp(t, "^MR-[0-9a-f]{12}$", start.SupportReference)
+			require.NotEqual(t, lastReference, start.SupportReference)
+			lastReference = start.SupportReference
+			issued := logs.String()
+			require.Equal(t, 1, strings.Count(issued, "support_reference="+start.SupportReference))
+			require.Contains(t, issued, "phase=start")
+			require.Contains(t, issued, "step=issued")
+			require.NotContains(t, issued, "phase=callback")
+			for _, secret := range []string{start.Nonce, org.ID.String(), user.ID.String()} {
+				require.NotContains(t, issued, secret)
+			}
+			key := metaMessengerStartStateKey(org.ID, user.ID, start.Nonce)
+			defer func() { _ = redisClient.Del(t.Context(), key).Err() }()
+			request := testutil.NewJSONRequest(t, exchangeMetaMessengerOnboardingRequest{Code: "single-use-code", Nonce: start.Nonce})
+			testutil.SetAuthContext(request, org.ID, user.ID)
+			testutil.SetHeader(request, "X-Organization-ID", org.ID.String())
+			require.NoError(t, app.ExchangeMetaMessengerOnboarding(request))
+			require.Equal(t, int32(1), calls.Load())
+			trace := logs.String()
+			require.Equal(t, 2, strings.Count(trace, "support_reference="+start.SupportReference))
+			require.Equal(t, 1, strings.Count(trace, "phase=start"))
+			require.Equal(t, 1, strings.Count(trace, "phase=callback"))
+			for _, line := range strings.Split(trace, "\n") {
+				if strings.Contains(line, "phase=callback") {
+					require.Contains(t, line, "support_reference="+start.SupportReference)
+					require.Contains(t, line, "step=discovery")
+					require.Contains(t, line, "stage=owned_pages")
+					require.Contains(t, line, "handler_status=502")
+					if tc.status == http.StatusForbidden {
+						require.Contains(t, line, "meta_http_status=403")
+					} else {
+						require.Contains(t, line, "meta_http_status=504")
+					}
+					for _, sensitive := range []string{start.Nonce, "single-use-code", "system-user-token", "private", org.ID.String(), user.ID.String()} {
+						require.NotContains(t, line, sensitive)
+					}
+				}
+			}
+			require.Equal(t, http.StatusBadGateway, testutil.GetResponseStatusCode(request))
+			require.ErrorIs(t, redisClient.Get(t.Context(), key).Err(), redis.Nil)
+			var got map[string]any
+			testutil.ParseJSONResponse(t, request, &got)
+			require.Equal(t, map[string]any{
+				"status": "error", "message": "Meta Page ownership could not be verified", "data": nil, "error_type": tc.want,
+			}, got)
+		})
+	}
+}
+
+func TestExchangeMetaMessengerEarlyTransportGuidance(t *testing.T) {
+	redisClient := testutil.SetupTestRedis(t)
+	if redisClient == nil && strings.TrimSpace(os.Getenv("TEST_REDIS_URL")) == "" {
+		t.Skip("TEST_REDIS_URL is required for the callback response test")
+	}
+	require.NotNil(t, redisClient)
+	app, org, _, user := newMetaLifecycleAuthorizationFixture(t)
+	app.Redis = redisClient
+	permissionKey := userPermissionsCachePrefix + user.ID.String() + ":" + org.ID.String()
+	t.Cleanup(func() {
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		removed, err := redisClient.Del(ctx, permissionKey).Result()
+		assert.NoError(t, err)
+		assert.Equal(t, int64(1), removed)
+	})
+
+	const (
+		privateCode       = "private-synthetic-callback-code"
+		providerError     = `{"error":{"code":200,"error_subcode":0,"message":"private 504 timeout","type":"private-type","fbtrace_id":"private-trace"}}`
+		inspectionRefusal = "Meta authorization could not be verified; start again"
+	)
+	for _, phase := range []string{"exchange", "inspection"} {
+		for _, tc := range []struct {
+			name              string
+			status            int
+			failure           error
+			inspectionMessage string
+			timeout           bool
+		}{
+			{"http_504", http.StatusGatewayTimeout, nil, inspectionRefusal, true},
+			{"deadline", 0, context.DeadlineExceeded, "Meta provider request timed out", true},
+			{"denied", http.StatusForbidden, nil, inspectionRefusal, false},
+			{"http_502", http.StatusBadGateway, nil, inspectionRefusal, false},
+			{"transport", 0, errors.New("private transport 504 timeout"), "meta provider request failed", false},
+			{"canceled", 0, context.Canceled, "Meta provider request was canceled", false},
+		} {
+			t.Run(phase+"_"+tc.name, func(t *testing.T) {
+				var logs bytes.Buffer
+				app.Log = metaMessengerDebugTestLogger(&logs)
+				var exchanges, inspections, unexpected atomic.Int32
+				graph := newMetaMessengerInventoryTransportApp(func(req *http.Request) (*http.Response, error) {
+					if req.Body != nil {
+						defer func() { _ = req.Body.Close() }()
+					}
+					status, body := tc.status, providerError
+					switch req.Method + " " + req.URL.Path {
+					case "POST /v25.0/oauth/access_token":
+						exchanges.Add(1)
+						if phase == "inspection" {
+							status, body = http.StatusOK, `{"access_token":"private-synthetic-access","token_type":"bearer"}`
+						}
+					case "GET /v25.0/debug_token":
+						inspections.Add(1)
+					default:
+						unexpected.Add(1)
+						return nil, errors.New("unexpected inventory call")
+					}
+					if status == 0 {
+						return nil, tc.failure
+					}
+					return &http.Response{Request: req, StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+				})
+				app.Config, app.HTTPClient = graph.Config, graph.HTTPClient
+				app.Config.MetaMessenger.AllowedOrganizationIDs = org.ID.String()
+				begin := testutil.NewJSONRequest(t, map[string]any{})
+				require.NoError(t, app.beginMetaMessengerOnboarding(t.Context(), begin, org.ID, user.ID, uuid.Nil))
+				var start startMetaMessengerOnboardingResponse
+				testutil.ParseEnvelopeResponse(t, begin, &start)
+				require.NotEmpty(t, start.Nonce)
+				key := metaMessengerStartStateKey(org.ID, user.ID, start.Nonce)
+				defer func() { _ = redisClient.Del(t.Context(), key).Err() }()
+				exists, err := redisClient.Exists(t.Context(), key).Result()
+				require.NoError(t, err)
+				require.Equal(t, int64(1), exists)
+
+				status, message, wantInspections := http.StatusBadGateway, "Meta could not complete Messenger authorization", int32(0)
+				if phase == "inspection" {
+					status, message, wantInspections = http.StatusBadRequest, tc.inspectionMessage, 1
+				}
+				callback := func(wantStatus int) map[string]any {
+					t.Helper()
+					req := testutil.NewJSONRequest(t, exchangeMetaMessengerOnboardingRequest{Code: privateCode, Nonce: start.Nonce})
+					testutil.SetAuthContext(req, org.ID, user.ID)
+					testutil.SetHeader(req, "X-Organization-ID", org.ID.String())
+					require.NoError(t, app.ExchangeMetaMessengerOnboarding(req))
+					require.Equal(t, wantStatus, testutil.GetResponseStatusCode(req))
+					require.ErrorIs(t, redisClient.Get(t.Context(), key).Err(), redis.Nil)
+					require.Equal(t, int32(1), exchanges.Load())
+					require.Equal(t, wantInspections, inspections.Load())
+					require.Zero(t, unexpected.Load())
+					var got map[string]any
+					testutil.ParseJSONResponse(t, req, &got)
+					return got
+				}
+				got := callback(status)
+				require.Equal(t, map[string]any{
+					"status": "error", "message": "Messenger onboarding session is invalid or expired", "data": nil,
+				}, callback(http.StatusBadRequest))
+
+				// Exact envelopes exclude provider diagnostics, codes, tokens and nonce.
+				want := map[string]any{"status": "error", "message": message, "data": nil}
+				if tc.timeout {
+					want["error_type"] = "messenger_authorization_timeout"
+				}
+				require.Equal(t, want, got)
+				trace := logs.String()
+				require.Equal(t, 2, strings.Count(trace, "support_reference="+start.SupportReference))
+				require.Equal(t, 1, strings.Count(trace, "phase=start"))
+				require.Equal(t, 1, strings.Count(trace, "phase=callback"))
+				require.Contains(t, trace, "step="+phase)
+				require.NotContains(t, trace, privateCode)
+				require.NotContains(t, trace, start.Nonce)
+				require.NotContains(t, trace, "private-synthetic-access")
+				require.NotContains(t, trace, "private-trace")
+			})
+		}
+	}
+}
+
 func TestExchangeMetaMessengerOnboardingLaunchNonceAllowsOneCodeExchange(t *testing.T) {
 	for _, testCase := range []struct {
 		name           string
 		concurrentCode string
+		timeoutStep    string
 	}{
 		{name: "same_code", concurrentCode: "single-use-code"},
 		{name: "different_code", concurrentCode: "different-code"},
+		{name: "selection_inspection", concurrentCode: "different-code", timeoutStep: "inspection"},
+		{name: "selection_identity", concurrentCode: "different-code", timeoutStep: "identity"},
+		{name: "selection_ownership", concurrentCode: "different-code", timeoutStep: "ownership"},
+		{name: "selection_binding", concurrentCode: "different-code", timeoutStep: "binding"},
 	} {
 		t.Run(testCase.name, func(t *testing.T) {
 			redisClient := testutil.SetupTestRedis(t)
@@ -726,6 +956,17 @@ func TestExchangeMetaMessengerOnboardingLaunchNonceAllowsOneCodeExchange(t *test
 			}
 			app, organization, _, user := newMetaLifecycleAuthorizationFixture(t)
 			app.Redis = redisClient
+			var logs bytes.Buffer
+			app.Log = metaMessengerDebugTestLogger(&logs)
+			var selecting atomic.Bool
+			var mutations atomic.Int32
+			t.Cleanup(func() {
+				cleanupCtx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				_, err := redisClient.Del(cleanupCtx, userPermissionsCachePrefix+user.ID.String()+":"+organization.ID.String(),
+					"meta-messenger:rate:select:"+organization.ID.String()+":"+user.ID.String()).Result()
+				assert.NoError(t, err)
+			})
 			app.Config.App.EncryptionKey = metaLifecycleTestEncryptionKey
 			app.Config.MetaRegistry.Enabled = true
 			app.Config.MetaMessenger = configpkg.MetaMessengerConfig{
@@ -743,6 +984,9 @@ func TestExchangeMetaMessengerOnboardingLaunchNonceAllowsOneCodeExchange(t *test
 				OrganizationID: organization.ID.String(), UserID: user.ID.String(), Nonce: nonce,
 				ConfigFingerprint: app.metaMessengerOnboardingRuntimeFingerprint(settings),
 				ExpiresAt:         time.Now().UTC().Add(metaMessengerOnboardingStateTTL),
+			}
+			if testCase.name != "different_code" {
+				startState.SupportReference = "MR-0a11111111bf"
 			}
 			stateJSON, err := json.Marshal(startState)
 			require.NoError(t, err)
@@ -770,6 +1014,26 @@ func TestExchangeMetaMessengerOnboardingLaunchNonceAllowsOneCodeExchange(t *test
 						Request:    request,
 					}
 				}
+				if selecting.Load() {
+					if request.Method != http.MethodGet {
+						mutations.Add(1)
+					}
+					step := ""
+					switch request.URL.Path {
+					case "/v25.0/debug_token":
+						step = "inspection"
+						if request.URL.Query().Get("input_token") == "page-access-token" {
+							step = "binding"
+						}
+					case "/v25.0/me":
+						step = "identity"
+					case "/v25.0/" + metaLifecycleTestBusinessID + "/owned_pages":
+						step = "ownership"
+					}
+					if step != "" && testCase.timeoutStep == step {
+						return response(http.StatusGatewayTimeout, "synthetic upstream timeout"), nil
+					}
+				}
 				switch request.URL.Path {
 				case "/v25.0/oauth/access_token":
 					oauthExchangeCalls.Add(1)
@@ -792,6 +1056,9 @@ func TestExchangeMetaMessengerOnboardingLaunchNonceAllowsOneCodeExchange(t *test
 				case "/v25.0/" + metaLifecycleTestUserID + "/accounts":
 					return response(http.StatusOK, `{"data":[{"id":"700000000000001","name":"Review Page","tasks":["MESSAGING","MODERATE"],"access_token":"page-access-token"}]}`), nil
 				case "/v25.0/" + metaLifecycleTestBusinessID + "/owned_pages":
+					if selecting.Load() && testCase.timeoutStep == "" {
+						return response(http.StatusForbidden, `{"error":{"code":200,"error_subcode":0,"message":"private-ownership-data"}}`), nil
+					}
 					return response(http.StatusOK, `{"data":[{"id":"700000000000001","name":"Review Page"}]}`), nil
 				default:
 					return response(http.StatusNotFound, `{"error":{"type":"OAuthException","code":100}}`), nil
@@ -848,6 +1115,44 @@ func TestExchangeMetaMessengerOnboardingLaunchNonceAllowsOneCodeExchange(t *test
 			var selection metaMessengerSelectionSession
 			require.NoError(t, json.Unmarshal(selectionJSON, &selection))
 			assert.Equal(t, exchangeResponse.SessionID, selection.SessionID)
+			require.Equal(t, startState.SupportReference, selection.SupportReference)
+			if startState.SupportReference == "" {
+				require.NotContains(t, logs.String(), "support_reference=")
+			} else {
+				selecting.Store(true)
+				req := testutil.NewJSONRequest(t, selectMetaMessengerOnboardingRequest{
+					SessionID: selection.SessionID, BusinessID: metaLifecycleTestBusinessID, PageID: metaLifecycleTestPageID,
+				})
+				testutil.SetAuthContext(req, organization.ID, user.ID)
+				testutil.SetHeader(req, "X-Organization-ID", organization.ID.String())
+				require.NoError(t, app.SelectMetaMessengerOnboarding(req))
+				require.Equal(t, http.StatusBadRequest, testutil.GetResponseStatusCode(req))
+				require.ErrorIs(t, redisClient.Get(t.Context(), selectionKey).Err(), redis.Nil)
+				trace := logs.String()
+				require.Equal(t, 2, strings.Count(trace, "support_reference="+startState.SupportReference))
+				var got map[string]any
+				testutil.ParseJSONResponse(t, req, &got)
+				require.Zero(t, mutations.Load())
+				require.NotContains(t, trace, "step=save")
+				require.NotContains(t, trace, "step=subscription")
+				if testCase.timeoutStep == "" {
+					require.Equal(t, map[string]any{"status": "error", "message": "The selected Page is no longer owned or accessible", "data": nil}, got)
+					require.Contains(t, trace, "step=ownership")
+					require.Contains(t, trace, "stage=owned_pages")
+					require.Contains(t, trace, "meta_http_status=403")
+				} else {
+					require.Equal(t, map[string]any{"status": "error", "message": "Messenger Page verification timed out. Start again with Facebook.", "data": nil, "error_type": "messenger_selection_timeout"}, got)
+					require.Contains(t, trace, "step="+testCase.timeoutStep)
+					require.Contains(t, trace, "meta_http_status=504")
+					require.NotContains(t, trace, "synthetic upstream timeout")
+				}
+				for _, marker := range []string{"phase=callback", "step=inventory_ready", "handler_status=200", "phase=select", "handler_status=400"} {
+					require.Contains(t, trace, marker)
+				}
+				for _, private := range []string{nonce, selection.SessionID, "system-user-token", "page-access-token", "private-ownership-data"} {
+					require.NotContains(t, trace, private)
+				}
+			}
 
 			replayRequest := newRequest("single-use-code")
 			require.NoError(t, app.ExchangeMetaMessengerOnboarding(replayRequest))
@@ -961,6 +1266,382 @@ func TestDiscoverMetaMessengerSystemUserInventoryStartsIndependentEdgesInParalle
 		"/v25.0/" + metaLifecycleTestBusinessID + "/owned_pages",
 		"/v25.0/" + metaLifecycleTestBusinessID + "/client_pages",
 	}, stringSetValues(seen))
+}
+
+func newMetaMessengerInventoryTransportApp(rt metaMessengerRoundTripFunc) *App {
+	return &App{
+		Config: &configpkg.Config{
+			App:          configpkg.AppConfig{Environment: "test", EncryptionKey: metaLifecycleTestEncryptionKey},
+			MetaRegistry: configpkg.MetaRegistryConfig{Enabled: true},
+			MetaMessenger: configpkg.MetaMessengerConfig{
+				Enabled: true, AppID: metaLifecycleTestAppID, ConfigID: metaLifecycleTestConfigID,
+				AppSecret: metaLifecycleTestAppSecret, GraphAPIVersion: "v25.0",
+				GraphBaseURL: "https://graph.meta.test", ReReplyBaseURL: "https://app.example.test",
+				RelayBaseURL: "https://relay.example.test", AllowDevelopmentUserToken: true,
+			},
+		},
+		HTTPClient: &http.Client{Transport: rt},
+	}
+}
+
+func TestMetaMessengerPageLookupGuidance(t *testing.T) {
+	const (
+		owned       = metaLifecycleTestBusinessID + "/owned_pages"
+		assigned    = metaLifecycleTestUserID + "/assigned_pages"
+		denied      = `{"error":{"code":200,"error_subcode":0,"type":"private-type","fbtrace_id":"private-trace"}}`
+		timeoutHint = "messenger_page_lookup_timeout"
+		deniedHint  = "messenger_portfolio_access_denied"
+	)
+	for _, tc := range []struct {
+		name, edge string
+		status     int
+		body       string
+		failure    error
+		want       string
+	}{
+		{"deadline", owned, 0, "", context.DeadlineExceeded, timeoutHint},
+		{"gateway", assigned, 504, "private body", nil, timeoutHint},
+		{"owned", owned, 403, denied, nil, deniedHint},
+		{"user_owned", owned, 403, `{"error":{"code":200,"error_subcode":0,"is_transient":false}}`, nil, deniedHint},
+		{"transient", owned, 403, `{"error":{"code":200,"error_subcode":0,"is_transient":true}}`, nil, ""},
+		{"invalid_transient", owned, 403, `{"error":{"code":200,"error_subcode":0,"is_transient":"false"}}`, nil, ""},
+		{"invalid_body", owned, 403, `{"error":{"code":200,"error_subcode":"unknown"}}`, nil, ""},
+		{"missing_subcode", owned, 403, `{"error":{"code":200}}`, nil, ""},
+		{"wrong_status", owned, 400, denied, nil, ""},
+		{"wrong_code", owned, 403, `{"error":{"code":190,"error_subcode":0}}`, nil, ""},
+		{"wrong_subcode", owned, 403, `{"error":{"code":200,"error_subcode":10}}`, nil, ""},
+		{"wrong_edge", assigned, 403, denied, nil, ""},
+		{"unstaged", "me", 403, denied, nil, ""},
+		{"canceled", owned, 0, "", context.Canceled, ""},
+		{"generic", owned, 0, "", errors.New("private transport timeout"), ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var calls atomic.Int32
+			app := newMetaMessengerInventoryTransportApp(func(req *http.Request) (*http.Response, error) {
+				path := strings.TrimPrefix(req.URL.Path, "/v25.0/")
+				status, body := http.StatusOK, `{"data":[]}`
+				switch path {
+				case tc.edge:
+					calls.Add(1)
+					if tc.failure != nil {
+						return nil, tc.failure
+					}
+					status, body = tc.status, tc.body
+				case "me":
+					body = `{"id":"900000000000001","client_business_id":"200000000000001"}`
+				case "me/businesses":
+					body = `{"data":[{"id":"200000000000001"}]}`
+				}
+				return &http.Response{Request: req, StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+			kind := metaMessengerTokenKindSystemUser
+			if tc.name == "user_owned" {
+				kind = metaMessengerTokenKindUser
+			}
+			_, businesses, pages, err := app.discoverMetaMessengerInventory(
+				t.Context(), "synthetic", metaMessengerTokenInspection{Type: kind, BusinessEdgeProofRequired: true},
+			)
+			require.Error(t, err)
+			require.Equal(t, int32(1), calls.Load())
+			require.Empty(t, businesses)
+			require.Empty(t, pages)
+
+			request := testutil.NewJSONRequest(t, map[string]any{})
+			require.NoError(t, sendMetaMessengerPageLookupError(request, err))
+			require.Equal(t, http.StatusBadGateway, testutil.GetResponseStatusCode(request))
+			want := map[string]any{"status": "error", "message": "Meta Page ownership could not be verified", "data": nil}
+			if tc.want != "" {
+				want["error_type"] = tc.want
+			}
+			var got map[string]any
+			testutil.ParseJSONResponse(t, request, &got)
+			require.Equal(t, want, got)
+		})
+	}
+}
+
+// Observe context deadlines at the database and Redis boundaries without
+// waiting out the gateway or recording any request data.
+type messengerEntryProbe struct {
+	logger.Interface
+	sql                 []time.Time
+	rate, nonce, lookup time.Time
+	forceTimeout        bool
+}
+
+func (p *messengerEntryProbe) Trace(ctx context.Context, _ time.Time, _ func() (string, int64), _ error) {
+	deadline, _ := ctx.Deadline()
+	p.sql = append(p.sql, deadline)
+}
+func (p *messengerEntryProbe) DialHook(next redis.DialHook) redis.DialHook { return next }
+func (p *messengerEntryProbe) ProcessPipelineHook(next redis.ProcessPipelineHook) redis.ProcessPipelineHook {
+	return next
+}
+func (p *messengerEntryProbe) ProcessHook(next redis.ProcessHook) redis.ProcessHook {
+	return func(ctx context.Context, cmd redis.Cmder) error {
+		deadline, _ := ctx.Deadline()
+		switch cmd.Name() {
+		case "eval", "evalsha":
+			p.rate = deadline
+		case "set":
+			if key, ok := cmd.Args()[1].(string); ok && strings.HasPrefix(key, metaMessengerStartStatePrefix) {
+				p.nonce = deadline
+				if p.forceTimeout {
+					return context.DeadlineExceeded
+				}
+			}
+		case "getdel":
+			p.lookup = deadline
+			if p.forceTimeout {
+				return context.DeadlineExceeded
+			}
+		}
+		return next(ctx, cmd)
+	}
+}
+
+func TestMetaMessengerEntryDeadlines(t *testing.T) {
+	for _, tc := range []struct {
+		name, phase string
+		handler     func(*App, *fastglue.Request) error
+		status      int
+		hint        string
+	}{
+		{"status", "status", (*App).GetMetaMessengerOnboardingStatus, http.StatusOK, ""},
+		{"start", "start", (*App).StartMetaMessengerOnboarding, http.StatusOK, ""},
+		{"start_timeout", "start", (*App).StartMetaMessengerOnboarding, http.StatusServiceUnavailable, "messenger_start_timeout"},
+		{"reconnect", "reconnect", (*App).ReconnectMetaMessengerOnboarding, http.StatusNotFound, ""},
+		{"expired_callback", "callback", (*App).ExchangeMetaMessengerOnboarding, http.StatusBadRequest, ""},
+		{"expired_selection", "select", (*App).SelectMetaMessengerOnboarding, http.StatusBadRequest, ""},
+		{"selection_timeout", "select", (*App).SelectMetaMessengerOnboarding, http.StatusBadRequest, "messenger_selection_timeout"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			shared := testutil.SetupTestRedis(t)
+			if shared == nil && strings.TrimSpace(os.Getenv("TEST_REDIS_URL")) == "" {
+				t.Skip("TEST_REDIS_URL is required for the onboarding entry tests")
+			}
+			require.NotNil(t, shared)
+			options := *shared.Options()
+			client := redis.NewClient(&options)
+			t.Cleanup(func() { assert.NoError(t, client.Close()) })
+			app, org, _, user := newMetaLifecycleAuthorizationFixture(t)
+			app.Redis = client
+			app.Config.App.EncryptionKey = metaLifecycleTestEncryptionKey
+			app.Config.MetaRegistry.Enabled = true
+			app.Config.MetaMessenger = configpkg.MetaMessengerConfig{
+				Enabled: true, AppID: metaLifecycleTestAppID, ConfigID: metaLifecycleTestConfigID, AppSecret: metaLifecycleTestAppSecret,
+				GraphAPIVersion: "v25.0", GraphBaseURL: "https://graph.meta.test", ReReplyBaseURL: "https://app.example.test",
+				RelayBaseURL: "https://relay.example.test", AllowedOrganizationIDs: org.ID.String(),
+			}
+			keys := []string{userPermissionsCachePrefix + user.ID.String() + ":" + org.ID.String(),
+				"meta-messenger:rate:" + tc.phase + ":" + org.ID.String() + ":" + user.ID.String()}
+			t.Cleanup(func() {
+				ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+				defer cancel()
+				assert.NoError(t, client.Del(ctx, keys...).Err())
+			})
+			probe := &messengerEntryProbe{Interface: app.DB.Logger, forceTimeout: tc.hint != ""}
+			app.DB = app.DB.Session(&gorm.Session{Logger: probe})
+			client.AddHook(probe)
+			body := map[string]any{}
+			switch tc.phase {
+			case "select":
+				body = map[string]any{"session_id": uuid.NewString(), "business_id": metaLifecycleTestBusinessID, "page_id": metaLifecycleTestPageID}
+			case "callback":
+				body = map[string]any{"nonce": uuid.NewString(), "code": "synthetic"}
+			}
+			req := testutil.NewJSONRequest(t, body)
+			testutil.SetAuthContext(req, org.ID, user.ID)
+			testutil.SetHeader(req, "X-Organization-ID", org.ID.String())
+			testutil.SetPathParam(req, "id", uuid.NewString())
+			started := time.Now()
+			require.NoError(t, tc.handler(app, req))
+			require.Equal(t, tc.status, testutil.GetResponseStatusCode(req))
+			if tc.name == "start" {
+				var issued startMetaMessengerOnboardingResponse
+				testutil.ParseEnvelopeResponse(t, req, &issued)
+				keys = append(keys, metaMessengerStartStateKey(org.ID, user.ID, issued.Nonce))
+				require.NotEmpty(t, issued.Nonce)
+			}
+			if tc.hint != "" || tc.name == "expired_selection" {
+				var got map[string]any
+				testutil.ParseJSONResponse(t, req, &got)
+				if tc.hint != "" {
+					assert.Equal(t, tc.hint, got["error_type"])
+				} else {
+					assert.NotContains(t, got, "error_type")
+				}
+			}
+			require.NotEmpty(t, probe.sql)
+			deadline := probe.sql[0]
+			assert.False(t, deadline.Before(started.Add(metaMessengerCallbackOperationLimit)))
+			assert.False(t, deadline.After(time.Now().Add(metaMessengerCallbackOperationLimit)))
+			for _, d := range probe.sql {
+				assert.True(t, d.Equal(deadline), "workspace or account query reset its deadline")
+			}
+			if tc.phase != "status" && tc.phase != "callback" {
+				assert.True(t, probe.rate.Equal(deadline), "rate limit deadline")
+			}
+			if tc.phase == "start" {
+				assert.True(t, probe.nonce.Equal(deadline), "start state deadline")
+			}
+			if tc.phase == "select" || tc.phase == "callback" {
+				assert.True(t, probe.lookup.Equal(deadline), "one-time lookup deadline")
+			}
+		})
+	}
+}
+
+func TestMetaMessengerSelectionVerificationDeadline(t *testing.T) {
+	start := time.Now().Add(-metaMessengerCallbackOperationLimit - time.Second)
+	parent, cancelParent := context.WithTimeout(t.Context(), metaMessengerProviderOperationLimit)
+	defer cancelParent()
+	check, cancel := metaMessengerSelectionVerificationContext(parent, start)
+	defer cancel()
+	require.ErrorIs(t, check.Err(), context.DeadlineExceeded)
+	require.NoError(t, parent.Err())
+	for _, cause := range []error{check.Err(), &metaMessengerRevalidationError{Stage: metaMessengerRevalidationStageOwnedPages, cause: check.Err()}, context.Canceled, errors.New("refused")} {
+		req := testutil.NewJSONRequest(t, map[string]any{})
+		require.NoError(t, sendMetaMessengerSelectionVerificationError(req, "verification failed", cause))
+		require.Equal(t, http.StatusBadRequest, testutil.GetResponseStatusCode(req))
+		var got map[string]any
+		testutil.ParseJSONResponse(t, req, &got)
+		if errors.Is(cause, context.DeadlineExceeded) {
+			require.Equal(t, "messenger_selection_timeout", got["error_type"])
+		} else {
+			require.NotContains(t, got, "error_type")
+			require.Equal(t, "verification failed", got["message"])
+		}
+	}
+}
+
+func TestMetaMessengerSessionDeadlineHint(t *testing.T) {
+	for _, cause := range []error{context.DeadlineExceeded, context.Canceled, errors.New("unavailable")} {
+		req := testutil.NewJSONRequest(t, map[string]any{})
+		const message = "Messenger Page selection is unavailable"
+		require.NoError(t, sendMetaMessengerSessionError(req, message, cause))
+		require.Equal(t, http.StatusServiceUnavailable, testutil.GetResponseStatusCode(req))
+		var got map[string]any
+		testutil.ParseJSONResponse(t, req, &got)
+		want := map[string]any{"status": "error", "message": message, "data": nil}
+		if cause == context.DeadlineExceeded {
+			want["error_type"] = "messenger_authorization_timeout"
+		}
+		require.Equal(t, want, got)
+	}
+}
+
+func TestMetaMessengerOwnedPagesDeadlineClassification(t *testing.T) {
+	for _, phase := range []string{"request", "response body", "request canceled", "body canceled", "provider 504"} {
+		t.Run(phase, func(t *testing.T) {
+			var ownedCalls atomic.Int32
+			app := newMetaMessengerInventoryTransportApp(func(req *http.Request) (*http.Response, error) {
+				status := http.StatusOK
+				var body io.Reader = strings.NewReader(`{"data":[]}`)
+				switch req.URL.Path {
+				case "/v25.0/" + metaLifecycleTestUserID + "/assigned_pages",
+					"/v25.0/" + metaLifecycleTestUserID + "/accounts":
+				case "/v25.0/" + metaLifecycleTestBusinessID + "/owned_pages":
+					ownedCalls.Add(1)
+					switch phase {
+					case "request":
+						return nil, context.DeadlineExceeded
+					case "response body":
+						body = iotest.ErrReader(context.DeadlineExceeded)
+					case "request canceled":
+						return nil, context.Canceled
+					case "body canceled":
+						body = iotest.ErrReader(context.Canceled)
+					case "provider 504":
+						status = http.StatusGatewayTimeout
+						body = strings.NewReader(`{"error":{"type":"OAuthException","code":2}}`)
+					}
+				default:
+					return nil, errors.New("unexpected inventory endpoint")
+				}
+				return &http.Response{Request: req, StatusCode: status, Body: io.NopCloser(body)}, nil
+			})
+			businesses, pages, err := app.discoverMetaMessengerSystemUserInventory(
+				t.Context(), "synthetic", metaMessengerTokenInspection{BusinessEdgeProofRequired: true},
+				metaMessengerPlatformUser{
+					UserID: metaLifecycleTestUserID, TokenKind: metaMessengerTokenKindSystemUser,
+					ClientBusinessID: metaLifecycleTestBusinessID,
+				},
+			)
+			require.Equal(t, int32(1), ownedCalls.Load())
+			require.Nil(t, businesses)
+			require.Nil(t, pages)
+			var staged *metaMessengerRevalidationError
+			require.ErrorAs(t, err, &staged)
+			require.Equal(t, metaMessengerRevalidationStageOwnedPages, staged.Stage)
+			assert.EqualError(t, err, "Meta Messenger Page revalidation failed at owned_pages")
+			var provider *metaMessengerProviderError
+			if phase == "provider 504" {
+				require.ErrorAs(t, err, &provider)
+				assert.Equal(t, http.StatusGatewayTimeout, provider.StatusCode)
+				assert.Equal(t, 2, provider.Code)
+				assert.NotErrorIs(t, err, context.DeadlineExceeded)
+				return
+			}
+			// Preserve only the safe cause. The transport's URL must not survive.
+			var transport *url.Error
+			assert.False(t, errors.As(err, &transport))
+			assert.False(t, errors.As(err, &provider))
+			if strings.HasSuffix(phase, "canceled") {
+				assert.ErrorIs(t, err, context.Canceled)
+				assert.NotErrorIs(t, err, context.DeadlineExceeded)
+			} else {
+				assert.ErrorIs(t, err, context.DeadlineExceeded)
+				assert.NotErrorIs(t, err, context.Canceled)
+			}
+		})
+	}
+}
+
+func TestMetaMessengerOwnedPagesCursorProgress(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		cursors      []string
+		wantRequests []string
+		terminal     bool
+	}{
+		{"stalled", []string{"A", "A"}, []string{"", "A"}, false},
+		{"cycle", []string{"A", "B", "A"}, []string{"", "A", "B"}, false},
+		{"terminal cursor ignored", []string{"A", "B", "B"}, []string{"", "A", "B"}, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var requests []string
+			app := newMetaMessengerInventoryTransportApp(func(req *http.Request) (*http.Response, error) {
+				i := len(requests)
+				requests = append(requests, req.URL.Query().Get("after"))
+				// A stalled provider keeps returning the same page.
+				after := tc.cursors[min(i, len(tc.cursors)-1)]
+				next := "more"
+				if tc.terminal && i == len(tc.cursors)-1 {
+					next = ""
+				}
+				data := `[]`
+				if i == 0 {
+					data = `[{"id":"700000000000001","name":"Page"}]`
+				}
+				payload := `{"data":` + data + `,"paging":{"next":"` + next + `","cursors":{"after":"` + after + `"}}}`
+				return &http.Response{Request: req, StatusCode: http.StatusOK, Body: io.NopCloser(strings.NewReader(payload))}, nil
+			})
+			pages, err := fetchMetaMessengerGraphList[metaMessengerGraphBusinessPage](
+				app, t.Context(), metaLifecycleTestBusinessID+"/owned_pages",
+				url.Values{"fields": {"id,name"}}, "synthetic", metaMessengerGraphMaxPageAssets,
+			)
+			if tc.terminal {
+				require.NoError(t, err)
+				require.Len(t, pages, 1)
+				assert.Equal(t, metaLifecycleTestPageID, pages[0].ID)
+			} else {
+				require.Error(t, err)
+				assert.Nil(t, pages)
+			}
+			assert.Equal(t, tc.wantRequests, requests)
+		})
+	}
 }
 
 func TestMetaMessengerParallelInventoryCancelsSiblingsAndPreservesStage(t *testing.T) {

@@ -198,8 +198,9 @@ queue_reader_version = 0  # Set to 2 only after the reader-first deployment is c
 # relay_edge_secret = "different-edge-secret-at-least-32-bytes"
 
 # Facebook Login for Business managed Messenger lifecycle. This section and
-# [meta_registry] are default-off together. During the pilot, configure exactly
-# one canonical workspace UUID in allowed_organization_ids. Removing that UUID
+# [meta_registry] are default-off together. The approved post-PR382 pilot
+# retains its existing workspace and adds the isolated ReReply review workspace.
+# Use their two canonical UUIDs in allowed_organization_ids. Removing a UUID
 # is a runtime kill switch: leases stop and the scheduler quarantines the
 # managed account without calling Graph.
 [meta_messenger_onboarding]
@@ -214,7 +215,7 @@ relay_base_url = ""
 health_approval_max_age_mins = 15
 revalidation_lead_mins = 60
 scheduler_interval_seconds = 60
-allowed_organization_ids = ""  # Pilot: one canonical UUID; never a clinic name.
+allowed_organization_ids = ""  # Comma-separated canonical UUIDs for the approved pilot pair.
 allow_all_organizations = false # External release only after Live + Advanced Access evidence.
 allow_development_user_token = false # Non-production testing only; production requires BISU/SYSTEM_USER.
 

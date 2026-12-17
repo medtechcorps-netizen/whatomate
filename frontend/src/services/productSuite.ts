@@ -654,6 +654,7 @@ export type ChannelType = 'whatsapp' | 'instagram' | 'messenger' | 'threads' | '
 
 export interface ChannelAccount {
   id: string
+  organization_id: string
   channel: ChannelType
   provider: string
   name: string
@@ -676,6 +677,7 @@ export interface ChannelAccount {
 
 export interface InboxConversation {
   id: string
+  organization_id: string
   channel_account_id: string
   contact_id: string
   channel: ChannelType
@@ -1033,16 +1035,19 @@ export const copilotService = {
     api.post(`/copilot/runs/${runId}/feedback`, data),
 }
 
-export interface InboxReadScope {
+interface ChannelListScope {
   organizationId: string
-  signal: AbortSignal
   isCurrent: () => boolean
 }
 
-function inboxReadOptions(scope?: InboxReadScope) {
+export interface InboxReadScope extends ChannelListScope {
+  signal: AbortSignal
+}
+
+function inboxReadOptions(scope?: ChannelListScope & { signal?: AbortSignal }) {
   if (!scope) return
   const check = () => {
-    if (!scope.organizationId || scope.signal.aborted || !scope.isCurrent()) {
+    if (!scope.organizationId || scope.signal?.aborted || !scope.isCurrent()) {
       throw new axios.CanceledError('Inbox filter scope changed')
     }
   }
@@ -1059,13 +1064,13 @@ function inboxReadOptions(scope?: InboxReadScope) {
 }
 
 export const channelsService = {
-  accounts: () => api.get('/channel-accounts'),
+  accounts: (scope?: ChannelListScope) => api.get('/channel-accounts', inboxReadOptions(scope)),
   createAccount: (data: Record<string, unknown>) => api.post('/channel-accounts', data),
   updateAccount: (id: string, data: Record<string, unknown>) => api.put(`/channel-accounts/${id}`, data),
   testAccount: (id: string) => api.post(`/channel-accounts/${id}/test`),
   disconnectAccount: (id: string) => api.delete(`/channel-accounts/${id}`),
-  conversations: (params?: Record<string, string | number | boolean>) =>
-    api.get('/conversations', { params }),
+  conversations: (params?: Record<string, string | number | boolean>, scope?: ChannelListScope) =>
+    api.get('/conversations', { params, ...inboxReadOptions(scope) }),
   allConversations: (params?: Record<string, string | number | boolean>) =>
     fetchAllPages<InboxConversation>('conversations', (page, limit) =>
       api.get('/conversations', { params: { ...params, page, limit } }),

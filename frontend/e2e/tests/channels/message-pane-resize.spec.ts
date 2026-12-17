@@ -61,6 +61,7 @@ async function mockApi(page: Page) {
           accounts: [
             {
               id: accountId,
+              organization_id: organizationId,
               channel: "whatsapp",
               provider: "mock_fixture",
               name: "Synthetic WhatsApp",
@@ -84,6 +85,7 @@ async function mockApi(page: Page) {
           conversations: [
             {
               id: conversationId,
+              organization_id: organizationId,
               channel_account_id: accountId,
               contact_id: contactId,
               channel: "whatsapp",

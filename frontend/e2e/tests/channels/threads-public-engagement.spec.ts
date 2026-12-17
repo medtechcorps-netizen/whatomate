@@ -18,6 +18,7 @@ const platformOwner = {
 
 const threadsAccount = {
   id: '72222222-2222-4222-8222-222222222222',
+  organization_id: organization.id,
   channel: 'threads',
   provider: 'threads',
   name: 'ReAlign Kajang Threads',
@@ -44,6 +45,7 @@ const threadsAccount = {
 
 const threadsConversation = {
   id: '73333333-3333-4333-8333-333333333333',
+  organization_id: organization.id,
   channel_account_id: threadsAccount.id,
   contact_id: '74444444-4444-4444-8444-444444444444',
   channel: 'threads',

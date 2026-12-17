@@ -46,11 +46,17 @@ Keep both `[meta_registry].enabled` and
 
 1. Deploy queue reader schema 2 to every relay replica and confirm old workers
    are gone before allowing a dynamic producer.
-2. Set `server.write_timeout` to at least 120 seconds. The one-shot Messenger
-   authorization callback bounds all blocking database, Redis, and provider
-   work to 45 seconds, leaving response headroom beneath
-   [DigitalOcean's documented 60-second load-balancer idle timeout](https://docs.digitalocean.com/support/why-does-my-load-balancer-respond-with-a-504-gateway-timeout-error/).
-   Other browser provider operations remain bounded to 90 seconds.
+2. Set `server.write_timeout` to at least 120 seconds. The status, login,
+   reconnect and callback handlers each start a 45-second deadline for
+   workspace authorization and their own Redis operations. Page selection
+   uses one 45-second deadline for those checks and Graph verification.
+   This leaves room below the
+   [60-second ingress limit](https://docs.digitalocean.com/support/why-does-my-load-balancer-respond-with-a-504-gateway-timeout-error/).
+   Connection timeouts and permission cache reads still have their own limits.
+   Restart Facebook login on a confirmed timeout before saving. The selection
+   may have been consumed. A gateway timeout alone leaves the save uncertain.
+   Check connections before another attempt. The subscription retains its
+   existing 90-second operation budget, including provider verification.
 3. Configure the web encryption key, separate registry service and edge
    secrets, and an exact private registry resolve URL.
 4. Configure a dedicated managed Messenger app at both services. Prove the app
@@ -65,9 +71,13 @@ Keep both `[meta_registry].enabled` and
    `https://app.rereply.app/api/integrations/meta/messenger/deauthorize`.
    Meta's data-deletion callback is a separate compliance endpoint and must not
    be treated as deauthorization.
-7. During the pilot, set `allowed_organization_ids` to exactly one canonical
-   organization UUID and keep `allow_all_organizations=false`. Do not put a
-   clinic name, Page ID, token, or app credential in configuration or docs.
+7. Preserve the existing pilot organization. After the PR382 release clears
+   the queue, the approved configuration change adds the isolated ReReply
+   review workspace. Use exactly those two canonical organization UUIDs and
+   keep `allow_all_organizations=false`. The private rollout record identifies
+   the approved pair. Keep the one-Page activation limit across both workspaces.
+   Connecting the review Page requires separate owner consent. Keep clinic
+   names, Page IDs, tokens and app credentials out of configuration and docs.
 
 The allowlist is a runtime boundary, not only an enrollment list. Removing the
 pilot UUID immediately prevents inbound, outbound, worker, and health leases;
@@ -98,10 +108,14 @@ have Advanced Access.
    versions, and a subscription-operation fence before any Meta subscription
    mutation. A losing workspace makes zero Meta calls.
 5. After Meta confirms the exact managed app is subscribed to `messages`, the
-   account remains pending with outbound and AI disabled.
+   account remains pending. Incoming messages cannot reach Inbox and staff
+   cannot reply yet. A successful Test alone leaves the Page pending.
 6. A fresh relay/Graph health check revalidates the Page token and exact
    `subscribed_apps` state. An administrator must then explicitly approve the
-   exact credential versions before the account becomes active.
+   exact credential versions before the account becomes active. Activation
+   enables incoming messages and staff replies together. AI replies stay off.
+   If the result is unclear, check the original Page in channel settings.
+   Send a fresh inbound test message only after activation is confirmed.
 
 All managed Graph calls include `appsecret_proof`. Legacy static sends remain
 unchanged because their Page tokens can be issued by a different app.
@@ -114,11 +128,22 @@ outbound and AI before the provider call. A transport timeout or process crash
 leaves the account non-routable and fenced; elapsed time alone never clears an
 ambiguous provider mutation.
 
-The managed account UI exposes a derived, non-secret recovery flag and a
-`Reconcile Meta subscription` action. Reconciliation performs a fresh exact
-`subscribed_apps` read, repeats only the committed desired operation, and
-finalizes under the original generation fence. Browser APIs never expose raw
-account metadata, operation IDs, provider IDs, tokens, or event digests.
+If a Messenger subscription request times out, use **Check connections** to
+reload the account list. Open the original Page's settings. A listed Page
+alone does not confirm that Meta finished the subscription change. If a
+change is still in progress, wait two minutes and check again. Use
+**Reconcile Meta subscription** only if the refreshed account still needs it.
+Checking connections never resends the change or activates the Page.
+
+The server reserves one recovery attempt under a row lock. It releases the
+lock before contacting Meta. A pending attempt keeps its two-minute window.
+A recorded failure or an expired attempt allows one operator to reserve the
+same operation with a fresh deadline. Other operators receive HTTP 409 with
+`messenger_subscription_in_progress` while that attempt is active.
+Reconciliation repeats only the recorded operation and verifies the exact
+`subscribed_apps` state before finalizing. The original operation ID,
+credential versions and the new deadline must still match. Browser APIs
+never expose raw account metadata, operation IDs, tokens, or event digests.
 
 ## Revalidation and deauthorization
 
@@ -148,7 +173,7 @@ Use this order:
 1. Apply the RLS-compatible migration while managed lifecycle remains off.
 2. Deploy reader schema 2 everywhere and verify the exact new application SHA.
 3. Configure the separate managed app and callbacks, then enable the private
-   registry with the one-organization allowlist.
+   registry with the approved pilot allowlist.
 4. Onboard and activate one pilot Page only after health and explicit approval.
 
 Before the first managed binding or schema-2 dynamic job exists, the default-off
