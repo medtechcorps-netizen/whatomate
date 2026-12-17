@@ -345,6 +345,47 @@ class ImmutableGit:
         except (ValueError, UnicodeError):
             self._fail("blob")
 
+    def reviewed_staging_v0(self, sha: str) -> record_policy.SourceFacts:
+        """Read the seven reviewed blobs from one commit. Never share a result across commits."""
+        if self.profile != "default" or not _oid(sha):
+            self._fail("grammar")
+        if self.output(self.repo, ["cat-file", "-t", sha], code="unused") != b"commit\n":
+            self._fail("blob")
+        paths = record_policy.SOURCE_PATHS
+        if len(paths) != 7 or len(set(paths)) != 7 or not all(_path(path) for path in paths):
+            self._fail("grammar")
+        # This private command has no caller-controlled path, switch or expression.
+        # The generic output adapter retains its existing command grammar.
+        command = ["ls-tree", "-l", "-z", "--full-tree", sha, "--", *paths]
+        names = self._call(command, limit=8192).stdout.split(b"\0")
+        if len(names) != len(paths) + 1 or names.pop() != b"":
+            self._fail("blob")
+        selected = []
+        total = 0
+        for path, row in zip(paths, names, strict=True):
+            meta, sep, name = row.partition(b"\t")
+            match = re.fullmatch(rb"(?:100644|100755) blob ([0-9a-f]{40}) {1,12}([1-9][0-9]{0,6})", meta)
+            if not sep or not match or name != path.encode():
+                self._fail("blob")
+            oid = match[1].decode("ascii")
+            size = int(match[2])
+            if not _oid(oid) or size > record_policy.MAX_SOURCE_FILE_BYTES:
+                self._fail("blob")
+            total += size
+            if total > record_policy.MAX_SOURCE_BYTES:
+                self._fail("budget")
+            selected.append((path, oid, size))
+        blobs = []
+        for path, oid, size in selected:
+            value = self.output(self.repo, ["cat-file", "blob", oid], code="unused")
+            if len(value) != size:
+                self._fail("blob")
+            blobs.append(record_policy.SourceBlob(path, value))
+        try:
+            return record_policy.reviewed_v0_source(sha, tuple(blobs))
+        except record_policy.PolicyRefusal:
+            self._fail("v0")
+
     def reviewed_v0(self, sha: str) -> record_policy.SourceFacts:
         if not _oid(sha):
             self._fail("grammar")

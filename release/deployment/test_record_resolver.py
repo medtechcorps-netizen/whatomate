@@ -73,6 +73,14 @@ class ControlledWorld(transport_tests.World):
             data = (str(self.repo / ".git") + "\n").encode()
         elif args[:2] == ["cat-file", "-t"]:
             data = b"commit\n" if args[2] in self.commits else b"blob\n"
+        elif args[:4] == ["ls-tree", "-l", "-z", "--full-tree"]:
+            assert args[5:] == ["--", *policy.SOURCE_PATHS]
+            for path in policy.SOURCE_PATHS:
+                raw = self.files.get((args[4], path))
+                if raw is not None:
+                    oid = hashlib.sha1(b"blob " + str(len(raw)).encode() + b"\0" + raw).hexdigest()
+                    self.blobs[oid] = raw
+                    data += f"100644 blob {oid} {len(raw):7d}\t{path}\0".encode()
         elif args[:2] == ["ls-tree", "-z"]:
             raw = self.files.get((args[2], args[4]))
             if raw is not None:

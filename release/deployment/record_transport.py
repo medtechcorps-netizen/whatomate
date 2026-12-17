@@ -165,8 +165,8 @@ class OperationBudget:
             self._lock.release()
 
 
-class _StagingImageBatch:
-    """Meter only simultaneous staging image reads against the owner's one budget.
+class _StagingReadBatch:
+    """Meter a single kind of staging read against the owner's one budget.
 
     The owner holds its serial capture lock until all workers have exited.
     Reserve each in-flight output cap before launch and charge actual bytes on
@@ -189,9 +189,7 @@ class _StagingImageBatch:
     def capture(self, argv, *, env, timeout, stdout_limit, stderr_limit):
         owner = self._owner
         with self._lock:
-            if (argv[1:3] != ["attestation", "verify"] or not argv[3].startswith("oci://")
-                    or (timeout, stdout_limit, stderr_limit) != (60, 4 * MIB, 65536)):
-                owner.fail("image-scope")
+            self._admit(argv, timeout, stdout_limit, stderr_limit)
             # A reservation is an upper bound, not a charge. Near the cap,
             # drain outstanding captures before shrinking the next output.
             while (self._reserved and owner.captured_bytes + self._reserved +
@@ -224,6 +222,32 @@ class _StagingImageBatch:
                 owner.fail("command-failed")
             owner.check()
             return result
+
+
+class _StagingImageBatch(_StagingReadBatch):
+    def _admit(self, argv, timeout, stdout_limit, stderr_limit):
+        if (argv[1:3] != ["attestation", "verify"] or not argv[3].startswith("oci://")
+                or (timeout, stdout_limit, stderr_limit) != (60, 4 * MIB, 65536)):
+            self._owner.fail("image-scope")
+
+
+class _StagingTagBatch(_StagingReadBatch):
+    """One exact GET per validated inventory tag in this snapshot only."""
+    def __init__(self, owner, binary, rows):
+        super().__init__(owner)
+        if owner.profile != "staging-history" or any(
+                common.RECORD_TAG_RE.fullmatch(tag) is None for tag, _ in rows):
+            owner.fail("tag-scope")
+        self._pending = {(binary, "api", "--method", "GET",
+                          API + "/git/ref/tags/" + tag, *HEADERS) for tag, _ in rows}
+        if len(self._pending) != len(rows):
+            owner.fail("tag-scope")
+
+    def _admit(self, argv, timeout, stdout_limit, stderr_limit):
+        if (tuple(argv) not in self._pending
+                or (timeout, stdout_limit, stderr_limit) != (30, 4 * MIB, 65536)):
+            self._owner.fail("tag-scope")
+        self._pending.remove(tuple(argv))
 
 
 @dataclass(frozen=True, slots=True)
@@ -445,6 +469,48 @@ class ReleaseGh(records.Gh):
                    and _SHA.fullmatch(obj["sha"]) is not None, "tag")
         return TagIdentity(tag, obj["sha"])
 
+    def _staging_refs(self, rows):
+        self._check()
+        self._need(self.budget.profile == "staging-history" and self._image_scope is None
+                   and self._scope is None and self._verification_args is None
+                   and self._contract_request is None, "tag-scope")
+        if not rows:
+            return ()
+        count = min(4, len(rows))
+        if not self.budget._lock.acquire(blocking=False):
+            self.budget.fail("concurrent")
+        try:
+            batch = _StagingTagBatch(self.budget, self.gh_bin, rows)
+
+            def read(part):
+                try:
+                    with tempfile.TemporaryDirectory(dir=self._config) as path:
+                        worker = copy(self)
+                        worker.budget = batch
+                        worker._tag_gets = set()
+                        worker._config = Path(path)
+                        worker._config_identity = _directory(worker._config, empty=True)
+                        worker._env = dict(self._env, GH_CONFIG_DIR=path, HOME=path,
+                                           USERPROFILE=path, XDG_CACHE_HOME=path, LOCALAPPDATA=path)
+                        result = []
+                        for name, sha in part:
+                            exact = worker._exact_ref(name)
+                            worker._need(sha == exact.sha, "tag")
+                            result.append(exact)
+                        return tuple(result)
+                except Exception:
+                    batch.fail("tag")
+
+            with ThreadPoolExecutor(max_workers=count) as pool:
+                groups = list(pool.map(read, (rows[i::count] for i in range(count))))
+            self._check()
+            self._need(not batch._pending, "tag-scope")
+            return tuple(groups[i % count][i // count] for i in range(len(rows)))
+        except Exception:
+            self.budget.fail("tag")
+        finally:
+            self.budget._lock.release()
+
     def _read_snapshot(self):
         self._tag_gets = set()
         repository = self._get(API)
@@ -461,16 +527,22 @@ class ReleaseGh(records.Gh):
         self._need(len(selected) <= records.MAX_RECORDS
                    and len({row.release for row in selected}) == len(selected)
                    and len({row.asset_id for row in selected}) == len(selected), "inventory")
-        tags = []
+        tags, pending = [], []
         for row in self._pages("tags", "name"):
             name = row["name"]
             if not name.startswith("prod-") or name == common.BOOTSTRAP_TAG:
                 continue
             self._need(common.RECORD_TAG_RE.fullmatch(name) is not None, "tag")
             self._need(type(row.get("commit")) is dict, "tag")
-            exact = self._exact_ref(name)
-            self._need(row["commit"].get("sha") == exact.sha, "tag")
-            tags.append(exact)
+            if self.budget.profile == "staging-history":
+                pending.append((name, row["commit"].get("sha")))
+            else:
+                exact = self._exact_ref(name)
+                self._need(row["commit"].get("sha") == exact.sha, "tag")
+                tags.append(exact)
+        if pending:
+            self._need({name for name, _ in pending} == {row.release for row in selected}, "parity")
+            tags.extend(self._staging_refs(tuple(pending)))
         self._need({row.release for row in selected} == {row.release for row in tags}, "parity")
         snapshot = InventorySnapshot(REPOSITORY_ID, obj["sha"],
                                      tuple(sorted(selected, key=lambda x: x.release)),
