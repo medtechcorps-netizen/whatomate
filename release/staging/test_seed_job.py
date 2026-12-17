@@ -77,8 +77,62 @@ class Provider:
         return Response(url, value)
 
 
+class ReviewSourceContractTests(unittest.TestCase):
+    """Check the actual reviewed source before introducing any unbound fixture."""
+    EXPECT_CONFIGURED = True
+
+    def test_source_literal_and_mode(self):
+        getter = seed.reviewed_rejection_pin
+        self.assertIsNone(getter.__defaults__)
+        self.assertIsNone(getter.__kwdefaults__)
+        self.assertEqual(getter.__code__.co_argcount, 0)
+        self.assertEqual(getter.__code__.co_kwonlyargcount, 0)
+        self.assertFalse(getter.__code__.co_names or getter.__code__.co_freevars)
+        actual = getter()
+        self.assertIs(seed.predecessor_required(), self.EXPECT_CONFIGURED)
+        if self.EXPECT_CONFIGURED:
+            self.assertIs(type(actual), str)
+            self.assertTrue(len(actual) == 64 and set(actual) <= set("0123456789abcdef") and actual != "0"*64)
+            self.assertTrue(actual in getter.__code__.co_consts)
+        else:
+            self.assertIsNone(actual)
+        with self.assertRaises(TypeError):
+            getter("no argument may select the binding")
+
+    def test_ordinary_entry_depends_on_real_source(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            folder = Path(tmp) / "rereply-staging"
+            folder.mkdir()
+            surface = SimpleNamespace(pins={"app_id_sha256": "a"*64}, original_deployment="b"*64)
+            op = seed.Installation(folder, surface, mock.Mock())
+            path = folder / "state.json"
+            records = seed.window_records(path, op.runner, "11111111-0000-4000-8000-000000000002")
+            if self.EXPECT_CONFIGURED:
+                with self.assertRaisesRegex(seed.setup.Refused, "^reviewed-predecessor-required$"):
+                    op.for_window(path, records)
+                with self.assertRaisesRegex(seed.setup.Refused, "^reviewed-prepare-predecessor$"):
+                    op.prepare(mock.Mock())
+            else:
+                self.assertIs(op.for_window(path, records), op)
+            self.assertFalse(any(folder.iterdir()))
+
+    def test_untrusted_payload_cannot_select_source(self):
+        op = object()
+        original = seed.reviewed_rejection_pin()
+        with mock.patch.object(seed, "_protected_review_bytes", return_value=b"{}\n") as read:
+            with self.assertRaisesRegex(seed.setup.Refused, "^private-review-unavailable$"):
+                seed.private_review(op, "0"*64)
+            if self.EXPECT_CONFIGURED:
+                read.assert_called_once_with(op)
+            else:
+                read.assert_not_called()
+        self.assertTrue(seed.reviewed_rejection_pin() == original)
+
+
 class SeedTests(unittest.TestCase):
     def setUp(self):
+        # Normal first-window fixtures run in explicitly unbound mode.
+        self.enterContext(mock.patch.object(seed, "reviewed_rejection_pin", return_value=None))
         self.world = World()
         w = self.world
         self.images = dict(IMAGES, web=seed.WEB)
@@ -1971,8 +2025,63 @@ class SeedTests(unittest.TestCase):
                 self.pin.return_value = candidate
                 self.rejection_refused()
 
-    def test_rejection_successor_no_pin_by_default(self):
-        self.assertIsNone(getattr(seed, "reviewed_rejection_pin", lambda: None)())
+    def test_review_loss_never_returns_to_first_window(self):
+        self.synthetic_rejection()
+        saved = self.private.read_bytes()
+        for path in self.before:
+            path.unlink()
+        self.review_path.unlink()
+        with self.assertRaisesRegex(seed.setup.Refused, "^reviewed-predecessor-required$"):
+            self.reopen("reserve")
+        with self.assertRaisesRegex(seed.setup.Refused, "^reviewed-prepare-predecessor$"):
+            self.op.prepare(self.client(False))
+        self.assertEqual(self.private.read_bytes(), saved)
+        self.assertEqual(set(self.directory.iterdir()), {self.private})
+        self.assertEqual(self.requests, ["PUT"])
+        self.assertEqual(self.provider.sent, [])
+
+    def test_restore_review_after_install_and_after_cleanup(self):
+        self.synthetic_rejection()
+        retained = self.review_path.read_bytes()
+        second = self.reopen("reserve")
+        self.reopen("install")
+        self.reopen("close-observation")
+        marked = self.private.read_bytes()
+        self.review_path.unlink()
+        with self.assertRaisesRegex(seed.setup.Refused, "^private-review-unavailable$"):
+            self.reopen("remove")
+        self.assertFalse(second.path("remove-intent").exists())
+        self.assertEqual(self.private.read_bytes(), marked)
+        self.assertEqual(len(self.provider.sent), 1)
+        self.review_path.write_bytes(retained + b" ")
+        with self.assertRaisesRegex(seed.setup.Refused, "^private-review-unavailable$"):
+            self.reopen("remove")
+        self.assertFalse(second.path("remove-intent").exists())
+        self.assertEqual(self.private.read_bytes(), marked)
+        self.assertEqual(len(self.provider.sent), 1)
+        self.review_path.write_bytes(retained)
+        self.reopen("remove")
+        self.reopen("finish")
+        done = seed.owner_report(self.runner, self.private, self.new_id)
+        self.assertEqual(done["cleanup"], "original-spec-and-health-verified")
+        records = {p: p.read_bytes() for p in self.directory.iterdir() if p != self.review_path}
+        self.review_path.unlink()
+        with self.assertRaisesRegex(seed.setup.Refused, "^private-review-unavailable$"):
+            seed.owner_report(self.runner, self.private, self.new_id)
+        with self.assertRaisesRegex(seed.setup.Refused, "^private-review-unavailable$"):
+            self.reopen("reserve", identity=self.third_id)
+        self.review_path.write_bytes(retained)
+        self.assertEqual(seed.owner_report(self.runner, self.private, self.new_id), done)
+        with self.assertRaisesRegex(seed.setup.Refused, "^window-not-unused$"):
+            self.reopen("reserve", identity=self.third_id)
+        self.assertEqual(records, {p: p.read_bytes() for p in self.directory.iterdir() if p != self.review_path})
+        self.assertEqual(self.before, {p: p.read_bytes() for p in self.before})
+        self.assertEqual(json.loads(self.private.read_bytes()), self.original_state)
+        self.assertEqual(self.requests, ["PUT"]*3)
+        self.assertEqual(len(self.provider.sent), 2)
+
+    def test_rejection_successor_explicit_unbound_refusal(self):
+        self.assertIsNone(seed.reviewed_rejection_pin())
         self.synthetic_rejection()
         self.pin.return_value = None
         self.rejection_refused()

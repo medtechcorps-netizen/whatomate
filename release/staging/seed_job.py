@@ -80,7 +80,7 @@ def custody_prefix():
 
 def reviewed_rejection_pin():
     """Only a reviewed source change can bind a private predecessor document."""
-    return None
+    return "ac098857b63eb1c9c5ac9559498682a56640f58fc4c9abbdf1d2c3269e45fc75"
 
 
 def predecessor_required():
