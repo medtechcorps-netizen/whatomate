@@ -60,6 +60,7 @@ class OwnerWindow:
     def register(self, client, deadline):
         setup.require(type(deadline) is int and time.time() < deadline, "future-deadline-required")
         raw = reset.read_private(self.source, self.op.runner)
+        previous = self.op.previous
         if self.op.path("owner").exists():
             registration = self.registration()
             setup.require(registration["window"]["stop_collection"] == deadline and
@@ -67,6 +68,9 @@ class OwnerWindow:
                           "existing-owner-window-differs")
             if raw.get("pending_operation") == self.marker:
                 self.validate_state(raw, registration)
+                if previous:
+                    setup.require(client.allow_put is False and common.sha256_value(client.history()) ==
+                                  registration["history_sha256"], "successor-history-drift")
                 return
             setup.require(common.sha256_value(raw) == registration["state_sha256"], "owner-state-drift")
         else:
@@ -79,6 +83,17 @@ class OwnerWindow:
                             "state_sha256": common.sha256_value(raw), "pending_present": "pending_operation" in raw,
                             "prior_pending": raw.get("pending_operation")}
         setup.require(not self.op.path("cleanup").exists(), "installation-already-closed")
+        if previous:
+            setup.require(client.allow_put is False and registration["state_sha256"] == previous["state_sha256"],
+                          "successor-original-drift")
+            registration["previous_sha256"] = previous["commitment"]
+            history = client.history()
+            current = common.sha256_value(history)
+            if "history_sha256" in registration:
+                setup.require(registration["history_sha256"] == current, "successor-history-drift")
+            else:
+                registration["history_sha256"] = current
+            setup.require(previous["history_sha256"] in (None, current), "successor-history-drift")
         self.op.prepare(client)
         baseline = common.sha256_value(self.op.saved("baseline"))
         if "baseline_sha256" in registration:
@@ -86,12 +101,21 @@ class OwnerWindow:
         else:
             registration["baseline_sha256"] = baseline
         self.op.runner.health(self.op.surface.target["origin"])
-        self.op.surface.original(self.op.surface.read(client))
+        live = self.op.surface.read(client)
+        self.op.surface.original(live)
+        if previous:
+            setup.require(baseline == previous["baseline_sha256"] and live == self.op.baseline(),
+                          "successor-baseline-drift")
+            setup.require(live["deployment"] in history and client.history() == history, "successor-history-drift")
+            fresh = self.op.reopen(self.source, self.window_id)
+            setup.require(fresh.prefix == self.op.prefix and fresh.previous == previous, "successor-custody-drift")
         self.op.runner.release_idle()
         setup.require(common.sha256_value(reset.read_private(self.source, self.op.runner)) == registration["state_sha256"],
                       "owner-state-drift")
         if not self.op.path("owner").exists():
+            setup.require(time.time() < deadline, "future-deadline-required")
             self.op.publish("owner", registration)
+        setup.require(time.time() < deadline, "future-deadline-required")
         setup.save_private(self.source, {**raw, "pending_operation": self.marker})
         self.validate_state(reset.read_private(self.source, self.op.runner), registration)
 
@@ -111,6 +135,16 @@ class OwnerWindow:
         self.op.runner.release_idle()
         yield registration["window"]
 
+    def recheck_install(self, window, before, intent=None):
+        """Check every window after provider history and again at the transport boundary."""
+        initial = self.op.install_snapshot(self.source)
+        registration = self.registration()
+        setup.require(common.canonical_payload_bytes(registration["window"]) == common.canonical_payload_bytes(window),
+                      "owner-window-drift")
+        self.validate_state(reset.read_private(self.source, self.op.runner), registration)
+        self.op.check_install_slot(self.source, registration, before, intent)
+        setup.require(self.op.install_snapshot(self.source) == initial, "installation-file-drift")
+
     def finish(self):
         registration = self.registration()
         setup.require(registration["window"]["id"] == self.window_id and registration["source"] == str(self.source) and
@@ -121,6 +155,7 @@ class OwnerWindow:
         if raw.get("pending_operation") == self.marker:
             original = self.validate_state(raw, registration)
             self.op.runner.release_idle()
+            self.op.require_no_rejection()
             setup.save_private(self.source, original)
         setup.require(common.sha256_value(reset.read_private(self.source, self.op.runner)) == registration["state_sha256"],
                       "owner-final-state-drift")
@@ -130,15 +165,16 @@ class OwnerWindow:
         before = self.op.baseline()
         with self.hold(self.op.key, "remove", allow_unused_original=True) as window:
             history = self.op.no_submission_history(before, window)
-            if history is not None:
-                setup.require(client.history() == history, "unused-history-drift")
+            expected = self.op.expected_history if history is None else common.sha256_value(history)
+            if expected is not None:
+                setup.require(common.sha256_value(client.history()) == expected, "unused-history-drift")
             first = self.op.surface.read(client)
             setup.require(common.canonical_payload_bytes(first) == common.canonical_payload_bytes(before), "unused-original-drift")
             self.op.runner.health(self.op.surface.target["origin"])
             setup.require(common.canonical_payload_bytes(self.op.surface.read(client)) == common.canonical_payload_bytes(before) and
                           self.op.no_submission_history(before, window) == history, "unused-original-drift")
-            if history is not None:
-                setup.require(client.history() == history, "unused-history-drift")
+            if expected is not None:
+                setup.require(common.sha256_value(client.history()) == expected, "unused-history-drift")
             receipt = {**self.op.key, "result": "no-submission-original-and-health-verified",
                        "deployment_sha256": common.sha256_text(before["deployment"])}
             try:
@@ -149,6 +185,7 @@ class OwnerWindow:
 
     def execute(self, command, client, deadline=None):
         with self.local_phase():
+            self.op = self.op.reopen(self.source, self.window_id)
             if command == "reserve":
                 return self.register(client, deadline)
             self.registration()
