@@ -407,11 +407,7 @@ async function mountAndSelectConversation(localize = false) {
     },
   })
   await flushPromises()
-  const conversationButton = wrapper
-    .findAll('button')
-    .find((button) => button.text().includes('Customer One'))
-  expect(conversationButton).toBeDefined()
-  await conversationButton!.trigger('click')
+  await wrapper.get('[data-testid="omnichannel-conversation"][data-conversation-id="conversation-1"]').trigger('click')
   await flushPromises()
   return wrapper
 }
@@ -1495,6 +1491,275 @@ describe('ChannelsView messaging behavior', () => {
     expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
   })
 
+  describe('Messenger status after overlapping reads', () => {
+    function accountReads() {
+      const check = deferred<unknown>()
+      const inbox = deferred<unknown>()
+      const before = mocks.accounts.mock.calls.length
+      mocks.accounts.mockReturnValueOnce(check.promise).mockReturnValueOnce(inbox.promise)
+      return async (view: VueWrapper, order: string, stale: unknown, latest: unknown) => {
+        expect(mocks.accounts).toHaveBeenCalledTimes(before + 1)
+        await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+        await flushPromises()
+        expect(mocks.accounts).toHaveBeenCalledTimes(before + 2)
+        if (order === 'Inbox first') {
+          inbox.resolve(latest)
+          await flushPromises()
+          check.resolve(stale)
+        } else {
+          check.resolve(stale)
+          await flushPromises()
+          inbox.resolve(latest)
+        }
+        await flushPromises()
+        expect(mocks.accounts).toHaveBeenCalledTimes(before + 2)
+      }
+    }
+
+    afterEach(() => {
+      expect(mocks.sendChannelMessage).not.toHaveBeenCalled()
+      expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+      expect(mocks.testAccount).not.toHaveBeenCalled()
+    })
+
+    const orders = ['Inbox first', 'check first']
+    it.each(orders)('keeps a newly listed Page after a save timeout (%s)', async order => {
+      const view = await startMessengerSelection([reviewPage], 'MR-123456abcdef')
+      const finish = accountReads()
+      await loseFirstSelection(view)
+      await finish(view, order, { data: { data: { accounts: [] } } }, savedPageResponse())
+      const banner = view.get('[data-testid="messenger-save-review"]')
+      expect(banner.text()).toContain('Page 200 is listed')
+      expect(banner.text()).toContain('MR-123456abcdef')
+      expect(banner.find('[data-testid="messenger-review-settings"]').exists()).toBe(true)
+      expect(mocks.messengerBegin).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    })
+
+    it.each(orders)('keeps the new subscription warning after a reconnect timeout (%s)', async order => {
+      const { view, reconnect } = await openMessengerReconnect()
+      mocks.messengerReconnect.mockResolvedValueOnce(reconnectSelection('reconnect', [reviewPage]))
+      await reconnect()
+      const finish = accountReads()
+      await loseReconnectSelection(view)
+      const stale = pendingMessengerResult().data.data.account
+      const latest = { ...savedPageResponse().data.data.accounts[1], id: stale.id }
+      await finish(view, order, { data: { data: { accounts: [stale] } } }, { data: { data: { accounts: [latest] } } })
+      await view.get('[data-testid="messenger-review-settings"]').trigger('click')
+      const settings = view.get('[aria-labelledby="channel-settings-title"]')
+      expect(settings.find('[data-testid="messenger-reconcile-subscription"]').exists()).toBe(true)
+      expect(mocks.messengerReconnect).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerSelect).toHaveBeenCalledExactlyOnceWith('organization-1', 'reconnect', '100', '200')
+      expect(mocks.messengerReconcile).not.toHaveBeenCalled()
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    })
+
+    it.each(orders)('keeps activation unavailable after a later read shows an active Page (%s)', async order => {
+      const { view, page, activation } = await openPendingActivation()
+      const finish = accountReads()
+      mocks.messengerApprove.mockRejectedValueOnce({ response: { status: 504 } })
+      await activation().trigger('click')
+      await flushPromises()
+      const active = { ...page, status: 'active', config: { ...page.config, outbound_enabled: true } }
+      await finish(view, order, { data: { data: { accounts: [page] } } }, { data: { data: { accounts: [active] } } })
+      expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
+      expect(view.find('[data-testid="messenger-approve-activation-rail"]').exists()).toBe(false)
+      await view.get('[data-testid="messenger-review-settings"]').trigger('click')
+      expect(view.get('[aria-labelledby="channel-settings-title"]').text()).not.toContain('Approve activation')
+      expect(mocks.messengerApprove).toHaveBeenCalledExactlyOnceWith('staged-account', 'organization-1')
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+    })
+
+    it('keeps an explicit check when only the older response shows reconciliation cleared', async () => {
+      const { view, page, reconcile } = await openMessengerReconciliation()
+      const finish = accountReads()
+      mocks.messengerReconcile.mockResolvedValueOnce({
+        status: 200,
+        data: { status: 'success', data: { reconciled: true, account_id: page.id, subscription_state: 'subscribed' } },
+      })
+      await reconcile()
+      const stale = { ...page, last_error: '', meta_subscription_reconciliation_required: false }
+      await finish(view, 'Inbox first', { data: { data: { accounts: [stale] } } }, { data: { data: { accounts: [page] } } })
+      expect(view.find('[data-testid="messenger-review-refresh"]').exists()).toBe(true)
+      await view.get('[aria-label="Manage Review Page"]').trigger('click')
+      expect(view.get('[data-testid="messenger-reconcile-subscription"]').attributes('disabled')).toBeDefined()
+      expect(mocks.messengerReconcile).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    })
+
+    it('does not treat a missing account list as proof the saved Page disappeared', async () => {
+      const view = await startMessengerSelection()
+      mocks.accounts.mockResolvedValueOnce(savedPageResponse())
+      await loseFirstSelection(view)
+      mocks.accounts.mockResolvedValueOnce({ data: { data: {} } })
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('Page 200 is listed')
+      expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    })
+
+    it('accepts the account check when a later Inbox read failed', async () => {
+      const view = await startMessengerSelection()
+      const check = deferred<unknown>()
+      mocks.accounts.mockReturnValueOnce(check.promise).mockRejectedValueOnce(new Error('Offline'))
+      await loseFirstSelection(view)
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      check.resolve(savedPageResponse())
+      await flushPromises()
+      expect(view.get('[data-testid="messenger-save-review"]').text()).toContain('Page 200 is listed')
+      expect(mocks.messengerSelect).toHaveBeenCalledTimes(1)
+      expect(mocks.messengerApprove).not.toHaveBeenCalled()
+    })
+  })
+
+  describe('Messenger approval during an overlapping refresh', () => {
+    it.each(['active', 'pending', 'failed'])('holds a second click until a newer account read settles (%s)', async outcome => {
+      const { view, page, activation, rail, settings } = await openPendingActivation()
+      const check = deferred<unknown>()
+      const inbox = deferred<unknown>()
+      const reads = mocks.accounts.mock.calls.length
+      mocks.accounts.mockReturnValueOnce(check.promise).mockReturnValueOnce(inbox.promise)
+      mocks.messengerApprove.mockRejectedValueOnce({ response: { status: 504 } })
+        .mockRejectedValueOnce({ response: { status: 400 } })
+      await activation().trigger('click')
+      await flushPromises()
+      expect(mocks.accounts).toHaveBeenCalledTimes(reads + 1)
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      expect(mocks.accounts).toHaveBeenCalledTimes(reads + 2)
+      check.resolve({ data: { data: { accounts: [page] } } })
+      await flushPromises()
+      const review = view.get('[data-testid="messenger-save-review"]')
+      expect(review.text()).toContain('Page 200 is listed')
+      const disabled = [activation(), rail()].map(button => button.attributes('disabled') !== undefined)
+      // Closing the guidance must not release the approval while the Inbox read is pending.
+      await review.findAll('button').find(button => button.text().trim() === 'Close')!.trigger('click')
+      const action = await settings()
+      disabled.push(action.attributes('disabled') !== undefined)
+      const dialog = view.get('[aria-labelledby="channel-settings-title"]')
+      const test = dialog.findAll('button').find(button => button.text().trim() === 'Test connection')
+      expect(test).toBeDefined()
+      expect(test!.attributes('disabled')).toBeUndefined()
+      await action.trigger('click')
+      await flushPromises()
+      const submitted = mocks.messengerApprove.mock.calls.length
+      const active = { ...page, status: 'active', config: { ...page.config, outbound_enabled: true } }
+      inbox.resolve(outcome === 'failed' ? Promise.reject(new Error('No account list')) : {
+        data: { data: { accounts: [outcome === 'active' ? active : page] } },
+      })
+      await flushPromises()
+      expect(submitted).toBe(1)
+      expect(disabled).toEqual([true, true, true])
+      expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+      if (outcome === 'active') {
+        expect(dialog.text()).not.toContain('Approve activation')
+        expect(view.find('[data-testid="messenger-approve-activation-rail"]').exists()).toBe(false)
+      } else {
+        // A completed account check already reported pending, even if the later refresh failed.
+        expect(activation().attributes('disabled')).toBeUndefined()
+        expect(rail().attributes('disabled')).toBeUndefined()
+        expect(action.attributes('disabled')).toBeUndefined()
+        await action.trigger('click')
+        await flushPromises()
+        expect(mocks.messengerApprove).toHaveBeenCalledTimes(2)
+      }
+      expect(mocks.messengerSelect).not.toHaveBeenCalled()
+      expect(mocks.testAccount).not.toHaveBeenCalled()
+      expect(mocks.sendChannelMessage).not.toHaveBeenCalled()
+    })
+
+    it.each(['check', 'inbox'])('keeps the newest activation state across a search change (%s first)', async first => {
+      vi.useFakeTimers()
+      try {
+        const { view, page, activation, rail, conversation } = await openPendingActivation()
+        const check = deferred<unknown>()
+        const inbox = deferred<unknown>()
+        const active = { ...page, status: 'active', config: { ...page.config, outbound_enabled: true } }
+        const reads = mocks.accounts.mock.calls.length
+        mocks.accounts.mockReturnValueOnce(check.promise).mockReturnValueOnce(inbox.promise)
+          .mockResolvedValue({ data: { data: { accounts: [active] } } })
+        mocks.messengerApprove.mockRejectedValueOnce({ response: { status: 504 } })
+        await activation().trigger('click')
+        await flushPromises()
+        const stale = { ...conversation, contact: { ...conversation.contact, profile_name: 'Stale search result' } }
+        mocks.conversations.mockResolvedValueOnce({ data: { data: { conversations: [stale], total: 1 } } })
+        await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+        await flushPromises()
+        expect(mocks.accounts).toHaveBeenCalledTimes(reads + 2)
+        await view.get('input[placeholder="Search conversations"]').setValue('new')
+        const finishCheck = () => check.resolve({ data: { data: { accounts: [page] } } })
+        const finishInbox = () => inbox.resolve({ data: { data: { accounts: [active] } } })
+        if (first === 'check') {
+          finishCheck()
+          await flushPromises()
+          expect(rail().attributes('disabled')).toBeDefined()
+          finishInbox()
+        } else {
+          finishInbox()
+          await flushPromises()
+          finishCheck()
+        }
+        await flushPromises()
+        expect(view.find('[data-testid="messenger-approve-activation-rail"]').exists()).toBe(false)
+        expect(view.find('[data-testid="messenger-approve-activation"]').exists()).toBe(false)
+        expect(view.text()).not.toContain('Stale search result')
+        await vi.advanceTimersByTimeAsync(300)
+        await flushPromises()
+        expect(mocks.accounts).toHaveBeenCalledTimes(reads + 3)
+        expect(view.find('[data-testid="messenger-approve-activation-rail"]').exists()).toBe(false)
+        expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+      } finally {
+        wrapper?.unmount()
+        wrapper = null
+        vi.useRealTimers()
+      }
+    })
+
+    it('holds the original Page during a manual check and a later Inbox read', async () => {
+      const { view, page, activation, rail } = await openPendingActivation()
+      mocks.messengerApprove.mockRejectedValueOnce({ response: { status: 504 } })
+      mocks.accounts.mockRejectedValueOnce(new Error('Automatic check failed'))
+      await activation().trigger('click')
+      await flushPromises()
+      const check = deferred<unknown>()
+      const inbox = deferred<unknown>()
+      mocks.accounts.mockReturnValueOnce(check.promise).mockReturnValueOnce(inbox.promise)
+      await view.get('[data-testid="messenger-review-refresh"]').trigger('click')
+      await flushPromises()
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      expect(rail().attributes('disabled')).toBeDefined()
+      check.resolve({ data: { data: { accounts: [page] } } })
+      await flushPromises()
+      const held = rail().attributes('disabled') !== undefined
+      inbox.resolve({ data: { data: { accounts: [page] } } })
+      await flushPromises()
+      expect(held).toBe(true)
+      expect(rail().attributes('disabled')).toBeUndefined()
+      expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+    })
+
+    it('allows a checked pending Page while an older Inbox read is outstanding', async () => {
+      const { view, page, activation, rail } = await openPendingActivation()
+      const inbox = deferred<unknown>()
+      mocks.accounts.mockReturnValueOnce(inbox.promise)
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      mocks.messengerApprove.mockRejectedValueOnce({ response: { status: 504 } })
+      await activation().trigger('click')
+      await flushPromises()
+      const available = rail().attributes('disabled') === undefined
+      inbox.resolve({ data: { data: { accounts: [{ ...page, status: 'active' }] } } })
+      await flushPromises()
+      expect(available).toBe(true)
+      expect(rail().attributes('disabled')).toBeUndefined()
+      expect(mocks.messengerApprove).toHaveBeenCalledTimes(1)
+    })
+  })
+
   it('keeps a verified Messenger account visible when an earlier inbox refresh finishes late', async () => {
     const view = await startMessengerSelection()
     const old = deferred<unknown>()
@@ -1541,6 +1806,195 @@ describe('ChannelsView messaging behavior', () => {
     return view
   }
 
+  function messengerAdapter(view: VueWrapper) {
+    return view.get('[data-testid="messenger-adapter-status"]').text()
+  }
+
+  it.each(['retry', 'focus', 'refresh'])('recovers a waiting workspace after its selection is confirmed by %s', async (action) => {
+    setInbox()
+    const view = await mountAndSelectConversation(true)
+    mocks.accounts.mockClear()
+    mocks.conversations.mockClear()
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    const next = setInbox()
+    next.conversation.contact.profile_name = 'Second workspace contact'
+    await flushPromises()
+    const selector = '[data-testid="workspace-read-retry"]'
+    expect(view.text()).not.toContain('Customer One')
+    expect(view.text()).toContain('Check the selected workspace')
+    await view.get(selector).trigger('click')
+    await flushPromises()
+    expect(mocks.accounts).not.toHaveBeenCalled()
+    expect(mocks.conversations).not.toHaveBeenCalled()
+    expect(view.find(selector).exists()).toBe(true)
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+    if (action === 'focus') {
+      vi.useFakeTimers()
+      try {
+        window.dispatchEvent(new Event('focus'))
+        await vi.advanceTimersByTimeAsync(1)
+      } finally {
+        vi.useRealTimers()
+      }
+    } else {
+      await view.get(action === 'refresh' ? '[aria-label="Refresh omnichannel inbox"]' : selector).trigger('click')
+    }
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(1)
+    expect(mocks.conversations).toHaveBeenCalledTimes(1)
+    expect(view.find(selector).exists()).toBe(false)
+    expect(view.text()).toContain('Second workspace contact')
+    expect(view.text()).not.toContain('Customer One')
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+  })
+
+  it.each(['timeout', 'different workspace'])('keeps Retry when the first account read after a workspace switch fails (%s)', async failure => {
+    setInbox()
+    const view = await mountAndSelectConversation(true)
+    mocks.accounts.mockClear()
+    mocks.conversations.mockClear()
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    const next = setInbox()
+    next.conversation.contact.profile_name = 'Second workspace contact'
+    await flushPromises()
+    const retry = '[data-testid="workspace-read-retry"]'
+    expect(view.find(retry).exists()).toBe(true)
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+    const pending = deferred<unknown>()
+    mocks.accounts.mockReturnValueOnce(pending.promise)
+    await view.get(retry).trigger('click')
+    await flushPromises()
+    expect(view.find(retry).exists()).toBe(false)
+    expect(mocks.accounts).toHaveBeenCalledTimes(1)
+    if (failure === 'timeout') {
+      pending.resolve(Promise.reject({ isAxiosError: true, response: { status: 504 } }))
+    } else {
+      const prior = { ...next.selectedAccount, organization_id: 'organization-1', name: 'Previous workspace Page' }
+      pending.resolve({ data: { data: { accounts: [prior] } } })
+    }
+    await flushPromises()
+    expect(view.text()).not.toContain('Previous workspace Page')
+    expect(view.text()).not.toContain('Customer One')
+    expect(view.text()).not.toContain('Second workspace contact')
+    expect(view.find(retry).exists()).toBe(true)
+    await view.get(retry).trigger('click')
+    await flushPromises()
+    expect(view.find(retry).exists()).toBe(false)
+    expect(view.text()).toContain('Second workspace contact')
+    expect(mocks.accounts).toHaveBeenCalledTimes(2)
+    expect(mocks.conversations).toHaveBeenCalledTimes(2)
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('keeps a newly loaded account visible when the first conversation read after a workspace switch fails', async () => {
+    setInbox()
+    const view = await mountAndSelectConversation(true)
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    const next = setInbox()
+    next.selectedAccount.name = 'Second workspace account'
+    await flushPromises()
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+    mocks.conversations.mockRejectedValueOnce(new Error('Conversation list unavailable'))
+    await view.get('[data-testid="workspace-read-retry"]').trigger('click')
+    await flushPromises()
+    expect(view.find('[data-testid="workspace-read-retry"]').exists()).toBe(false)
+    expect(view.text()).toContain('Second workspace account')
+    expect(view.text()).not.toContain('Customer One')
+  })
+
+  it('coalesces repeated refreshes during a delayed workspace retry and accepts an empty account list', async () => {
+    setInbox()
+    const view = await mountAndSelectConversation(true)
+    mocks.accounts.mockClear()
+    mocks.conversations.mockClear()
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    await flushPromises()
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+    const retry = '[data-testid="workspace-read-retry"]'
+    const refresh = '[aria-label="Refresh omnichannel inbox"]'
+    const pending = deferred<unknown>()
+    mocks.accounts.mockReturnValueOnce(pending.promise)
+    mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [] } } })
+    mocks.conversations.mockResolvedValue({ data: { data: { conversations: [], total: 0 } } })
+    await view.get(retry).trigger('click')
+    await view.get(refresh).trigger('click')
+    await view.get(refresh).trigger('click')
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(1)
+    expect(mocks.conversations).toHaveBeenCalledTimes(1)
+    pending.resolve(Promise.reject({ isAxiosError: true, response: { status: 504 } }))
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(2)
+    expect(mocks.conversations).toHaveBeenCalledTimes(2)
+    expect(view.find(retry).exists()).toBe(false)
+    expect(view.text()).not.toContain('Customer One')
+    expect(view.text()).not.toContain('Selected WhatsApp')
+    const next = setInbox()
+    next.conversation.contact.profile_name = 'Current workspace contact'
+    await view.get(refresh).trigger('click')
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(3)
+    expect(mocks.conversations).toHaveBeenCalledTimes(3)
+    expect(view.text()).toContain('Current workspace contact')
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it.each(['next selection', 'other tab'])('preserves Retry if a delayed workspace read becomes stale (%s)', async (source) => {
+    setInbox()
+    const view = await mountAndSelectConversation(true)
+    const pending = deferred<unknown>()
+    mocks.accounts.mockClear()
+    mocks.conversations.mockClear()
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    const stale = setInbox()
+    stale.conversation.contact.profile_name = 'Delayed contact'
+    mocks.accounts.mockReturnValueOnce(pending.promise)
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(1)
+    expect(mocks.conversations).toHaveBeenCalledTimes(1)
+    const retry = '[data-testid="workspace-read-retry"]'
+    if (source === 'next selection') {
+      mocks.organizationStore.selectedOrgId = 'organization-3'
+    } else {
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-3')
+    }
+    await nextTick()
+    pending.resolve({ data: { data: { accounts: [stale.selectedAccount] } } })
+    await flushPromises()
+    expect(view.text()).not.toContain('Customer One')
+    expect(view.text()).not.toContain('Delayed contact')
+    expect(view.find(retry).exists()).toBe(true)
+    await view.get(retry).trigger('click')
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(1)
+    expect(mocks.conversations).toHaveBeenCalledTimes(1)
+    const ready = setInbox()
+    ready.conversation.contact.profile_name = 'Current contact'
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, mocks.organizationStore.selectedOrgId)
+    await view.get(retry).trigger('click')
+    await flushPromises()
+    expect(mocks.accounts).toHaveBeenCalledTimes(2)
+    expect(mocks.conversations).toHaveBeenCalledTimes(2)
+    expect(view.find(retry).exists()).toBe(false)
+    expect(view.text()).toContain('Current contact')
+    expect(view.text()).not.toContain('Delayed contact')
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(mocks.messengerSelect).not.toHaveBeenCalled()
+  })
+
+  it('identifies Messenger setup permission before showing a login method', async () => {
+    setInbox()
+    mocks.hasPermission.mockImplementation((resource: string) => resource !== 'channel_accounts')
+    mocks.messengerStatus.mockResolvedValue(true)
+    const view = await mountAndSelectConversation(true)
+    expect(view.text()).not.toContain('Facebook Login for Business')
+    expect(messengerAdapter(view)).toBe('Setup permission required')
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+  })
+
   async function openMessengerSetup(view: VueWrapper) {
     await view.findAll('button').find(button => button.text().trim() === 'Connect')!.trigger('click')
     await view.get('[data-testid="channel-connect-type"]').setValue('messenger')
@@ -1556,17 +2010,21 @@ describe('ChannelsView messaging behavior', () => {
     await openMessengerSetup(view)
     const panel = () => view.get('[data-testid="messenger-onboarding-unavailable"]')
     expect(panel().text()).toContain('We couldn’t check Messenger setup')
+    expect(view.text()).not.toContain('Facebook Login for Business')
+    expect(messengerAdapter(view)).toBe('Setup check failed')
     expect(panel().text()).not.toContain('administrator must enable')
     expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
     expect(mocks.messengerStatus).toHaveBeenCalledExactlyOnceWith('organization-1')
     await panel().get('[data-testid="messenger-retry-status"]').trigger('click')
     expect(panel().text()).toContain('Checking Messenger setup')
+    expect(messengerAdapter(view)).toBe('Checking Messenger setup…')
     expect(view.find('[data-testid="messenger-retry-status"]').exists()).toBe(false)
     expect(mocks.messengerStatus.mock.calls).toEqual([['organization-1'], ['organization-1']])
     retry.resolve(true)
     await flushPromises()
     expect(view.get('[data-testid="messenger-connect-facebook"]').text()).toContain('Continue with Facebook')
     expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(messengerAdapter(view)).toBe('Facebook Login for Business')
     expect(mocks.messengerSelect).not.toHaveBeenCalled()
   })
 
@@ -1587,6 +2045,31 @@ describe('ChannelsView messaging behavior', () => {
     expect(view.get('[data-testid="messenger-onboarding-unavailable"]').text()).toContain('unavailable for this workspace')
     expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
     expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(view.text()).not.toContain('Facebook Login for Business')
+    expect(view.find('[data-testid="messenger-adapter-status"]').exists()).toBe(false)
+  })
+
+  it('keeps the Messenger adapter unavailable after a full workspace switch and stale status', async () => {
+    setInbox()
+    const previous = deferred<boolean>()
+    mocks.messengerStatus.mockResolvedValueOnce(false).mockReturnValueOnce(previous.promise)
+    const view = await mountAndSelectConversation(true)
+    await openMessengerSetup(view)
+    expect(view.get('[data-testid="messenger-onboarding-unavailable"]').text()).toContain('unavailable for this workspace')
+    await view.get('[data-testid="messenger-retry-status"]').trigger('click')
+    localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+    mocks.organizationStore.selectedOrgId = 'organization-2'
+    setInbox()
+    await flushPromises()
+    expect(mocks.messengerStatus).toHaveBeenLastCalledWith('organization-2')
+    previous.resolve(true)
+    await flushPromises()
+    await openMessengerSetup(view)
+    expect(view.get('[data-testid="messenger-onboarding-unavailable"]').text()).toContain('unavailable for this workspace')
+    expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
+    expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(view.text()).not.toContain('Facebook Login for Business')
+    expect(messengerAdapter(view)).toBe('Setup unavailable')
   })
 
   it('shows an unavailable workspace when Messenger status returns 404', async () => {
@@ -1597,6 +2080,8 @@ describe('ChannelsView messaging behavior', () => {
     expect(view.get('[data-testid="messenger-onboarding-unavailable"]').text()).toContain('unavailable for this workspace')
     expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
     expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(view.text()).not.toContain('Facebook Login for Business')
+    expect(messengerAdapter(view)).toBe('Setup unavailable')
   })
 
   it('does not offer Messenger retry or login without integration write access', async () => {
@@ -1609,6 +2094,8 @@ describe('ChannelsView messaging behavior', () => {
     expect(view.find('[data-testid="messenger-retry-status"]').exists()).toBe(false)
     expect(view.find('[data-testid="messenger-connect-facebook"]').exists()).toBe(false)
     expect(mocks.messengerBegin).not.toHaveBeenCalled()
+    expect(view.text()).not.toContain('Facebook Login for Business')
+    expect(messengerAdapter(view)).toBe('Setup permission required')
   })
 
   async function openFacebook(view: VueWrapper) {
@@ -2134,7 +2621,7 @@ describe('ChannelsView messaging behavior', () => {
   )
 
   async function openPendingActivation(needsReconciliation = false) {
-    setInbox()
+    const { conversation } = setInbox()
     mocks.messengerStatus.mockResolvedValue(true)
     const page = pendingMessengerResult().data.data.account
     page.last_health_check_at = new Date().toISOString()
@@ -2148,7 +2635,7 @@ describe('ChannelsView messaging behavior', () => {
       const dialog = view.get('[aria-labelledby="channel-settings-title"]')
       return dialog.findAll('button').find(button => button.text().trim() === 'Approve activation')!
     }
-    return { view, page, activation, rail, settings }
+    return { view, page, activation, rail, settings, conversation }
   }
 
   it.each(['pending', 'active'])('checks the original Page before allowing another activation after a failed refresh (%s)', async (status) => {
@@ -2390,6 +2877,420 @@ describe('ChannelsView messaging behavior', () => {
       }
     },
   )
+
+  it('keeps the search input mounted while reading a filtered page', async () => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox()
+      const first = { data: { data: { conversations: [conversation], total: 1 } } }
+      mocks.conversations.mockResolvedValue(first)
+      const view = await mountAndSelectConversation()
+      const search = () => view.get('input[placeholder="Search conversations"]')
+      const node = search().element
+      const pending = deferred<unknown>()
+      mocks.conversations.mockReturnValueOnce(pending.promise)
+      await search().setValue('a')
+      await vi.advanceTimersByTimeAsync(300)
+      expect(view.find('input[placeholder="Search conversations"]').element).toBe(node)
+      expect(view.text()).toContain('Searching conversations')
+      expect(view.text()).not.toContain('No matching conversations')
+      await search().setValue('ab')
+      pending.resolve(first)
+      await flushPromises()
+      expect(view.text()).not.toContain('Customer One')
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(search().element).toBe(node)
+      expect(view.text()).not.toContain('Searching conversations')
+      expect(view.text()).toContain('Customer One')
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('finishes a pending search on focus after the workspace selection settles', async () => {
+    vi.useFakeTimers()
+    try {
+      setInbox()
+      const view = await mountAndSelectConversation()
+      mocks.conversations.mockClear()
+      const search = view.get('input[placeholder="Search conversations"]')
+      await search.setValue('customer')
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(mocks.conversations).not.toHaveBeenCalled()
+      expect(view.text()).toContain('Searching conversations')
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-1')
+      window.dispatchEvent(new Event('focus'))
+      await vi.advanceTimersByTimeAsync(0)
+      await flushPromises()
+      expect(mocks.conversations).toHaveBeenCalledTimes(1)
+      expect(mocks.conversations.mock.calls[0]![0]).toMatchObject({ search: 'customer', page: 1 })
+      expect(view.get('input[placeholder="Search conversations"]').element).toBe(search.element)
+      expect(view.text()).not.toContain('Searching conversations')
+      expect(view.text()).toContain('Customer One')
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('waits for the latest search when a queued filter was superseded', async () => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox()
+      const first = { data: { data: { conversations: [conversation], total: 1 } } }
+      mocks.conversations.mockResolvedValue(first)
+      const view = await mountAndSelectConversation()
+      const search = view.get('input[placeholder="Search conversations"]')
+      const pending = deferred<unknown>()
+      mocks.conversations.mockReturnValueOnce(pending.promise)
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(300)
+      mocks.conversations.mockClear()
+      await search.setValue('a')
+      await vi.advanceTimersByTimeAsync(300)
+      await search.setValue('ab')
+      await vi.advanceTimersByTimeAsync(50)
+      pending.resolve(first)
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(249)
+      expect(mocks.conversations).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(301)
+      await flushPromises()
+      expect(mocks.conversations.mock.calls.map(([params]) => [params.page, params.search]))
+        .toEqual([[1, 'ab']])
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('absorbs a sync before filter dispatch and preserves a later event', async () => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox()
+      const first = { data: { data: { conversations: [conversation], total: 1 } } }
+      mocks.conversations.mockResolvedValue(first)
+      const view = await mountAndSelectConversation()
+      mocks.conversations.mockClear()
+      await view.get('[data-testid="omnichannel-filter-unread"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(100)
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(400)
+      await flushPromises()
+      expect(mocks.conversations).toHaveBeenCalledTimes(1)
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(mocks.conversations.mock.calls.map(([params]) => [params.page, params.unread]))
+        .toEqual([[1, 'true'], [1, 'true']])
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps Load more disabled until a new filter owns the list', async () => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox()
+      mocks.conversations.mockResolvedValue({
+        data: { data: { conversations: [conversation], total: 3 } },
+      })
+      const view = await mountAndSelectConversation()
+      const more = () => view.findAll('button').find(b => b.text().includes('Load more conversations'))!
+      expect(more().attributes('disabled')).toBeUndefined()
+      mocks.conversations.mockClear()
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(100)
+      await view.get('[data-testid="omnichannel-filter-unread"]').trigger('click')
+      expect(more().attributes('disabled')).toBeDefined()
+      await vi.advanceTimersByTimeAsync(200)
+      expect(mocks.conversations).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(100)
+      await flushPromises()
+      expect(mocks.conversations.mock.calls.map(([params]) => [params.page, params.unread]))
+        .toEqual([[1, 'true']])
+      expect(more().attributes('disabled')).toBeUndefined()
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['page one', 'page two', 'same total'])('keeps unread conversations reachable when the list shifts (%s)', async scenario => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox({ unreadCount: 1 })
+      const view = await mountAndSelectConversation()
+      const rows = Array.from({ length: 103 }, (_, index) => ({
+        ...conversation,
+        id: 'conversation-' + (index + 1),
+        external_conversation_id: 'external-' + (index + 1),
+        contact_id: 'contact-' + (index + 1),
+        contact: { ...conversation.contact, id: 'contact-' + (index + 1), profile_name: 'Reader ' + (index + 1) },
+      }))
+      const page = (conversations: typeof rows, total: number) => ({ data: { data: { conversations, total } } })
+      const listed = () => view.findAll('[data-testid="omnichannel-conversation"]').map(b => b.attributes('data-conversation-id'))
+      const more = () => view.findAll('button').find(b => b.text().includes('Load more conversations'))
+      const refresh = async () => {
+        inboxActivityHandler?.({ type: 'channel_sync' })
+        await vi.advanceTimersByTimeAsync(300)
+        await flushPromises()
+      }
+      const first = page(rows.slice(0, 100), 102)
+      mocks.conversations.mockClear().mockResolvedValueOnce(first)
+      await view.get('[data-testid="omnichannel-filter-unread"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(mocks.conversations.mock.calls[0]![0]).toMatchObject({ page: 1, limit: 100, unread: 'true' })
+      if (scenario !== 'page one') {
+        mocks.conversations.mockResolvedValueOnce(page(rows.slice(100, 102), 102)).mockResolvedValueOnce(first)
+        await more()!.trigger('click')
+        await flushPromises()
+        await refresh()
+        // An unchanged first page must not collapse an expanded list.
+        expect(listed()).toEqual(rows.slice(0, 102).map(row => row.id))
+        expect(more()).toBeUndefined()
+      }
+
+      // Another tab reads a row. It may have been on page two, and a new
+      // arrival can hide the removal from a comparison of totals alone.
+      const read = scenario === 'page two' ? rows[100]! : rows[0]!
+      const current = rows.slice(0, 102).filter(row => row !== read)
+      if (scenario === 'same total') current.unshift(rows[102]!)
+      await view.get('[data-conversation-id="' + read.id + '"]').trigger('click')
+      await flushPromises()
+      const draft = () => view.get<HTMLTextAreaElement>('[data-testid="omnichannel-reply-composer"]')
+      await draft().setValue('Draft for the open conversation')
+      mocks.conversations.mockClear()
+        .mockResolvedValueOnce(page(current.slice(0, 100), current.length))
+        .mockResolvedValueOnce(page([{ ...read, unread_count: 0 }], 1))
+        .mockResolvedValueOnce(page(current.slice(100), current.length))
+      await refresh()
+      expect(listed()).toEqual(current.slice(0, 100).map(row => row.id))
+      expect(mocks.conversations.mock.calls[1]![0]).toEqual({ page: 1, limit: 1, conversation_id: read.id })
+      expect(more()).toBeDefined()
+      expect(draft().element.value).toBe('Draft for the open conversation')
+      await more()!.trigger('click')
+      await flushPromises()
+      expect(mocks.conversations.mock.calls[2]![0]).toMatchObject({ page: 2, limit: 100, unread: 'true' })
+      expect(listed()).toEqual(current.map(row => row.id))
+      expect(more()).toBeUndefined()
+      expect(view.get('[data-testid="omnichannel-message-list"]').attributes('data-conversation-id')).toBe(read.id)
+      expect(draft().element.value).toBe('Draft for the open conversation')
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it.each(['direct', 'queued', 'list error', 'incomplete list', 'account error'])(
+    'refreshes a replaced second unread page on request (%s)',
+    async scenario => {
+      vi.useFakeTimers()
+      try {
+        const { conversation } = setInbox({ unreadCount: 1 })
+        const view = await mountAndSelectConversation()
+        const rows = Array.from({ length: 103 }, (_, index) => ({
+          ...conversation,
+          id: 'conversation-' + (index + 1),
+          external_conversation_id: 'external-' + (index + 1),
+          contact_id: 'contact-' + (index + 1),
+          contact: { ...conversation.contact, id: 'contact-' + (index + 1), profile_name: 'Reader ' + (index + 1) },
+        }))
+        const page = (conversations: typeof rows) => ({ data: { data: { conversations, total: 102 } } })
+        const first = page(rows.slice(0, 100))
+        const listed = () => view.findAll('[data-testid="omnichannel-conversation"]').map(b => b.attributes('data-conversation-id'))
+        const more = () => view.findAll('button').find(b => b.text().includes('Load more conversations'))
+        const refresh = () => view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+        const poll = async () => {
+          inboxActivityHandler?.({ type: 'channel_sync' })
+          await vi.advanceTimersByTimeAsync(300)
+          await flushPromises()
+        }
+        mocks.conversations.mockResolvedValueOnce(first).mockResolvedValueOnce(page(rows.slice(100, 102)))
+        await view.get('[data-testid="omnichannel-filter-unread"]').trigger('click')
+        await vi.advanceTimersByTimeAsync(300)
+        await flushPromises()
+        await more()!.trigger('click')
+        await flushPromises()
+        await view.get('[data-conversation-id="conversation-101"]').trigger('click')
+        await flushPromises()
+        const draft = () => view.get<HTMLTextAreaElement>('[data-testid="omnichannel-reply-composer"]')
+        await draft().setValue('Still replying to 101')
+        const selected = { data: { data: { conversations: [{ ...rows[100]!, unread_count: 0 }], total: 1 } } }
+        const original = rows.slice(0, 102).map(row => row.id)
+        expect(listed()).toEqual(original)
+        expect(more()).toBeUndefined()
+        // 101 was read, 103 now matches. The first 100 IDs and total have not changed.
+        mocks.conversations.mockClear()
+        mocks.toastError.mockClear()
+        if (scenario === 'queued') {
+          const pending = deferred<unknown>()
+          mocks.conversations.mockReturnValueOnce(pending.promise).mockResolvedValueOnce(selected)
+            .mockResolvedValueOnce(first).mockResolvedValueOnce(selected)
+          await poll()
+          await refresh()
+          await refresh()
+          await poll()
+          expect(mocks.conversations).toHaveBeenCalledTimes(1)
+          pending.resolve(first)
+        } else {
+          if (scenario !== 'direct') {
+            if (scenario === 'list error') {
+              mocks.conversations.mockRejectedValueOnce(new Error('List unavailable'))
+            } else if (scenario === 'incomplete list') {
+              mocks.conversations.mockResolvedValueOnce({ data: { data: { total: 102 } } })
+            } else {
+              mocks.accounts.mockRejectedValueOnce(new Error('Accounts unavailable'))
+              mocks.conversations.mockResolvedValueOnce(first)
+            }
+            await refresh()
+            await flushPromises()
+            expect(listed()).toEqual(original)
+            expect(draft().element.value).toBe('Still replying to 101')
+            expect(mocks.toastError).toHaveBeenCalledTimes(1)
+            mocks.conversations.mockClear()
+          }
+          // A background sync must not collapse the expansion, even after a failed refresh.
+          mocks.conversations.mockResolvedValueOnce(first).mockResolvedValueOnce(selected)
+          await poll()
+          expect(listed()).toEqual(original)
+          mocks.conversations.mockResolvedValueOnce(first).mockResolvedValueOnce(selected)
+          await refresh()
+        }
+        await flushPromises()
+        expect(mocks.conversations.mock.calls.map(([params]) => params.conversation_id ?? params.page))
+          .toEqual([1, 'conversation-101', 1, 'conversation-101'])
+        expect(listed()).toEqual(original.slice(0, 100))
+        expect(more()).toBeDefined()
+        expect(draft().element.value).toBe('Still replying to 101')
+        mocks.conversations.mockResolvedValueOnce(page(rows.slice(101)))
+        await more()!.trigger('click')
+        await flushPromises()
+        expect(mocks.conversations.mock.calls[4]![0]).toMatchObject({ page: 2, limit: 100, unread: 'true' })
+        expect(listed()).toEqual([...original.slice(0, 100), 'conversation-102', 'conversation-103'])
+        expect(more()).toBeUndefined()
+        expect(view.get('[data-testid="omnichannel-message-list"]').attributes('data-conversation-id')).toBe('conversation-101')
+        expect(draft().element.value).toBe('Still replying to 101')
+      } finally {
+        wrapper?.unmount()
+        wrapper = null
+        vi.useRealTimers()
+      }
+    },
+  )
+
+  it('honours Load more during a busy refresh and keeps a single trailing sync', async () => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox()
+      const first = { data: { data: { conversations: [conversation], total: 2 } } }
+      const second = {
+        ...conversation, id: 'second',
+        contact: { ...conversation.contact, profile_name: 'Second page' },
+      }
+      const pending = deferred<unknown>()
+      mocks.conversations.mockResolvedValue(first)
+      const view = await mountAndSelectConversation()
+      mocks.conversations.mockClear()
+      mocks.messages.mockClear()
+      mocks.conversations
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce({ data: { data: { conversations: [second], total: 2 } } })
+
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(300)
+      const more = view.findAll('button').find(b => b.text().includes('Load more conversations'))!
+      await more.trigger('click')
+      expect(more.attributes('disabled')).toBeDefined()
+      await more.trigger('click')
+      for (let i = 0; i < 6; i++) {
+        inboxActivityHandler?.({ type: 'channel_sync' })
+        await vi.advanceTimersByTimeAsync(100)
+      }
+      expect(mocks.conversations).toHaveBeenCalledTimes(1)
+      pending.resolve(first)
+      await flushPromises()
+      expect(mocks.conversations.mock.calls.map(([params]) => params.page)).toEqual([1, 2, 1])
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      expect(view.text()).toContain('Second page')
+      expect(view.findAll('[data-testid="omnichannel-conversation"]')).toHaveLength(2)
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('starts the unread filter at page one when a sync is still pending', async () => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox()
+      const first = { data: { data: { conversations: [conversation], total: 3 } } }
+      const other = (id: string) => ({
+        data: { data: { conversations: [{
+          ...conversation, id, unread_count: 1,
+          contact: { ...conversation.contact, profile_name: id },
+        }], total: 3 } },
+      })
+      const pending = deferred<unknown>()
+      mocks.conversations.mockResolvedValue(first)
+      const view = await mountAndSelectConversation()
+      const more = () => view.findAll('button').find(b => b.text().includes('Load more conversations'))!
+      mocks.conversations
+        .mockResolvedValueOnce(other('Old page'))
+        .mockReturnValueOnce(pending.promise)
+        .mockResolvedValueOnce(other('First unread'))
+        .mockResolvedValueOnce(other('Next unread'))
+      await more().trigger('click')
+      await flushPromises()
+      expect(view.text()).toContain('Old page')
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(300)
+      await more().trigger('click')
+      await view.get('[data-testid="omnichannel-filter-unread"]').trigger('click')
+      await vi.advanceTimersByTimeAsync(300)
+      pending.resolve(first)
+      await flushPromises()
+      expect(view.text()).toContain('First unread')
+      expect(view.text()).not.toContain('Old page')
+      expect(view.text()).not.toContain('Customer One')
+      await more().trigger('click')
+      await flushPromises()
+      expect(view.text()).toContain('Next unread')
+      expect(mocks.conversations.mock.calls.map(([params]) => [params.page, params.unread]))
+        .toEqual([[1, undefined], [2, undefined], [1, undefined], [1, 'true'], [2, 'true']])
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not reload the open transcript just to fetch another list page', async () => {
+    const { conversation } = setInbox()
+    mocks.conversations.mockResolvedValue({ data: { data: { conversations: [conversation], total: 2 } } })
+    const view = await mountAndSelectConversation()
+    mocks.messages.mockClear()
+    mocks.conversations.mockResolvedValueOnce({
+      data: { data: { conversations: [{ ...conversation, id: 'next-conversation' }], total: 2 } },
+    })
+    await view.findAll('button').find(b => b.text().includes('Load more conversations'))!.trigger('click')
+    await flushPromises()
+    expect(view.findAll('[data-testid="omnichannel-conversation"]')).toHaveLength(2)
+    expect(mocks.messages).not.toHaveBeenCalled()
+  })
 
   it('requests the per-user unread view only while its chip is on', async () => {
     setInbox()
@@ -2863,6 +3764,1264 @@ describe('ChannelsView messaging behavior', () => {
     })
   })
 
+  describe('Inbox draft ownership', () => {
+    const input = (view: VueWrapper) => view.get<HTMLTextAreaElement>('[data-testid="omnichannel-reply-composer"]')
+    const send = (view: VueWrapper) => view.get('[data-testid="omnichannel-send-reply"]')
+    const sent = (body: string) => ({ data: { data: {
+      id: 'original-reply', direction: 'outgoing', message_type: 'text', content: { body },
+      status: 'sent', created_at: new Date().toISOString(),
+    } } })
+
+    async function twoCustomers(localize = false) {
+      const { conversation } = setInbox()
+      const other = {
+        ...conversation, id: 'conversation-2', external_conversation_id: 'external-2', contact_id: 'contact-2',
+        contact: { ...conversation.contact, id: 'contact-2', profile_name: 'Customer Two' },
+      }
+      mocks.conversations.mockResolvedValue({ data: { data: { conversations: [conversation, other], total: 2 } } })
+      const view = await mountAndSelectConversation(localize)
+      const open = async (customer: string) => {
+        const button = view.findAll('button').find(item => item.text().includes(customer))
+        expect(button).toBeDefined()
+        await button!.trigger('click')
+        await flushPromises()
+      }
+      return { view, open }
+    }
+
+    const review = (view: VueWrapper) => view.find('[data-testid="inbox-reply-review"]')
+    const back = async (view: VueWrapper) => {
+      await view.get('[aria-label="Back to conversations"]').trigger('click')
+      await flushPromises()
+    }
+    const pageOf = (conversations: unknown[], total = conversations.length) =>
+      ({ data: { data: { conversations, total } } })
+
+    const shortcut = (view: VueWrapper) => view.find('[data-testid="omnichannel-reply-shortcut"]')
+    async function localizedChannel(
+      channel: 'threads' | 'messenger' | 'tiktok',
+      options: { target?: boolean; enabled?: boolean; text?: boolean } = {},
+    ) {
+      const { conversation, selectedAccount } = setInbox()
+      const account = {
+        ...selectedAccount, channel, provider: channel === 'threads' ? 'threads' : 'relay',
+        config: {
+          outbound_enabled: options.enabled ?? true, engagement_mode: 'public_replies_mentions',
+          direct_messages_supported: false,
+        },
+        capabilities: {
+          text: options.text ?? true, replies: true, public_replies: true, reply_target_required: true,
+          mentions: true, business_initiation: false, direct_messages: false,
+        },
+      }
+      mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+      mocks.conversations.mockResolvedValue(pageOf([{
+        ...conversation, channel, metadata: { engagement_type: options.target === false ? 'direct_message' : 'mention' },
+      }]))
+      return mountAndSelectConversation(true)
+    }
+
+    it.each([
+      'active', 'chat permission', 'conversation permission', 'provider', 'routing', 'inactive', 'capability', 'closed',
+    ])('localizes WhatsApp help and the contact link for %s', async variant => {
+      const saved = i18n.global.locale.value
+      const { selectedAccount } = setInbox({
+        selectedProvider: variant === 'provider' ? 'relay' : 'meta_legacy',
+        legacyReplyEndpoint: variant !== 'capability',
+        serviceWindowEndsAt: variant === 'closed' ? '2000-01-01T00:00:00.000Z' : undefined,
+        includeOtherLegacyAccount: true,
+      })
+      const missing = variant === 'chat permission' ? 'chat' : 'conversations'
+      if (variant.endsWith('permission')) {
+        mocks.hasPermission.mockImplementation((resource: string, action: string) =>
+          resource !== missing || action !== 'write',
+        )
+      }
+      if (variant === 'routing') selectedAccount.config.reply_route = 'unsupported'
+      if (variant === 'inactive') selectedAccount.status = 'inactive'
+      const key = variant.endsWith('permission') ? 'permission' : variant
+      const view = await mountAndSelectConversation(true)
+      const writable = variant === 'active'
+      try {
+        if (writable) await input(view).setValue('Synthetic draft')
+        for (const language of ['es', 'ar', 'ta', 'hi', 'en'] as const) {
+          i18n.global.locale.value = language
+          await nextTick()
+          const banner = view.get('[data-testid="whatsapp-direct-reply-notice"]')
+          const text = i18n.global.t('chat.composer.whatsappHelp.' + key)
+          const label = i18n.global.t('chat.composer.whatsappHelp.open')
+          expect(banner.get('p').text()).toBe(text)
+          expect(banner.get('p').attributes('dir')).toBe('auto')
+          expect(banner.findAll('a')).toHaveLength(1)
+          expect(banner.get('a').attributes('to')).toBe('/chat/contact-1')
+          expect(banner.get('a').text()).toBe(label)
+          expect(banner.find('button').exists()).toBe(false)
+          if (language === 'es') expect(label).toBe('Abrir WhatsApp')
+          expect(view.find('[data-testid="omnichannel-reply-composer"]').exists()).toBe(writable)
+          expect(view.find('[data-testid="omnichannel-send-reply"]').exists()).toBe(writable)
+          if (writable) expect(input(view).element.value).toBe('Synthetic draft')
+          expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+          expect(mocks.sendChannelMessage).not.toHaveBeenCalled()
+        }
+      } finally {
+        i18n.global.locale.value = saved
+      }
+    })
+
+    it('translates search and the WhatsApp shortcut while preserving the draft', async () => {
+      setInbox()
+      const saved = i18n.global.locale.value
+      const view = await mountAndSelectConversation(true)
+      try {
+        await input(view).setValue('Synthetic draft')
+        for (const language of ['es', 'ar', 'ta', 'hi', 'en'] as const) {
+          i18n.global.locale.value = language
+          await nextTick()
+          const search = view.find('[data-testid="omnichannel-conversation-search"]')
+          expect(search.exists()).toBe(true)
+          expect(search.attributes('placeholder')).toBe(i18n.global.t('chat.composer.inbox.search'))
+          expect(search.attributes('aria-label')).toBe(search.attributes('placeholder'))
+          expect(input(view).attributes('placeholder')).toBe(i18n.global.t('chat.composer.inbox.whatsapp'))
+          expect(input(view).attributes('aria-label')).toBe(input(view).attributes('placeholder'))
+          expect(input(view).attributes('aria-describedby')).toBe(shortcut(view).attributes('id'))
+          expect(shortcut(view).text()).toBe(i18n.global.t('chat.composer.inbox.shortcut'))
+          expect(send(view).attributes('aria-label')).toBe(i18n.global.t('chat.composer.inbox.sendWhatsApp'))
+          expect(send(view).attributes('aria-keyshortcuts')).toBe('Control+Enter')
+          expect(input(view).element.value).toBe('Synthetic draft')
+          expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+        }
+        expect(view.get('[data-testid="omnichannel-conversation-search"]').attributes('placeholder')).toBe('Search conversations')
+        await input(view).trigger('keydown', { key: 'Enter', ctrlKey: true })
+        await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1))
+        await flushPromises()
+        expect(mocks.sendLegacyWhatsAppReply.mock.calls[0]?.[1]?.content).toEqual({ body: 'Synthetic draft' })
+        expect(input(view).element.value).toBe('')
+        expect(send(view).attributes('disabled')).toBeDefined()
+        expect(mocks.sendChannelMessage).not.toHaveBeenCalled()
+      } finally {
+        i18n.global.locale.value = saved
+      }
+    })
+
+    it('uses existing localized controls for a writable Messenger conversation', async () => {
+      const saved = i18n.global.locale.value
+      const view = await localizedChannel('messenger')
+      try {
+        i18n.global.locale.value = 'hi'
+        await nextTick()
+        expect(input(view).attributes('placeholder')).toBe(i18n.global.t('chat.typeMessage'))
+        expect(input(view).attributes('aria-label')).toBe(i18n.global.t('chat.typeMessage'))
+        expect(input(view).element.disabled).toBe(false)
+        expect(send(view).attributes('aria-label')).toBe(i18n.global.t('chat.send'))
+        expect(send(view).attributes('aria-keyshortcuts')).toBe('Control+Enter')
+        expect(shortcut(view).text()).toBe('भेजने के लिए Ctrl+Enter दबाएँ')
+        expect(mocks.sendChannelMessage).not.toHaveBeenCalled()
+      } finally {
+        i18n.global.locale.value = saved
+      }
+    })
+
+    it('identifies the public Threads destination after changing language', async () => {
+      const saved = i18n.global.locale.value
+      const view = await localizedChannel('threads')
+      try {
+        i18n.global.locale.value = 'en'
+        await nextTick()
+        expect(input(view).attributes('placeholder')).toBe('Write a public Threads reply...')
+        expect(send(view).attributes('aria-label')).toBe('Send public Threads reply')
+        await input(view).setValue('Public draft')
+        i18n.global.locale.value = 'es'
+        await nextTick()
+        expect(input(view).attributes('placeholder')).toBe('Escribe una respuesta pública en Threads...')
+        expect(send(view).attributes('aria-label')).toBe('Enviar respuesta pública en Threads')
+        expect(send(view).attributes('disabled')).toBeUndefined()
+        expect(shortcut(view).text()).toBe('Ctrl+Enter para enviar')
+        expect(input(view).element.value).toBe('Public draft')
+        expect(mocks.sendChannelMessage).not.toHaveBeenCalled()
+      } finally {
+        i18n.global.locale.value = saved
+      }
+    })
+
+    it.each(['Threads target', 'Threads account', 'TikTok', 'Messenger approval', 'unsupported text'])(
+      'keeps the %s reply control disabled without a shortcut', async variant => {
+        const saved = i18n.global.locale.value
+        const threads = variant.startsWith('Threads')
+        const view = await localizedChannel(threads ? 'threads' : variant === 'TikTok' ? 'tiktok' : 'messenger', {
+          target: variant !== 'Threads target', enabled: !['Threads account', 'Messenger approval'].includes(variant),
+          text: variant !== 'unsupported text',
+        })
+        try {
+          i18n.global.locale.value = 'es'
+          await nextTick()
+          const prompts: Record<string, string> = {
+            'Threads target': 'Selecciona una respuesta o mención pública de Threads',
+            'Threads account': 'Las respuestas públicas en Threads no están disponibles en esta conexión',
+            'TikTok': 'Para responder en TikTok se necesita aprobación',
+            'Messenger approval': 'El envío de mensajes requiere aprobación explícita',
+            'unsupported text': 'Esta conexión no admite respuestas de texto',
+          }
+          expect(input(view).element.disabled).toBe(true)
+          expect(input(view).attributes('placeholder')).toBe(prompts[variant])
+          expect(input(view).attributes('aria-label')).toBe(prompts[variant])
+          expect(input(view).attributes('aria-describedby')).toBeUndefined()
+          expect(send(view).attributes('aria-label')).toBe(
+            threads ? 'No se puede responder en Threads' : variant === 'TikTok' ? 'No se puede responder en TikTok' : 'Enviar',
+          )
+          expect(send(view).attributes('disabled')).toBeDefined()
+          expect(send(view).attributes('aria-keyshortcuts')).toBeUndefined()
+          expect(shortcut(view).exists()).toBe(false)
+          expect(mocks.sendChannelMessage).not.toHaveBeenCalled()
+          expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+        } finally {
+          i18n.global.locale.value = saved
+        }
+      },
+    )
+
+    it('updates the reply review language while preserving the original, next draft and retry record', async () => {
+      setInbox()
+      const saved = i18n.global.locale.value
+      const view = await mountAndSelectConversation(true)
+      try {
+        i18n.global.locale.value = 'es'
+        mocks.sendLegacyWhatsAppReply.mockRejectedValueOnce(new Error('Synthetic timeout'))
+        const original = 'Original 01 {untouched}'
+        await input(view).setValue(original)
+        await send(view).trigger('click')
+        await vi.waitFor(() => expect(review(view).exists()).toBe(true))
+        await input(view).setValue('Draft 02')
+        const attempts = storedLegacyReplyAttempts()
+        expect(attempts).toHaveLength(1)
+        expect(mocks.toastError).toHaveBeenCalledWith('Entrega sin confirmar', 'Synthetic timeout')
+        for (const [language, action] of [
+          ['ar', 'تمت المراجعة'], ['es', 'Revisada'], ['hi', 'जाँच लिया'],
+          ['ta', 'சரிபார்த்தேன்'], ['en', 'Reviewed'],
+        ] as const) {
+          i18n.global.locale.value = language
+          await nextTick()
+          for (const key of ['label', 'notSent', 'checkFirst', 'unconfirmed', 'reviewed', 'failedTitle', 'uncertainTitle']) {
+            expect(i18n.global.te('chat.composer.replyReview.' + key, language)).toBe(true)
+          }
+          expect(review(view).attributes('aria-label')).toBe(i18n.global.t('chat.composer.replyReview.label'))
+          expect(review(view).text()).toContain(i18n.global.t('chat.composer.replyReview.unconfirmed'))
+          expect(review(view).get('button').text()).toBe(action)
+          expect(review(view).text()).toContain(original)
+          expect(input(view).element.value).toBe('Draft 02')
+          expect(storedLegacyReplyAttempts()).toEqual(attempts)
+        }
+        expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1)
+      } finally {
+        i18n.global.locale.value = saved
+      }
+    })
+
+    it('distinguishes a reply that never left the browser in Arabic', async () => {
+      setInbox()
+      const saved = i18n.global.locale.value
+      const view = await mountAndSelectConversation(true)
+      try {
+        i18n.global.locale.value = 'ar'
+        await input(view).setValue('Local draft')
+        vi.mocked(crypto.randomUUID).mockImplementationOnce(() => { throw new Error('Synthetic interruption') })
+        await send(view).trigger('click')
+        await vi.waitFor(() => expect(review(view).exists()).toBe(true))
+        expect(review(view).text()).toContain('لم يتم إرسال الرد.')
+        expect(review(view).attributes('dir')).toBe('auto')
+        expect(mocks.toastError).toHaveBeenCalledWith('لم يتم إرسال الرسالة', 'Synthetic interruption')
+        expect(review(view).get('button').text()).toBe('تمت المراجعة')
+        expect(input(view).element.value).toBe('Local draft')
+        expect(storedLegacyReplyAttempts()).toHaveLength(0)
+        expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+      } finally {
+        i18n.global.locale.value = saved
+      }
+    })
+
+    it('associates each localized review control with its own status and original reply', async () => {
+      setInbox()
+      const saved = i18n.global.locale.value
+      const view = await mountAndSelectConversation(true)
+      try {
+        i18n.global.locale.value = 'hi'
+        vi.mocked(crypto.randomUUID)
+          .mockReturnValueOnce('00000000-0000-4000-8000-000000000031')
+          .mockReturnValueOnce('00000000-0000-4000-8000-000000000032')
+        for (const body of ['First original', 'Second original']) {
+          mocks.sendLegacyWhatsAppReply.mockRejectedValueOnce(new Error('Synthetic timeout'))
+          await input(view).setValue(body)
+          await send(view).trigger('click')
+          await vi.waitFor(() => expect(review(view).text()).toContain(body))
+        }
+        const panel = review(view)
+        const actions = panel.findAll('button')
+        expect(actions).toHaveLength(2)
+        expect(panel.text()).toContain('पहले यह चैट जाँचें।')
+        function description(index: number) {
+          const button = panel.findAll('button')[index]!
+          const ids = button.attributes('aria-describedby')?.split(' ') ?? []
+          expect(ids).toHaveLength(2)
+          return ids.map(id => {
+            const rows = panel.findAll('#' + id)
+            expect(rows).toHaveLength(1)
+            return rows[0]!.text()
+          })
+        }
+        expect(description(0)).toEqual([i18n.global.t('chat.composer.replyReview.checkFirst'), 'First original'])
+        expect(description(1)).toEqual([i18n.global.t('chat.composer.replyReview.unconfirmed'), 'Second original'])
+        await input(view).setValue('Next edit')
+        await actions[0]!.trigger('click')
+        expect(panel.findAll('button')).toHaveLength(1)
+        expect(description(0)).toEqual([i18n.global.t('chat.composer.replyReview.unconfirmed'), 'Second original'])
+        expect(input(view).element.value).toBe('Next edit')
+        expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(2)
+      } finally {
+        i18n.global.locale.value = saved
+      }
+    })
+
+    it('preserves both unsent replies through Back and reopens the correct customer', async () => {
+      const { view, open } = await twoCustomers()
+      await input(view).setValue('First draft')
+      await open('Customer Two')
+      await input(view).setValue('Second draft')
+      await back(view)
+      await open('Customer One')
+      expect(input(view).element.value).toBe('First draft')
+      await open('Customer Two')
+      expect(input(view).element.value).toBe('Second draft')
+      expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+    })
+
+    it('preserves drafts through a search that hides both conversations', async () => {
+      const { view, open } = await twoCustomers()
+      await input(view).setValue('Keep this draft')
+      await open('Customer Two')
+      await input(view).setValue('Keep this other draft')
+      mocks.conversations.mockResolvedValueOnce(pageOf([]))
+      const search = view.get('[placeholder="Search conversations"]')
+      await search.setValue('No matching rows')
+      await vi.waitFor(() => expect(mocks.conversations).toHaveBeenCalledTimes(2))
+      await flushPromises()
+      expect(view.findAll('[data-testid="omnichannel-conversation"]')).toHaveLength(0)
+      expect(mocks.conversations.mock.calls[1]?.[0]).toMatchObject({ search: 'No matching rows' })
+      // A non-silent load remounts the list and its input.
+      const nextSearch = view.get<HTMLInputElement>('[placeholder="Search conversations"]')
+      expect(nextSearch.element.value).toBe('No matching rows')
+      await nextSearch.setValue('')
+      await vi.waitFor(() => expect(mocks.conversations).toHaveBeenCalledTimes(3))
+      expect(mocks.conversations.mock.calls[2]?.[0]).not.toHaveProperty('search')
+      await flushPromises()
+      await open('Customer Two')
+      expect(input(view).element.value).toBe('Keep this other draft')
+      await open('Customer One')
+      expect(input(view).element.value).toBe('Keep this draft')
+      expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+    })
+
+    it('keeps parked text off the first page but forgets a confirmed removal', async () => {
+      const { conversation } = setInbox()
+      const other = {
+        ...conversation, id: 'conversation-2', contact_id: 'contact-2', external_conversation_id: 'external-2',
+        contact: { ...conversation.contact, id: 'contact-2', profile_name: 'Customer Two' },
+      }
+      const view = await mountAndSelectConversation()
+      const refresh = async (rows: unknown[], total: number) => {
+        const count = mocks.conversations.mock.calls.length
+        mocks.conversations.mockResolvedValueOnce(pageOf(rows, total))
+        window.dispatchEvent(new Event('focus'))
+        await vi.waitFor(() => expect(mocks.conversations.mock.calls.length).toBe(count + 1))
+        await flushPromises()
+      }
+      const open = async () => {
+        await view.get('[data-conversation-id="conversation-1"]').trigger('click')
+        await flushPromises()
+      }
+      await input(view).setValue('Page two draft')
+      await back(view)
+      await refresh([other], 2)
+      await refresh([conversation, other], 2)
+      await open()
+      expect(input(view).element.value).toBe('Page two draft')
+      await back(view)
+      await refresh([other], 1)
+      await refresh([conversation, other], 2)
+      await open()
+      expect(input(view).element.value).toBe('')
+      expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+    })
+
+    it('retires a stale row and its unsent text after an exact conversation lookup returns empty', async () => {
+      const { conversation } = setInbox()
+      const other = {
+        ...conversation, id: 'conversation-2', contact_id: 'contact-2', external_conversation_id: 'external-2',
+        contact: { ...conversation.contact, id: 'contact-2', profile_name: 'Customer Two' },
+      }
+      const view = await mountAndSelectConversation()
+      await input(view).setValue('Do not resurface')
+      mocks.conversations.mockResolvedValueOnce(pageOf([other], 2)).mockResolvedValueOnce(pageOf([]))
+      window.dispatchEvent(new Event('focus'))
+      await vi.waitFor(() => expect(mocks.conversations).toHaveBeenCalledTimes(3))
+      await flushPromises()
+      expect(view.find('[data-conversation-id="conversation-1"]').exists()).toBe(false)
+      window.dispatchEvent(new Event('focus'))
+      await vi.waitFor(() => expect(mocks.conversations).toHaveBeenCalledTimes(4))
+      await flushPromises()
+      await view.get('[data-conversation-id="conversation-1"]').trigger('click')
+      await flushPromises()
+      expect(input(view).element.value).toBe('')
+    })
+
+    it('keeps a late WhatsApp timeout and the next edit apart in the originating chat', async () => {
+      const late = deferred<void>()
+      mocks.sendLegacyWhatsAppReply.mockReturnValueOnce(late.promise.then(() => { throw new Error('timeout') }))
+      const { view, open } = await twoCustomers(true)
+      await input(view).setValue('First body for One')
+      await send(view).trigger('click')
+      await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1))
+      await input(view).setValue('Newer draft for One')
+      await open('Customer Two')
+      await input(view).setValue('Separate reply for Two')
+      late.resolve()
+      await flushPromises()
+      expect(review(view).exists()).toBe(false)
+      expect(mocks.toastError).not.toHaveBeenCalled()
+      expect(input(view).element.value).toBe('Separate reply for Two')
+      await open('Customer One')
+      expect(review(view).exists()).toBe(true)
+      expect(review(view).text()).toContain('Delivery unconfirmed')
+      expect(review(view).text()).toContain('First body for One')
+      expect(input(view).element.value).toBe('Newer draft for One')
+      const attempts = storedLegacyReplyAttempts()
+      expect(attempts).toHaveLength(1)
+      expect(JSON.stringify(attempts)).not.toContain('First body for One')
+      await review(view).get('button').trigger('click')
+      expect(review(view).exists()).toBe(false)
+      expect(input(view).element.value).toBe('Newer draft for One')
+      expect(storedLegacyReplyAttempts()).toEqual(attempts)
+      await open('Customer Two')
+      expect(input(view).element.value).toBe('Separate reply for Two')
+      expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1)
+    })
+
+    it('requires review before sending the same uncertain WhatsApp text with a replaced key', async () => {
+      setInbox()
+      const view = await mountAndSelectConversation(true)
+      vi.mocked(crypto.randomUUID)
+        .mockReturnValueOnce('00000000-0000-4000-8000-000000000091')
+        .mockReturnValueOnce('00000000-0000-4000-8000-000000000092')
+      mocks.sendLegacyWhatsAppReply.mockRejectedValueOnce(new Error('timeout'))
+      await input(view).setValue('Unconfirmed reply')
+      await send(view).trigger('click')
+      await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1))
+      await flushPromises()
+      await input(view).setValue('A different reply')
+      await send(view).trigger('click')
+      await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(2))
+      await flushPromises()
+      await input(view).setValue('Unconfirmed reply')
+      expect(send(view).attributes('disabled')).toBeDefined()
+      expect(review(view).text()).toContain('Check this chat first')
+      await input(view).trigger('keydown', { key: 'Enter', ctrlKey: true })
+      await flushPromises()
+      expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(2)
+      await review(view).get('button').trigger('click')
+      expect(input(view).element.value).toBe('Unconfirmed reply')
+      expect(send(view).attributes('disabled')).toBeUndefined()
+      expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(2)
+    })
+
+    describe('Messenger retry confirmations', () => {
+      const key = '00000000-0000-4000-8000-000000000091'
+      const nextKey = '00000000-0000-4000-8000-000000000092'
+      const message = {
+        id: '00000000-0000-4000-8000-000000000093', organization_id: 'organization-1',
+        inbox_conversation_id: 'conversation-1', direction: 'outgoing', message_type: 'text',
+        content: 'Original reply', status: 'sent', created_at: '2026-12-15T03:45:00Z',
+      }
+      const job = {
+        organization_id: 'organization-1', channel_account_id: 'channel-account-selected',
+        conversation_id: 'conversation-1', message_id: message.id, idempotency_key: key,
+      }
+      const arrival = {
+        ...message, id: 'incoming-later', direction: 'incoming', content: 'New arrival',
+        status: 'received', created_at: '2026-12-15T03:46:00Z',
+      }
+      const replay = (row: unknown = message, saved = job) => ({
+        data: { data: { message: row, outbox_job: saved, idempotent: true } },
+      })
+      beforeEach(() => {
+        vi.useFakeTimers()
+      })
+      afterEach(() => {
+        mocks.sendChannelMessage.mockReset()
+        vi.useRealTimers()
+      })
+      async function prepare(existing = false, total = existing ? 2 : 1) {
+        const { conversation, selectedAccount } = setInbox()
+        const account = {
+          ...selectedAccount, channel: 'messenger', provider: 'relay', config: { outbound_enabled: true, ai_reply_enabled: true },
+        }
+        mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+        mocks.conversations.mockResolvedValue(pageOf([{
+          ...conversation, channel: 'messenger', ai_paused: false, last_message_preview: arrival.content, last_message_at: arrival.created_at,
+        }]))
+        const rows = existing ? [arrival, { ...message, status: 'read' }] : [arrival]
+        mocks.messages.mockResolvedValue({ data: { data: { messages: rows.map(row => ({ message: row })), total } } })
+        const view = await mountAndSelectConversation()
+        vi.mocked(crypto.randomUUID).mockReturnValueOnce(key).mockReturnValueOnce(nextKey)
+        await input(view).setValue(message.content)
+        return view
+      }
+      async function submit(view: VueWrapper) {
+        await send(view).trigger('click')
+        await flushPromises()
+      }
+      const calls = () => mocks.sendChannelMessage.mock.calls.map(args => args[1].idempotency_key)
+      const ids = (view: VueWrapper) => view.findAll('[data-testid="omnichannel-message"]')
+        .map(row => row.attributes('data-message-id'))
+      function latest(view: VueWrapper) {
+        expect(view.get('[data-testid="omnichannel-conversation"]').text()).toContain(arrival.content)
+        expect(view.get('[data-testid="conversation-ai-toggle"]').attributes('aria-pressed')).toBe('false')
+      }
+
+      it.each([500, 409])('keeps one reply after HTTP %i and an empty replay from the previous server', async status => {
+        const view = await prepare()
+        const vacant = {
+          id: '00000000-0000-0000-0000-000000000000',
+          organization_id: '00000000-0000-0000-0000-000000000000',
+          direction: '', message_type: '', content: '', status: '', created_at: '0001-01-01T00:00:00Z',
+        }
+        // A nil message reference is omitted on the wire. A failed read can also
+        // return the empty row even when the saved job contains a reference.
+        const saved: Partial<typeof job> = { ...job }
+        if (status === 500) delete saved.message_id
+        mocks.sendChannelMessage.mockRejectedValueOnce({ response: { status } })
+          .mockResolvedValueOnce({ data: { data: { message: vacant, outbox_job: saved, idempotent: true } } })
+          .mockResolvedValueOnce(replay())
+        const request = [job.conversation_id, {
+          idempotency_key: key, purpose: 'service', parts: [{ type: 'text', text: message.content }],
+        }]
+        for (let i = 0; i < 2; i++) {
+          await submit(view)
+          expect(mocks.sendChannelMessage).toHaveBeenCalledTimes(i + 1)
+          expect(input(view).element.value).toBe(message.content)
+          expect(review(view).exists()).toBe(true)
+          expect(ids(view)).toEqual([arrival.id])
+          latest(view)
+        }
+        await submit(view)
+        expect(mocks.sendChannelMessage.mock.calls).toEqual([request, request, request])
+        expect(input(view).element.value).toBe('')
+        expect(review(view).exists()).toBe(false)
+        expect(ids(view)).toEqual([message.id, arrival.id])
+        latest(view)
+      })
+
+      it('keeps the draft and key through unavailable, missing and zero replay messages', async () => {
+        const view = await prepare()
+        mocks.sendChannelMessage.mockRejectedValueOnce({ response: { status: 503 } })
+          .mockResolvedValueOnce(replay(null))
+          .mockResolvedValueOnce(replay({
+            id: '00000000-0000-0000-0000-000000000000', direction: '', content: '', status: '',
+            created_at: '0001-01-01T00:00:00Z',
+          }))
+          .mockResolvedValueOnce(replay())
+        for (let i = 0; i < 3; i++) {
+          await submit(view)
+          expect(input(view).element.value).toBe(message.content)
+          expect(review(view).exists()).toBe(true)
+          expect(ids(view)).toEqual([arrival.id])
+          latest(view)
+        }
+        await submit(view)
+        expect(calls()).toEqual([key, key, key, key])
+        expect(input(view).element.value).toBe('')
+        expect(review(view).exists()).toBe(false)
+        expect(ids(view)).toEqual([message.id, arrival.id])
+        latest(view)
+      })
+
+      it('rejects mismatched message and job identities without replacing the original key', async () => {
+        const view = await prepare()
+        const mismatches = [
+          replay({ ...message, organization_id: 'other' }),
+          replay({ ...message, inbox_conversation_id: 'conversation-2' }),
+          replay({ ...message, direction: 'incoming' }),
+          replay({ ...message, id: 'invalid' }, { ...job, message_id: 'invalid' }),
+          replay({ ...message, created_at: '' }),
+          replay(message, { ...job, conversation_id: 'conversation-2' }),
+          replay(message, { ...job, channel_account_id: 'other' }),
+          replay(message, { ...job, idempotency_key: nextKey }),
+          replay(message, { ...job, message_id: arrival.id }),
+        ]
+        for (const result of mismatches) {
+          mocks.sendChannelMessage.mockResolvedValueOnce(result)
+          await submit(view)
+          expect(input(view).element.value).toBe(message.content)
+          expect(review(view).exists()).toBe(true)
+          expect(ids(view)).toEqual([arrival.id])
+          latest(view)
+        }
+        expect(calls()).toEqual(mismatches.map(() => key))
+      })
+
+      it('keeps a newer preview and resumed AI when a confirmed retry cannot refresh', async () => {
+        const view = await prepare()
+        mocks.sendChannelMessage.mockRejectedValueOnce(new Error('timeout')).mockResolvedValueOnce(replay())
+        await submit(view)
+        mocks.conversations.mockRejectedValueOnce(new Error('list unavailable'))
+        await submit(view)
+        expect(calls()).toEqual([key, key])
+        expect(ids(view)).toEqual([message.id, arrival.id])
+        expect(input(view).element.value).toBe('')
+        expect(review(view).exists()).toBe(false)
+        latest(view)
+        await vi.advanceTimersByTimeAsync(1)
+        await flushPromises()
+        expect(mocks.conversations).toHaveBeenCalledTimes(2)
+        latest(view)
+        expect(ids(view)).toEqual([message.id, arrival.id])
+      })
+
+      it('does not rewind an already visible delivery status or create a duplicate on replay', async () => {
+        const view = await prepare(true)
+        mocks.sendChannelMessage.mockResolvedValueOnce(replay())
+        await submit(view)
+        expect(ids(view)).toEqual([message.id, arrival.id])
+        expect(view.get('[data-message-id="' + message.id + '"]').text()).toContain('read')
+        latest(view)
+      })
+
+      it('leaves the oldest visible cursor unchanged for a replay beyond the loaded page', async () => {
+        const view = await prepare(false, 150)
+        mocks.sendChannelMessage.mockResolvedValueOnce(replay())
+        await submit(view)
+        expect(input(view).element.value).toBe('')
+        expect(ids(view)).toEqual([arrival.id])
+        latest(view)
+      })
+
+      describe('Delayed first acceptance', () => {
+        function accepted(row = message) {
+          return { status: 202, data: { data: { message: row, outbox_job: job, idempotent: false } } }
+        }
+
+        it('keeps a live read, newer preview and resumed AI when the first HTTP 202 arrives late', async () => {
+          const { conversation, selectedAccount } = setInbox()
+          const account = {
+            ...selectedAccount, channel: 'messenger', provider: 'relay',
+            config: { outbound_enabled: true, ai_reply_enabled: true },
+          }
+          const original = { ...conversation, channel: 'messenger', ai_paused: false }
+          mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+          mocks.conversations.mockResolvedValue(pageOf([original]))
+          const view = await mountAndSelectConversation()
+          expect(ids(view)).toEqual([])
+          const held = deferred<unknown>()
+          vi.mocked(crypto.randomUUID).mockReturnValueOnce(key)
+          mocks.sendChannelMessage.mockReturnValueOnce(held.promise)
+          await input(view).setValue(message.content)
+          await submit(view)
+          expect(calls()).toEqual([key])
+          await input(view).setValue('Unsent later edit')
+
+          // The queue committed this send. Its HTTP response has not reached the browser yet.
+          mocks.conversations.mockResolvedValueOnce(pageOf([{
+            ...original, last_message_preview: arrival.content, last_message_at: arrival.created_at,
+          }]))
+          mocks.messages.mockResolvedValueOnce({ data: { data: {
+            messages: [{ message: arrival }, { message: { ...message, status: 'read' } }], total: 2,
+          } } })
+          inboxActivityHandler?.({ type: 'new_message' })
+          await vi.advanceTimersByTimeAsync(300)
+          await flushPromises()
+          const assertCurrent = () => {
+            expect(ids(view)).toEqual([message.id, arrival.id])
+            expect(input(view).element.value).toBe('Unsent later edit')
+            expect(review(view).exists()).toBe(false)
+            expect({
+              read: view.get('[data-message-id="' + message.id + '"]').text().includes('read'),
+              preview: view.get('[data-testid="omnichannel-conversation"]').text().includes(arrival.content),
+              paused: view.get('[data-testid="conversation-ai-toggle"]').attributes('aria-pressed'),
+            }).toEqual({ read: true, preview: true, paused: 'false' })
+          }
+          assertCurrent()
+          const before = mocks.conversations.mock.calls.length
+          mocks.conversations.mockRejectedValueOnce(new Error('list unavailable'))
+          held.resolve({ status: 202, data: { data: {
+            idempotent: false, outbox_job: job, message: { ...message, status: 'pending' },
+          } } })
+          await flushPromises()
+          assertCurrent()
+          await vi.advanceTimersByTimeAsync(1)
+          await flushPromises()
+          expect(mocks.conversations).toHaveBeenCalledTimes(before + 1)
+          expect(calls()).toEqual([key])
+          assertCurrent()
+        })
+
+        it('preserves the refreshed list when the transcript fails during the first send', async () => {
+          const { conversation, selectedAccount } = setInbox()
+          const account = {
+            ...selectedAccount, channel: 'messenger', provider: 'relay',
+            config: { outbound_enabled: true, ai_reply_enabled: true },
+          }
+          const original = { ...conversation, channel: 'messenger', ai_paused: false }
+          mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+          mocks.conversations.mockResolvedValue(pageOf([original]))
+          const view = await mountAndSelectConversation()
+          expect(ids(view)).toEqual([])
+          const held = deferred<unknown>()
+          vi.mocked(crypto.randomUUID).mockReturnValueOnce(key)
+          mocks.sendChannelMessage.mockReturnValueOnce(held.promise)
+          await input(view).setValue(message.content)
+          await submit(view)
+          expect(calls()).toEqual([key])
+          await input(view).setValue('Unsent later edit')
+
+          // The queue committed this send. Its HTTP response has not reached the browser yet.
+          mocks.conversations.mockResolvedValueOnce(pageOf([{
+            ...original, last_message_preview: arrival.content, last_message_at: arrival.created_at,
+          }]))
+          mocks.messages.mockRejectedValueOnce(new Error('transcript unavailable'))
+          inboxActivityHandler?.({ type: 'new_message' })
+          await vi.advanceTimersByTimeAsync(300)
+          await flushPromises()
+          latest(view)
+          expect(ids(view)).toEqual([])
+          mocks.conversations.mockRejectedValueOnce(new Error('list unavailable'))
+          held.resolve(accepted())
+          await flushPromises()
+          expect(ids(view)).toEqual([message.id])
+          latest(view)
+          await vi.advanceTimersByTimeAsync(1)
+          await flushPromises()
+          expect(input(view).element.value).toBe('Unsent later edit')
+          latest(view)
+        })
+
+        it('keeps the staff AI choice when a previous list request finishes late', async () => {
+          const view = await prepare()
+          const previous = structuredClone(await mocks.conversations.mock.results[0].value)
+          const held = deferred<unknown>()
+          mocks.conversations.mockReturnValueOnce(held.promise)
+          inboxActivityHandler?.({ type: 'new_message' })
+          await vi.advanceTimersByTimeAsync(300)
+          await flushPromises()
+          expect(mocks.conversations).toHaveBeenCalledTimes(2)
+          mocks.setAIState.mockResolvedValueOnce({
+            data: { data: {
+              conversation_id: job.conversation_id, ai_paused: true,
+              identity_review_ai_state: { known: true, ai_allowed: false, blocked: false, open_hold_count: 0 },
+            } },
+          })
+          const toggle = () => view.get('[data-testid="conversation-ai-toggle"]')
+          await toggle().trigger('click')
+          await flushPromises()
+          expect(toggle().attributes('aria-pressed')).toBe('true')
+          mocks.conversations.mockRejectedValueOnce(new Error('list unavailable'))
+          held.resolve(previous)
+          await flushPromises()
+          expect(toggle().attributes('aria-pressed')).toBe('true')
+          expect(mocks.conversations).toHaveBeenCalledTimes(3)
+        })
+
+        it('keeps a visible read receipt when the first acceptance arrives late', async () => {
+          const view = await prepare(true)
+          const held = deferred<unknown>()
+          mocks.sendChannelMessage.mockReturnValueOnce(held.promise)
+          await submit(view)
+          held.resolve(accepted())
+          await flushPromises()
+          expect(ids(view)).toEqual([message.id, arrival.id])
+          expect(view.get('[data-message-id="' + message.id + '"]').text()).toContain('read')
+          expect(input(view).element.value).toBe('')
+          latest(view)
+        })
+
+        it('fills a missing earlier reply without replacing the latest arrival if refresh fails', async () => {
+          const view = await prepare()
+          const held = deferred<unknown>()
+          mocks.sendChannelMessage.mockReturnValueOnce(held.promise)
+          await submit(view)
+          mocks.conversations.mockRejectedValueOnce(new Error('list unavailable'))
+          held.resolve(accepted())
+          await flushPromises()
+          await vi.advanceTimersByTimeAsync(1)
+          await flushPromises()
+          expect(mocks.conversations).toHaveBeenCalledTimes(2)
+          expect(calls()).toEqual([key])
+          expect(ids(view)).toEqual([message.id, arrival.id])
+          latest(view)
+        })
+
+        it('leaves an older reply outside the loaded page until paging reaches it', async () => {
+          const view = await prepare(false, 150)
+          mocks.sendChannelMessage.mockResolvedValueOnce(accepted())
+          await submit(view)
+          expect(input(view).element.value).toBe('')
+          expect(ids(view)).toEqual([arrival.id])
+          latest(view)
+        })
+
+        it('respects a staff decision to resume AI while a new reply is pending', async () => {
+          const view = await prepare()
+          const held = deferred<unknown>()
+          mocks.sendChannelMessage.mockReturnValueOnce(held.promise)
+          await submit(view)
+          for (const paused of [true, false]) {
+            mocks.setAIState.mockResolvedValueOnce({
+              data: { data: {
+                conversation_id: job.conversation_id, ai_paused: paused,
+                identity_review_ai_state: { known: true, ai_allowed: !paused, blocked: false, open_hold_count: 0 },
+              } },
+            })
+            await view.get('[data-testid="conversation-ai-toggle"]').trigger('click')
+            await flushPromises()
+            expect(view.get('[data-testid="conversation-ai-toggle"]').attributes('aria-pressed')).toBe(String(paused))
+          }
+          held.resolve(accepted({ ...message, created_at: '2026-12-15T03:47:00Z' }))
+          await flushPromises()
+          expect(ids(view)).toEqual([arrival.id, message.id])
+          expect(view.get('[data-testid="omnichannel-conversation"]').text()).toContain(message.content)
+          expect(view.get('[data-testid="conversation-ai-toggle"]').attributes('aria-pressed')).toBe('false')
+        })
+      })
+
+      it('retires only the replayed edit and still updates preview and AI for a new send', async () => {
+        const view = await prepare()
+        const held = deferred<unknown>()
+        const fresh = { ...message, id: 'fresh', content: 'New edit', created_at: '2026-12-15T03:47:00Z' }
+        mocks.sendChannelMessage.mockReturnValueOnce(held.promise)
+          .mockResolvedValueOnce({ data: { data: { message: fresh, idempotent: false } } })
+        await submit(view)
+        await input(view).setValue(fresh.content)
+        held.resolve(replay())
+        await flushPromises()
+        expect(input(view).element.value).toBe(fresh.content)
+        latest(view)
+        await submit(view)
+        expect(calls()).toEqual([key, nextKey])
+        expect(input(view).element.value).toBe('')
+        expect(ids(view)).toEqual([message.id, arrival.id, fresh.id])
+        expect(view.get('[data-testid="omnichannel-conversation"]').text()).toContain(fresh.content)
+        expect(view.get('[data-testid="conversation-ai-toggle"]').attributes('aria-pressed')).toBe('true')
+      })
+    })
+
+    describe('Delivery progress during replies', () => {
+      const reply = {
+        ...sent('Still here').data.data, content: 'Still here', created_at: '2026-12-15T03:45:00Z',
+      }
+      const newer = {
+        ...reply, id: 'next-incoming', content: 'A later question', direction: 'incoming',
+        status: 'received', created_at: '2026-12-15T03:46:00Z',
+      }
+
+      function transcript(rows: typeof reply[], total = rows.length) {
+        return { data: { data: { messages: rows.map(message => ({ message })), total } } }
+      }
+
+      async function open(rows: typeof reply[], total = rows.length) {
+        const { conversation } = setInbox()
+        mocks.conversations.mockResolvedValue(pageOf([{
+          ...conversation, last_message_preview: newer.content, last_message_at: newer.created_at,
+        }]))
+        mocks.messages.mockResolvedValue(transcript(rows, total))
+        return mountAndSelectConversation()
+      }
+
+      function status(value: string) {
+        inboxActivityHandler?.({ type: 'status_update', payload: { message_id: reply.id, status: value } })
+      }
+
+      const row = (view: VueWrapper) => view.get('[data-message-id="original-reply"]')
+
+      async function acknowledge(view: VueWrapper) {
+        const held = deferred<ReturnType<typeof sent>>()
+        mocks.sendLegacyWhatsAppReply.mockReturnValueOnce(held.promise)
+        await input(view).setValue(reply.content)
+        await send(view).trigger('click')
+        await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1))
+        mocks.conversations.mockRejectedValueOnce(new Error('No follow-up'))
+        const response = sent(reply.content)
+        response.data.data.created_at = reply.created_at
+        held.resolve(response)
+        await vi.waitFor(() => expect(input(view).element.value).toBe(''))
+        expect(storedLegacyReplyAttempts()).toHaveLength(0)
+      }
+
+      it('keeps the read status and newer preview after a late WhatsApp acknowledgement', async () => {
+        const view = await open([newer, { ...reply, status: 'read' }])
+        await acknowledge(view)
+        expect(row(view).text()).toContain('read')
+        expect(view.get('[data-testid="omnichannel-conversation"]').text()).toContain(newer.content)
+        expect(view.findAll('[data-testid="omnichannel-message"]')).toHaveLength(2)
+      })
+
+      it('keeps a WhatsApp acknowledgement beyond the loaded page outside its cursor', async () => {
+        const view = await open([newer], 125)
+        await acknowledge(view)
+        expect(view.find('[data-message-id="original-reply"]').exists()).toBe(false)
+        expect(view.get('[data-testid="omnichannel-conversation"]').text()).toContain(newer.content)
+      })
+
+      it('ignores older receipt events without hiding a failed delivery', async () => {
+        const view = await open([reply])
+        status('read')
+        status('delivered')
+        await nextTick()
+        expect(row(view).text()).toContain('read')
+        status('failed')
+        await nextTick()
+        expect(row(view).text()).toContain('failed')
+      })
+
+      it('keeps read progress but accepts updated content from a slow transcript', async () => {
+        vi.useFakeTimers()
+        try {
+          const view = await open([reply])
+          const held = deferred<ReturnType<typeof transcript>>()
+          mocks.messages.mockReturnValueOnce(held.promise)
+          inboxActivityHandler?.({ type: 'new_message' })
+          await vi.advanceTimersByTimeAsync(300)
+          await flushPromises()
+          expect(mocks.messages).toHaveBeenCalledTimes(2)
+          status('read')
+          await nextTick()
+          expect(row(view).text()).toContain('read')
+          held.resolve(transcript([{ ...reply, content: 'Corrected reply' }]))
+          await flushPromises()
+          expect(row(view).text()).toContain('Corrected reply')
+          expect(row(view).text()).toContain('read')
+        } finally {
+          vi.useRealTimers()
+        }
+      })
+    })
+
+    describe('Recipient and reply refresh', () => {
+      beforeEach(() => {
+        vi.useFakeTimers()
+      })
+      afterEach(() => {
+        mocks.sendChannelMessage.mockReset()
+        vi.useRealTimers()
+      })
+
+      function relayConversation() {
+        const { conversation, selectedAccount } = setInbox()
+        const account = {
+          ...selectedAccount, channel: 'messenger', provider: 'relay',
+          config: { outbound_enabled: true, ai_reply_enabled: true },
+        }
+        mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+        return { ...conversation, channel: 'messenger' }
+      }
+
+      async function refreshRecipient(row: unknown) {
+        const before = mocks.messages.mock.calls.length
+        mocks.conversations.mockResolvedValueOnce(pageOf([row]))
+        window.dispatchEvent(new Event('focus'))
+        await vi.advanceTimersByTimeAsync(1)
+        await flushPromises()
+        expect(mocks.messages).toHaveBeenCalledTimes(before + 1)
+      }
+
+      async function checkRecipientChange(original: unknown, renamed: unknown, changed: unknown) {
+        mocks.conversations.mockResolvedValue(pageOf([original]))
+        const view = await mountAndSelectConversation()
+        mocks.sendChannelMessage.mockRejectedValueOnce(new Error('confirmation unavailable'))
+        await input(view).setValue('Reply for the original recipient')
+        await send(view).trigger('click')
+        await flushPromises()
+        expect(review(view).text()).toContain('Reply for the original recipient')
+        await input(view).setValue('Another draft for the same recipient')
+
+        await refreshRecipient(renamed)
+        expect(view.get('[data-testid="omnichannel-conversation"]').text()).toContain('Renamed customer')
+        expect(input(view).element.value).toBe('Another draft for the same recipient')
+        expect(review(view).text()).toContain('Reply for the original recipient')
+
+        const state = () => ({ draft: input(view).element.value, review: review(view).exists() })
+        await refreshRecipient(changed)
+        const afterChange = state()
+        await refreshRecipient(original)
+        expect([afterChange, state()]).toEqual([
+          { draft: '', review: false },
+          { draft: '', review: false },
+        ])
+        expect(mocks.sendChannelMessage).toHaveBeenCalledTimes(1)
+      }
+
+      it('keeps a renamed recipient but retires the draft and retry when the address changes in place', async () => {
+        const row = relayConversation()
+        const identity = { display_name: 'First name', external_id: 'recipient-A', address: 'one@example.invalid' }
+        const renamed = { ...identity, display_name: 'Renamed customer' }
+        await checkRecipientChange(
+          { ...row, contact_identity: identity },
+          { ...row, contact_identity: renamed },
+          { ...row, contact_identity: { ...renamed, address: 'two@example.invalid' } },
+        )
+      })
+
+      it('retires the draft and retry when the effective external recipient changes on the same conversation', async () => {
+        const row = relayConversation()
+        const identity = { display_name: 'First name', external_id: 'recipient-A', address: 'one@example.invalid' }
+        const renamed = { ...identity, display_name: 'Renamed customer' }
+        await checkRecipientChange(
+          { ...row, contact_identity: identity },
+          { ...row, contact_identity: renamed },
+          { ...row, contact_identity: { ...renamed, external_id: 'recipient-B' } },
+        )
+      })
+
+      it('retires the draft and retry when the fallback phone changes without a new contact ID', async () => {
+        const row = relayConversation()
+        const renamed = { ...row.contact, profile_name: 'Renamed customer' }
+        await checkRecipientChange(
+          row,
+          { ...row, contact: renamed },
+          { ...row, contact: { ...renamed, phone_number: '+12025550173' } },
+        )
+      })
+
+      it('keeps the newly accepted preview and human pause when a pre-send list finishes after HTTP 202', async () => {
+        const row = {
+          ...relayConversation(), ai_paused: false,
+          last_message_preview: 'Before the reply', last_message_at: '2026-12-15T03:45:00Z',
+        }
+        const stale = pageOf([structuredClone(row)])
+        mocks.conversations.mockResolvedValue(pageOf([row]))
+        const view = await mountAndSelectConversation()
+        const held = deferred<unknown>()
+        mocks.conversations.mockReturnValueOnce(held.promise)
+        inboxActivityHandler?.({ type: 'new_message' })
+        await vi.advanceTimersByTimeAsync(300)
+        await flushPromises()
+        expect(mocks.conversations).toHaveBeenCalledTimes(2)
+
+        const key = '00000000-0000-4000-8000-000000000097'
+        const message = {
+          id: '00000000-0000-4000-8000-000000000098', organization_id: row.organization_id,
+          inbox_conversation_id: row.id, direction: 'outgoing', message_type: 'text',
+          content: 'Freshly accepted reply', status: 'pending', created_at: '2026-12-15T03:46:00Z',
+        }
+        vi.mocked(crypto.randomUUID).mockReturnValueOnce(key)
+        mocks.sendChannelMessage.mockResolvedValueOnce({ status: 202, data: { data: {
+          message, idempotent: false,
+          outbox_job: {
+            organization_id: row.organization_id, channel_account_id: row.channel_account_id,
+            conversation_id: row.id, message_id: message.id, idempotency_key: key,
+          },
+        } } })
+        await input(view).setValue(message.content)
+        await send(view).trigger('click')
+        await flushPromises()
+        const current = () => ({
+          preview: view.get('[data-testid="omnichannel-conversation"]').text().includes(message.content),
+          paused: view.get('[data-testid="conversation-ai-toggle"]').attributes('aria-pressed'),
+        })
+        expect(current()).toEqual({ preview: true, paused: 'true' })
+        await input(view).setValue('Next edit')
+        mocks.conversations.mockRejectedValueOnce(new Error('follow-up list unavailable'))
+        await vi.advanceTimersByTimeAsync(1)
+        held.resolve(stale)
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(1)
+        await flushPromises()
+        expect(mocks.conversations).toHaveBeenCalledTimes(3)
+        expect(current()).toEqual({ preview: true, paused: 'true' })
+        expect(input(view).element.value).toBe('Next edit')
+        expect(view.findAll('[data-message-id="' + message.id + '"]')).toHaveLength(1)
+        expect(mocks.sendChannelMessage).toHaveBeenCalledTimes(1)
+      })
+    })
+
+    it('reuses the unresolved Messenger key through a deliberate retry and retires it on confirmation', async () => {
+      const { conversation, selectedAccount } = setInbox()
+      const account = {
+        ...selectedAccount, channel: 'messenger', provider: 'relay', config: { outbound_enabled: true },
+      }
+      mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+      mocks.conversations.mockResolvedValue(pageOf([{ ...conversation, channel: 'messenger' }]))
+      const view = await mountAndSelectConversation()
+      vi.mocked(crypto.randomUUID)
+        .mockReturnValueOnce('00000000-0000-4000-8000-000000000081')
+        .mockReturnValueOnce('00000000-0000-4000-8000-000000000082')
+      const message = { ...sent('Confirm once').data.data, content: 'Confirm once' }
+      mocks.sendChannelMessage.mockRejectedValueOnce(new Error('timeout'))
+        .mockResolvedValueOnce({ data: { data: { message } } })
+        .mockResolvedValueOnce({ data: { data: { message: { ...message, id: 'next-reply' } } } })
+      try {
+        await input(view).setValue('Confirm once')
+        await send(view).trigger('click')
+        await flushPromises()
+        const seen = review(view).exists()
+        await send(view).trigger('click')
+        await flushPromises()
+        expect(review(view).exists()).toBe(false)
+        expect(input(view).element.value).toBe('')
+        await input(view).setValue('Confirm once')
+        await send(view).trigger('click')
+        await flushPromises()
+        expect(mocks.sendChannelMessage.mock.calls.map(args => args[1].idempotency_key)).toEqual([
+          '00000000-0000-4000-8000-000000000081',
+          '00000000-0000-4000-8000-000000000081',
+          '00000000-0000-4000-8000-000000000082',
+        ])
+        expect(seen).toBe(true)
+        expect(storedLegacyReplyAttempts()).toHaveLength(0)
+      } finally {
+        mocks.sendChannelMessage.mockReset()
+      }
+    })
+
+    it('does not revive an old edit or failure when the channel is revoked and restored', async () => {
+      const { selectedAccount } = setInbox()
+      const late = deferred<void>()
+      mocks.sendLegacyWhatsAppReply.mockReturnValueOnce(late.promise.then(() => { throw new Error('timeout') }))
+      const view = await mountAndSelectConversation()
+      await input(view).setValue('Reply before suspension')
+      await send(view).trigger('click')
+      await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1))
+      await input(view).setValue('Local edit before suspension')
+      mocks.accounts.mockResolvedValueOnce({ data: { data: { accounts: [{ ...selectedAccount, status: 'suspended' }] } } })
+      window.dispatchEvent(new Event('focus'))
+      await vi.waitFor(() => expect(mocks.accounts).toHaveBeenCalledTimes(2))
+      await flushPromises()
+      expect(view.find('[data-testid="omnichannel-reply-composer"]').exists()).toBe(false)
+      window.dispatchEvent(new Event('focus'))
+      await vi.waitFor(() => expect(mocks.accounts).toHaveBeenCalledTimes(3))
+      await flushPromises()
+      late.resolve()
+      await flushPromises()
+      expect(input(view).element.value).toBe('')
+      expect(review(view).exists()).toBe(false)
+      expect(mocks.toastError).not.toHaveBeenCalled()
+      expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps a new WhatsApp draft typed before confirmation', async () => {
+      setInbox()
+      const delivery = deferred<unknown>()
+      mocks.sendLegacyWhatsAppReply.mockReturnValueOnce(delivery.promise)
+      const view = await mountAndSelectConversation()
+      await input(view).setValue('First reply')
+      await send(view).trigger('click')
+      await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1))
+      await input(view).setValue('Next reply')
+      delivery.resolve(sent('First reply'))
+      await flushPromises()
+      expect(storedLegacyReplyAttempts()).toHaveLength(0)
+      expect(input(view).element.value).toBe('Next reply')
+      expect(send(view).attributes('disabled')).toBeUndefined()
+    })
+
+    it('preserves independently retyped Messenger text even when it matches the submitted body', async () => {
+      const { conversation, selectedAccount } = setInbox()
+      const account = {
+        ...selectedAccount, channel: 'messenger', provider: 'relay', config: { outbound_enabled: true },
+      }
+      mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+      mocks.conversations.mockResolvedValue({ data: { data: {
+        conversations: [{ ...conversation, channel: 'messenger' }], total: 1,
+      } } })
+      const delivery = deferred<unknown>()
+      mocks.sendChannelMessage.mockReturnValueOnce(delivery.promise)
+      const view = await mountAndSelectConversation()
+      await input(view).setValue('Thanks')
+      await send(view).trigger('click')
+      expect(mocks.sendChannelMessage).toHaveBeenCalledTimes(1)
+      await input(view).setValue('')
+      await input(view).setValue('Thanks')
+      delivery.resolve({ data: { data: { message: { ...sent('Thanks').data.data, content: 'Thanks' } } } })
+      await flushPromises()
+      expect(input(view).element.value).toBe('Thanks')
+      expect(send(view).attributes('disabled')).toBeUndefined()
+      expect(mocks.toastError).not.toHaveBeenCalled()
+    })
+
+    it.each(['success', 'timeout'])('owns a slow WhatsApp %s through switching away and back', async outcome => {
+      const delivery = deferred<boolean>()
+      mocks.sendLegacyWhatsAppReply.mockReturnValueOnce(delivery.promise.then(ok => {
+        if (!ok) throw new Error('network timeout')
+        return sent('Private reply for One')
+      }))
+      const { view, open } = await twoCustomers()
+      await input(view).setValue('Private reply for One')
+      await send(view).trigger('click')
+      await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1))
+      const attempt = storedLegacyReplyAttempts()
+      expect(attempt).toHaveLength(1)
+      expect(JSON.stringify(attempt)).not.toContain('Private reply for One')
+      await open('Customer Two')
+      const previous = input(view).element.value
+      await input(view).setValue('For Two')
+      expect(send(view).attributes('disabled')).toBeUndefined()
+      await open('Customer One')
+      const restored = input(view).element.value
+      const locked = send(view).attributes('disabled')
+      if (locked !== undefined) await input(view).trigger('keydown', { key: 'Enter', ctrlKey: true })
+      delivery.resolve(outcome === 'success')
+      await flushPromises()
+      expect(previous).toBe('')
+      expect(restored).toBe('Private reply for One')
+      expect(locked).toBeDefined()
+      expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1)
+      if (outcome === 'success') {
+        expect(input(view).element.value).toBe('')
+        expect(storedLegacyReplyAttempts()).toHaveLength(0)
+      } else {
+        expect(input(view).element.value).toBe('Private reply for One')
+        expect(storedLegacyReplyAttempts()).toEqual(attempt)
+        expect(send(view).attributes('disabled')).toBeUndefined()
+        await send(view).trigger('click')
+        await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(2))
+        expect(mocks.sendLegacyWhatsAppReply.mock.calls[1]?.[1]?.idempotency_key)
+          .toBe(mocks.sendLegacyWhatsAppReply.mock.calls[0]?.[1]?.idempotency_key)
+        expect(storedLegacyReplyAttempts()).toHaveLength(0)
+      }
+      await open('Customer Two')
+      expect(input(view).element.value).toBe('For Two')
+    })
+
+    it('keeps edits through an ordinary refresh and drops them when the same row changes contact', async () => {
+      const { conversation } = setInbox()
+      const view = await mountAndSelectConversation()
+      await input(view).setValue('For the original contact only')
+      async function refresh(contactId: string, calls: number) {
+        const row = { ...conversation, contact_id: contactId, contact: { ...conversation.contact, id: contactId } }
+        mocks.conversations.mockResolvedValue({ data: { data: { conversations: [row], total: 1 } } })
+        window.dispatchEvent(new Event('focus'))
+        await vi.waitFor(() => expect(mocks.messages).toHaveBeenCalledTimes(calls))
+        await flushPromises()
+      }
+      await refresh(conversation.contact_id, 2)
+      expect(input(view).element.value).toBe('For the original contact only')
+      await refresh('contact-2', 3)
+      expect(input(view).element.value).toBe('')
+      await refresh(conversation.contact_id, 4)
+      expect(input(view).element.value).toBe('')
+    })
+
+    it('retires active and parked drafts on a shared workspace change', async () => {
+      const { view, open } = await twoCustomers()
+      await input(view).setValue('First draft')
+      await open('Customer Two')
+      await input(view).setValue('Second draft')
+      window.dispatchEvent(new StorageEvent('storage', {
+        key: SELECTED_ORGANIZATION_STORAGE_KEY, oldValue: 'organization-1', newValue: 'organization-2',
+      }))
+      await nextTick()
+      expect(input(view).element.value).toBe('')
+      await open('Customer One')
+      expect(input(view).element.value).toBe('')
+      expect(mocks.sendLegacyWhatsAppReply).not.toHaveBeenCalled()
+    })
+  })
+
   it('uses a new WhatsApp idempotency key after the conversation changes', async () => {
     vi.mocked(crypto.randomUUID)
       .mockReturnValueOnce('00000000-0000-4000-8000-000000000031')
@@ -2895,12 +5054,19 @@ describe('ChannelsView messaging behavior', () => {
     await view.get('[data-testid="omnichannel-send-reply"]').trigger('click')
     await flushPromises()
     await vi.waitFor(() => expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1))
+    expect((composer.element as HTMLTextAreaElement).value).toBe('Same body, different destination')
     const secondConversationButton = view
       .findAll('button')
       .find(button => button.text().includes('Customer Two'))
     expect(secondConversationButton).toBeDefined()
     await secondConversationButton!.trigger('click')
     await flushPromises()
+    const next = view.get<HTMLTextAreaElement>('[data-testid="omnichannel-reply-composer"]')
+    expect(next.element.value).toBe('')
+    expect(view.get('[data-testid="omnichannel-send-reply"]').attributes('disabled')).toBeDefined()
+    await next.trigger('keydown', { key: 'Enter', ctrlKey: true })
+    expect(mocks.sendLegacyWhatsAppReply).toHaveBeenCalledTimes(1)
+    await next.setValue('Same body, different destination')
     await view.get('[data-testid="omnichannel-send-reply"]').trigger('click')
     await flushPromises()
 
@@ -3977,6 +6143,1094 @@ describe('ChannelsView messaging behavior', () => {
     expect(mocks.conversations).not.toHaveBeenCalled()
     expect(mocks.messages).not.toHaveBeenCalled()
     expect(mocks.refreshUnread).not.toHaveBeenCalled()
+  })
+
+  describe('opening transcript', () => {
+    const page = (content: string) => ({
+      data: { data: { messages: [{ message: {
+        id: 'from-phone', direction: 'incoming', message_type: 'text',
+        content, status: 'received', created_at: '2026-12-15T03:45:00Z',
+      } }], total: 1 } },
+    })
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    })
+
+    afterEach(() => {
+      vi.useRealTimers()
+    })
+
+    async function overlap() {
+      setInbox({ unreadCount: 1 })
+      const opening = deferred<unknown>()
+      mocks.messages.mockReturnValueOnce(opening.promise)
+      const view = await mountAndSelectConversation()
+      expect(view.find('[data-testid="omnichannel-message-viewport"]').exists()).toBe(false)
+      mocks.messages.mockResolvedValueOnce(page('Arrived during opening'))
+      inboxActivityHandler?.({ type: 'new_message' })
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      return { opening, view }
+    }
+
+    it('shows a completed live read before acknowledging its visible cursor', async () => {
+      let visibleAtRead = false
+      mocks.markRead.mockImplementationOnce(async () => {
+        visibleAtRead = wrapper?.find('[data-testid="omnichannel-message-viewport"]').exists() === true
+          && wrapper.get('[data-testid="omnichannel-message-viewport"]').text().includes('Arrived during opening')
+        return { data: { data: { read_at: '2026-12-15T03:46:00Z' } } }
+      })
+      const { opening, view } = await overlap()
+      const shown = view.find('[data-testid="omnichannel-message-viewport"]').exists()
+      opening.resolve({ data: { data: { messages: [], total: 0 } } })
+      await flushPromises()
+      expect(shown).toBe(true)
+      expect(visibleAtRead).toBe(true)
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+      expect(mocks.markRead).toHaveBeenCalledWith('conversation-1', {
+        last_visible_message_id: 'from-phone',
+      }, 'organization-1')
+    })
+
+    it('does not erase a newly arrived message when the earlier empty response finishes last', async () => {
+      const { opening, view } = await overlap()
+      opening.resolve({ data: { data: { messages: [], total: 0 } } })
+      await flushPromises()
+      expect(view.get('[data-testid="omnichannel-message-viewport"]').text()).toContain('Arrived during opening')
+    })
+
+    it('keeps the edited text when the first response brings an older version of the same message', async () => {
+      const { opening, view } = await overlap()
+      opening.resolve(page('Superseded text'))
+      await flushPromises()
+      const transcript = view.get('[data-testid="omnichannel-message-viewport"]').text()
+      expect(transcript).toContain('Arrived during opening')
+      expect(transcript).not.toContain('Superseded text')
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+    })
+
+    it('does not report an obsolete opening error after the live read succeeded', async () => {
+      const { opening, view } = await overlap()
+      opening.resolve(Promise.reject(new Error('Late timeout')))
+      await flushPromises()
+      expect(view.get('[data-testid="omnichannel-message-viewport"]').text()).toContain('Arrived during opening')
+      expect(mocks.toastError).not.toHaveBeenCalled()
+    })
+
+    async function delayedReadCount(beforeMessages: boolean) {
+      const firstCursor = deferred<unknown>()
+      mocks.markRead.mockReturnValueOnce(firstCursor.promise)
+      const { opening, view } = await overlap()
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+
+      // A distinct list snapshot represents the later server read.
+      setInbox({ unreadCount: 1 })
+      const later = page('A second message')
+      later.data.data.messages[0]!.message.id = 'second-from-phone'
+      later.data.data.messages[0]!.message.created_at = '2026-12-15T03:45:01Z'
+      later.data.data.total = 2
+      const transcript = deferred<unknown>()
+      mocks.messages.mockReturnValueOnce(transcript.promise)
+      inboxActivityHandler?.({ type: 'new_message' })
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      if (!beforeMessages) {
+        transcript.resolve(later)
+        await flushPromises()
+      }
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+
+      firstCursor.resolve({ data: { data: { unread_count: 0 } } })
+      await flushPromises()
+      if (beforeMessages) {
+        transcript.resolve(later)
+        await flushPromises()
+      }
+      await vi.advanceTimersByTimeAsync(32)
+      await flushPromises()
+      opening.resolve(page('Obsolete opening'))
+      await flushPromises()
+
+      expect(view.get('[data-testid="omnichannel-message-viewport"]').text()).toContain('A second message')
+      expect(mocks.markRead).toHaveBeenCalledTimes(2)
+      expect(mocks.markRead).toHaveBeenLastCalledWith('conversation-1', {
+        last_visible_message_id: 'second-from-phone',
+      }, 'organization-1')
+      expect(view.text()).not.toContain('Obsolete opening')
+    }
+
+    it('acknowledges the newer message when a delayed zero count lands after its transcript', async () => {
+      await delayedReadCount(false)
+    })
+
+    it('preserves unread activity when an older zero count arrives between list and transcript', async () => {
+      await delayedReadCount(true)
+    })
+
+    it('rejects a superseded opening when two workspaces share a conversation ID', async () => {
+      const { opening, view } = await overlap()
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+      mocks.organizationStore.selectedOrgId = 'organization-2'
+      const second = setInbox({ unreadCount: 1 })
+      second.conversation.contact.profile_name = 'Second workspace only'
+      await nextTick()
+      await flushPromises()
+
+      const current = deferred<unknown>()
+      mocks.messages.mockReturnValueOnce(current.promise)
+      const button = view.findAll('button').find(b => b.text().includes('Second workspace only'))
+      expect(button).toBeDefined()
+      await button!.trigger('click')
+      await flushPromises()
+      opening.resolve(page('Old workspace answer'))
+      await flushPromises()
+      expect(view.find('[data-testid="omnichannel-message-viewport"]').exists()).toBe(false)
+      expect(view.text()).not.toContain('Old workspace answer')
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+      current.resolve(page('Second workspace transcript'))
+      await flushPromises()
+      expect(view.text()).toContain('Second workspace transcript')
+      expect(mocks.markRead).toHaveBeenCalledTimes(2)
+      expect(mocks.markRead).toHaveBeenLastCalledWith('conversation-1', {
+        last_visible_message_id: 'from-phone',
+      }, 'organization-2')
+    })
+
+    it('waits for focus before acknowledging the winning live transcript', async () => {
+      vi.mocked(document.hasFocus).mockReturnValue(false)
+      const { opening, view } = await overlap()
+      expect(view.text()).toContain('Arrived during opening')
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      opening.resolve(page('Obsolete opening'))
+      await flushPromises()
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      mocks.messages.mockResolvedValueOnce(page('Still current'))
+      vi.mocked(document.hasFocus).mockReturnValue(true)
+      window.dispatchEvent(new Event('focus'))
+      await vi.advanceTimersByTimeAsync(1)
+      await flushPromises()
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+      expect(view.text()).toContain('Still current')
+    })
+
+    it('keeps one trailing read for activity arriving during an opening refresh', async () => {
+      setInbox()
+      const opening = deferred<unknown>()
+      const live = deferred<unknown>()
+      mocks.messages.mockReturnValueOnce(opening.promise).mockReturnValueOnce(live.promise)
+      const view = await mountAndSelectConversation()
+      inboxActivityHandler?.({ type: 'new_message' })
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      for (let i = 0; i < 6; i++) {
+        inboxActivityHandler?.({ type: 'channel_sync' })
+        await vi.advanceTimersByTimeAsync(100)
+      }
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      mocks.messages.mockResolvedValueOnce(page('Trailing read'))
+      live.resolve(page('First live read'))
+      await flushPromises()
+      opening.resolve(page('Obsolete opening'))
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(3)
+      expect(view.get('[data-testid="omnichannel-message-viewport"]').text()).toContain('Trailing read')
+      expect(mocks.markRead).not.toHaveBeenCalled()
+    })
+
+    it('does not publish a non-WhatsApp opening after the shared workspace has changed', async () => {
+      setInbox({ channel: 'instagram', selectedProvider: 'relay', unreadCount: 1 })
+      const opening = deferred<unknown>()
+      mocks.messages.mockReturnValueOnce(opening.promise)
+      const view = await mountAndSelectConversation()
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+      const scope = mocks.messages.mock.calls[0]![2]
+      // A second tab has already written the shared workspace. This tab has
+      // not processed the corresponding storage event or Pinia update yet.
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+      opening.resolve(page('Old workspace message'))
+      await flushPromises()
+      expect(view.text()).not.toContain('Old workspace message')
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      expect(mocks.refreshUnread).not.toHaveBeenCalled()
+      expect(typeof scope === 'string' ? scope : scope?.organizationId).toBe('organization-1')
+    })
+
+    it('drops a delayed older page after the workspace changes in another tab', async () => {
+      setInbox({ channel: 'instagram', selectedProvider: 'relay' })
+      const first = page('Current page')
+      first.data.data.total = 2
+      const older = deferred<unknown>()
+      mocks.messages.mockResolvedValueOnce(first).mockReturnValueOnce(older.promise)
+      const view = await mountAndSelectConversation()
+      const more = view.findAll('button').find(button => button.text().includes('Load older messages'))
+      expect(more).toBeDefined()
+      await more!.trigger('click')
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+      const prior = page('Older workspace message')
+      prior.data.data.messages[0]!.message.id = 'earlier'
+      prior.data.data.messages[0]!.message.created_at = '2026-12-15T03:44:00Z'
+      prior.data.data.total = 2
+      older.resolve(prior)
+      await flushPromises()
+      expect(view.text()).not.toContain('Older workspace message')
+      const scope = mocks.messages.mock.calls[1]![2]
+      expect(typeof scope === 'string' ? scope : scope?.organizationId).toBe('organization-1')
+    })
+
+    it('keeps a confirmed local reply when the opening page predates it and the follow-up fails', async () => {
+      const { conversation } = setInbox({ unreadCount: 1 })
+      const account = savedPageResponse().data.data.accounts[1]!
+      mocks.accounts.mockResolvedValue({ data: { data: { accounts: [{
+        ...account, id: conversation.channel_account_id, status: 'active',
+        config: { ...account.config, outbound_enabled: true }, capabilities: { text: true },
+        last_error: '', meta_subscription_reconciliation_required: false,
+      }] } } })
+      mocks.conversations.mockResolvedValue({ data: { data: {
+        conversations: [{ ...conversation, channel: 'messenger' }], total: 1,
+      } } })
+      const opening = deferred<unknown>()
+      mocks.messages.mockReturnValueOnce(opening.promise)
+        .mockRejectedValueOnce(new Error('Post-send refresh unavailable'))
+      const original = page('Before opening')
+      const reply = { message: {
+        id: 'staff-reply', direction: 'outgoing', message_type: 'text',
+        content: 'Sent while opening', status: 'sent', created_at: '2026-12-15T03:47:00Z',
+      } }
+      mocks.sendChannelMessage.mockResolvedValueOnce({ data: { data: reply } })
+
+      try {
+        const view = await mountAndSelectConversation()
+        const rendered = () => view.findAll('[data-testid="omnichannel-message"]')
+          .map(row => row.attributes('data-message-id'))
+        expect(view.find('[data-testid="omnichannel-message-viewport"]').exists()).toBe(false)
+        const composer = view.get('[data-testid="omnichannel-reply-composer"]')
+        expect(composer.attributes('disabled')).toBeUndefined()
+        await composer.setValue(reply.message.content)
+        await view.get('[data-testid="omnichannel-send-reply"]').trigger('click')
+        await flushPromises()
+        expect(mocks.sendChannelMessage).toHaveBeenCalledExactlyOnceWith('conversation-1', expect.objectContaining({
+          parts: [{ type: 'text', text: reply.message.content }],
+        }))
+        await vi.advanceTimersByTimeAsync(1)
+        await flushPromises()
+        expect(mocks.messages).toHaveBeenCalledTimes(2)
+        expect(mocks.markRead).not.toHaveBeenCalled()
+
+        opening.resolve(original)
+        await flushPromises()
+        expect(rendered()).toEqual(['from-phone', 'staff-reply'])
+        await view.get('[data-testid="omnichannel-message-viewport"]').trigger('scroll')
+        await vi.advanceTimersByTimeAsync(32)
+        await flushPromises()
+        expect(mocks.markRead).not.toHaveBeenCalled()
+
+        // A successful transcript read fills the gap and includes the reply exactly once.
+        const incoming = { message: {
+          ...original.data.data.messages[0]!.message, id: 'during-open',
+          content: 'Between requests', created_at: '2026-12-15T03:46:00Z',
+        } }
+        mocks.messages.mockResolvedValueOnce({ data: { data: {
+          messages: [reply, incoming, ...original.data.data.messages], total: 3,
+        } } })
+        window.dispatchEvent(new Event('focus'))
+        await vi.advanceTimersByTimeAsync(1)
+        await flushPromises()
+        expect(rendered()).toEqual(['from-phone', 'during-open', 'staff-reply'])
+        expect(mocks.markRead).toHaveBeenCalledExactlyOnceWith('conversation-1', {
+          last_visible_message_id: 'staff-reply',
+        }, 'organization-1')
+      } finally {
+        mocks.accounts.mockReset()
+        mocks.messages.mockReset()
+        mocks.sendChannelMessage.mockReset()
+      }
+    })
+
+    it('accepts the first response when the newer refresh failed', async () => {
+      setInbox()
+      const opening = deferred<unknown>()
+      mocks.messages.mockReturnValueOnce(opening.promise)
+      const view = await mountAndSelectConversation()
+      mocks.messages.mockRejectedValueOnce(new Error('Sync failed'))
+      inboxActivityHandler?.({ type: 'new_message' })
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      opening.resolve(page('Original conversation'))
+      await flushPromises()
+      expect(view.get('[data-testid="omnichannel-message-viewport"]').text()).toContain('Original conversation')
+    })
+  })
+
+  describe('Messenger history gap', () => {
+    const uid = (n: number) => '00000000-0000-4000-8000-' + String(n).padStart(12, '0')
+    const ids = (first: number, last: number) =>
+      Array.from({ length: last - first + 1 }, (_, index) => uid(first + index))
+    // The API counts the whole conversation, then applies the exclusive before cursor.
+    function transcript(last: number, total: number) {
+      const messages = Array.from({ length: Math.min(100, last) }, (_, index) => {
+        const n = last - index
+        const timestamp = new Date(Date.UTC(2026, 11, 15, 4, 0, n)).toISOString()
+        return { message: {
+          id: uid(n), content: 'Page arrival ' + n, status: 'received',
+          direction: 'incoming', message_type: 'text', ingested_at: timestamp, created_at: timestamp,
+        } }
+      })
+      return { data: { data: { messages, total } } }
+    }
+    const rendered = () => wrapper!.findAll('[data-testid="omnichannel-message"]')
+      .map(row => row.attributes('data-message-id'))
+
+    beforeEach(() => {
+      vi.useFakeTimers()
+      vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+      mocks.messages.mockReset()
+    })
+
+    afterEach(() => {
+      mocks.messages.mockReset()
+      mocks.markRead.mockReset()
+      vi.useRealTimers()
+    })
+
+    async function focusInbox() {
+      window.dispatchEvent(new Event('focus'))
+      await vi.advanceTimersByTimeAsync(1)
+      await flushPromises()
+    }
+
+    async function missArrivals(initial: number, count: number, mode: 'hold' | 'fail' | 'repeat' | 'normal') {
+      const { conversation } = setInbox()
+      const account = {
+        ...savedPageResponse().data.data.accounts[1],
+        id: conversation.channel_account_id,
+        last_error: '', meta_subscription_reconciliation_required: false,
+      }
+      const last = initial + count
+      const wait = deferred<unknown>()
+      const atReceipt: Array<Array<string | undefined>> = []
+      const cursors: Array<string | null> = []
+      mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+      const list = (unread: number) => ({ data: { data: {
+        conversations: [{ ...conversation, channel: 'messenger', unread_count: unread }], total: 1,
+      } } })
+      mocks.conversations.mockResolvedValue(list(0))
+      mocks.messages.mockResolvedValue(transcript(initial, initial))
+      mocks.markRead.mockImplementation(async () => {
+        atReceipt.push(rendered())
+        return { data: { data: { unread_count: 0 } } }
+      })
+      const view = await mountAndSelectConversation()
+      expect(rendered()).toEqual(ids(Math.max(1, initial - 99), initial))
+      expect(mocks.markRead).not.toHaveBeenCalled()
+
+      mocks.conversations.mockResolvedValue(list(count))
+      let firstCursor = true
+      mocks.messages.mockClear().mockImplementation(async (_id: string, query: { before?: string }) => {
+        const before = query.before ?? null
+        cursors.push(before)
+        // Even a broken implementation cannot spin forever against a repeating page.
+        if (cursors.length > 8) throw new Error('Unbounded history requests')
+        if (!before) return transcript(last, last)
+        if (mode === 'repeat') return transcript(last, last)
+        if (firstCursor) {
+          firstCursor = false
+          if (mode === 'hold') return wait.promise
+          if (mode === 'fail') throw new Error('History page unavailable')
+        }
+        const n = Number(before.slice(-12))
+        if (!Number.isSafeInteger(n) || n <= 0 || before !== uid(n)) throw new Error('Invalid message cursor')
+        return transcript(n - 1, last)
+      })
+      await focusInbox()
+      return {
+        view, cursors, atReceipt,
+        release: async () => {
+          wait.resolve(transcript(last - 100, last))
+          await flushPromises()
+        },
+      }
+    }
+
+    function expectAcknowledged(last: number) {
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+      expect(mocks.markRead).toHaveBeenCalledWith(
+        'conversation-1', { last_visible_message_id: uid(last) }, 'organization-1',
+      )
+    }
+
+    it('reads every missing page and renders the full interval before acknowledging the newest arrival', async () => {
+      const { cursors, atReceipt, release } = await missArrivals(1, 201, 'hold')
+      expect(cursors).toEqual([null, uid(103)])
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      await release()
+      expect(cursors).toEqual([null, uid(103), uid(3)])
+      for (const [conversationId, query, workspace] of mocks.messages.mock.calls) {
+        expect([conversationId, query.limit, workspace]).toEqual(['conversation-1', 100, 'organization-1'])
+      }
+      expect(rendered()).toEqual(ids(1, 202))
+      expect(atReceipt).toEqual([ids(1, 202)])
+      expectAcknowledged(202)
+    })
+
+    it('stops at the first overlap and keeps manual paging anchored to the oldest loaded message', async () => {
+      const { view, cursors } = await missArrivals(250, 101, 'normal')
+      expect(cursors).toEqual([null, uid(252)])
+      expect(rendered()).toEqual(ids(151, 351))
+      expectAcknowledged(351)
+      const more = view.findAll('button').find(button => button.text().includes('Load older messages'))
+      expect(more).toBeDefined()
+      await more!.trigger('click')
+      await flushPromises()
+      expect(cursors).toEqual([null, uid(252), uid(151)])
+      expect(rendered()).toEqual(ids(51, 351))
+      expectAcknowledged(351)
+    })
+
+    it('drops a pending history page when another workspace uses the same conversation ID', async () => {
+      const { view, cursors, release } = await missArrivals(1, 201, 'hold')
+      expect(cursors).toEqual([null, uid(103)])
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+      mocks.organizationStore.selectedOrgId = 'organization-2'
+      const next = setInbox()
+      next.conversation.contact.profile_name = 'Other workspace contact'
+      await nextTick()
+      await release()
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      expect(view.text()).not.toContain('Page arrival')
+      expect(view.text()).toContain('Other workspace contact')
+    })
+
+    it('stops fetching before the local tab receives a shared workspace change', async () => {
+      const { cursors, release } = await missArrivals(1, 201, 'hold')
+      expect(cursors).toEqual([null, uid(103)])
+      const beforeSwitch = rendered()
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+      await release()
+      expect(cursors).toEqual([null, uid(103)])
+      expect(rendered()).toEqual(beforeSwitch)
+      expect(mocks.markRead).not.toHaveBeenCalled()
+    })
+
+    it('preserves unread activity through a failed page and repairs the gap on a later focus', async () => {
+      const { cursors, atReceipt, view } = await missArrivals(1, 101, 'fail')
+      expect(cursors).toEqual([null, uid(3)])
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      await view.get('[data-testid="omnichannel-message-viewport"]').trigger('scroll')
+      await vi.advanceTimersByTimeAsync(32)
+      await flushPromises()
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      await focusInbox()
+      expect(cursors.filter(cursor => cursor === uid(3))).toHaveLength(2)
+      expect(rendered()).toEqual(ids(1, 102))
+      expect(atReceipt).toEqual([ids(1, 102)])
+      expectAcknowledged(102)
+    })
+
+    it('keeps a local Messenger reply from acknowledging a missing arrival during history catch-up', async () => {
+      const page = savedPageResponse().data.data.accounts[1]!
+      const active = { data: { data: { accounts: [{
+        ...page, id: 'channel-account-selected', status: 'active',
+        config: { ...page.config, outbound_enabled: true }, capabilities: { text: true },
+        last_error: '', meta_subscription_reconciliation_required: false,
+      }] } } }
+      // The opening and focus reads must both allow the normal Messenger composer.
+      mocks.accounts.mockResolvedValueOnce(active).mockResolvedValueOnce(active)
+      try {
+        const { view, cursors, release, atReceipt } = await missArrivals(1, 201, 'hold')
+        expect(cursors).toEqual([null, uid(103)])
+        mocks.accounts.mockResolvedValue(active)
+
+        // The first refresh has fetched through 202. The next incoming row (203)
+        // is still missing when the server returns the staff member's reply (204).
+        const current = transcript(204, 204)
+        const reply = { message: {
+          ...current.data.data.messages[0]!.message,
+          direction: 'outgoing', status: 'sent', content: 'Staff reply during catch-up',
+        } }
+        current.data.data.messages[0] = reply
+        mocks.sendChannelMessage.mockResolvedValueOnce({ data: { data: reply } })
+        const fresh = deferred<unknown>()
+        // Finish the previous interval before 3, then hold the scheduled send refresh.
+        mocks.messages.mockResolvedValueOnce(transcript(2, 202)).mockReturnValueOnce(fresh.promise)
+        const composer = view.get('[data-testid="omnichannel-reply-composer"]')
+        expect(composer.attributes('disabled')).toBeUndefined()
+        await composer.setValue(reply.message.content)
+        await view.get('[data-testid="omnichannel-send-reply"]').trigger('click')
+        await flushPromises()
+        expect(mocks.sendChannelMessage).toHaveBeenCalledExactlyOnceWith('conversation-1', expect.objectContaining({
+          parts: [{ type: 'text', text: reply.message.content }],
+        }))
+        expect(rendered()).toContain(uid(204))
+        await vi.advanceTimersByTimeAsync(1)
+        await flushPromises()
+        expect(mocks.messages).toHaveBeenCalledTimes(2)
+        expect(mocks.markRead).not.toHaveBeenCalled()
+
+        await release()
+        expect(mocks.messages).toHaveBeenNthCalledWith(
+          3, 'conversation-1', { before: uid(3), limit: 100 }, 'organization-1',
+        )
+        expect(mocks.messages).toHaveBeenNthCalledWith(
+          4, 'conversation-1', { limit: 100 }, 'organization-1',
+        )
+        expect(rendered()).toEqual([...ids(1, 202), uid(204)])
+        await view.get('[data-testid="omnichannel-message-viewport"]').trigger('scroll')
+        await vi.advanceTimersByTimeAsync(32)
+        await flushPromises()
+        expect(mocks.markRead).not.toHaveBeenCalled()
+
+        fresh.resolve(current)
+        await flushPromises()
+        expect(rendered()).toEqual(ids(1, 204))
+        expect(atReceipt).toEqual([ids(1, 204)])
+        expectAcknowledged(204)
+      } finally {
+        mocks.accounts.mockReset()
+        mocks.sendChannelMessage.mockReset()
+      }
+    })
+
+    it('rejects a repeated page without another request or a read receipt', async () => {
+      const { cursors, view } = await missArrivals(1, 101, 'repeat')
+      expect(cursors).toEqual([null, uid(3)])
+      await view.get('[data-testid="omnichannel-message-viewport"]').trigger('scroll')
+      await vi.advanceTimersByTimeAsync(350)
+      await flushPromises()
+      expect(cursors).toEqual([null, uid(3)])
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      expect(new Set(rendered()).size).toBe(rendered().length)
+    })
+  })
+
+  it('refreshes the open Messenger chat during sustained workspace activity', async () => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox()
+      const account = {
+        ...savedPageResponse().data.data.accounts[1],
+        id: conversation.channel_account_id,
+        last_error: '', meta_subscription_reconciliation_required: false,
+      }
+      mocks.accounts.mockResolvedValue({ data: { data: { accounts: [account] } } })
+      mocks.conversations.mockResolvedValue({
+        data: { data: { conversations: [{ ...conversation, channel: 'messenger' }], total: 1 } },
+      })
+      const view = await mountAndSelectConversation()
+      mocks.messages.mockClear()
+      mocks.messages.mockResolvedValue({
+        data: { data: { messages: [{ message: {
+          id: 'page-burst', direction: 'incoming', message_type: 'text',
+          content: 'Page message during the burst', status: 'received',
+          created_at: '2026-12-15T02:00:00Z',
+        } }], total: 1 } },
+      })
+
+      for (let i = 0; i < 3; i++) {
+        inboxActivityHandler?.({ type: 'channel_sync' })
+        await vi.advanceTimersByTimeAsync(100)
+      }
+      await flushPromises()
+      const transcript = view.get('[data-testid="omnichannel-message-viewport"]')
+      expect(transcript.text()).toContain('Page message during the burst')
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+
+      for (let i = 0; i < 6; i++) {
+        inboxActivityHandler?.({ type: 'new_message', payload: { direction: 'incoming' } })
+        await vi.advanceTimersByTimeAsync(100)
+      }
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(3)
+      expect(transcript.text().match(/Page message during the burst/g)).toHaveLength(1)
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('does not postpone an immediate focus catch-up when another sync arrives', async () => {
+    vi.useFakeTimers()
+    try {
+      setInbox()
+      await mountAndSelectConversation()
+      mocks.messages.mockClear()
+      inboxActivityHandler?.({ type: 'new_message' })
+      await vi.advanceTimersByTimeAsync(100)
+      window.dispatchEvent(new Event('focus'))
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(0)
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('coalesces an unexpired sync into the trailing read after a slow transcript', async () => {
+    vi.useFakeTimers()
+    try {
+      setInbox()
+      const view = await mountAndSelectConversation()
+      const first = deferred<unknown>()
+      const second = deferred<unknown>()
+      mocks.accounts.mockClear()
+      mocks.conversations.mockClear()
+      mocks.messages.mockClear().mockReturnValueOnce(first.promise).mockReturnValueOnce(second.promise)
+
+      inboxActivityHandler?.({ type: 'new_message' })
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(350)
+      // One sync is now queued. The next event starts a second timer.
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(50)
+      first.resolve({ data: { data: { messages: [], total: 0 } } })
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      // The trailing request covers both events and outlasts the old timer.
+      await vi.advanceTimersByTimeAsync(660)
+      second.resolve({
+        data: { data: { messages: [{ message: {
+          id: 'latest-before-read', direction: 'incoming', message_type: 'text',
+          content: 'Already in this response', status: 'received',
+          created_at: '2026-12-15T03:00:00Z',
+        } }], total: 1 } },
+      })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(600)
+      expect(view.get('[data-testid="omnichannel-message-viewport"]').text())
+        .toContain('Already in this response')
+      expect(mocks.accounts).toHaveBeenCalledTimes(2)
+      expect(mocks.conversations).toHaveBeenCalledTimes(2)
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('coalesces a pending event into manual refresh without swallowing the next event', async () => {
+    vi.useFakeTimers()
+    try {
+      setInbox()
+      const view = await mountAndSelectConversation()
+      mocks.accounts.mockClear()
+      mocks.conversations.mockClear()
+      mocks.messages.mockClear()
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(100)
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+      await vi.advanceTimersByTimeAsync(350)
+      expect(mocks.accounts).toHaveBeenCalledTimes(1)
+      expect(mocks.conversations).toHaveBeenCalledTimes(1)
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+
+      const next = deferred<unknown>()
+      mocks.messages.mockReturnValueOnce(next.promise)
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      await flushPromises()
+      inboxActivityHandler?.({ type: 'new_message' })
+      await vi.advanceTimersByTimeAsync(350)
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      next.resolve({ data: { data: { messages: [], total: 0 } } })
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(600)
+      expect(mocks.accounts).toHaveBeenCalledTimes(3)
+      expect(mocks.conversations).toHaveBeenCalledTimes(3)
+      expect(mocks.messages).toHaveBeenCalledTimes(3)
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('allows one catch-up for a covered event on failure and none after a workspace change', async () => {
+    vi.useFakeTimers()
+    try {
+      setInbox()
+      const view = await mountAndSelectConversation()
+      const refresh = () => view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      mocks.accounts.mockClear().mockRejectedValueOnce(new Error('Account read unavailable'))
+        .mockRejectedValueOnce(new Error('Still unavailable'))
+      mocks.conversations.mockClear()
+      mocks.messages.mockClear()
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await refresh()
+      await flushPromises()
+      await vi.advanceTimersByTimeAsync(1200)
+      await flushPromises()
+      expect(mocks.accounts).toHaveBeenCalledTimes(2)
+      expect(mocks.conversations).toHaveBeenCalledTimes(2)
+      expect(mocks.messages).not.toHaveBeenCalled()
+
+      const pending = deferred<unknown>()
+      mocks.accounts.mockReturnValueOnce(pending.promise)
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await refresh()
+      await flushPromises()
+      expect(mocks.accounts).toHaveBeenCalledTimes(3)
+      mocks.organizationStore.selectedOrgId = 'organization-2'
+      localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+      const next = setInbox()
+      next.conversation.contact.profile_name = 'Second workspace contact'
+      await nextTick()
+      pending.resolve(Promise.reject(new Error('Former workspace unavailable')))
+      await flushPromises()
+      const afterSwitch = mocks.accounts.mock.calls.length
+      expect(afterSwitch).toBe(4)
+      expect(view.text()).toContain('Second workspace contact')
+      await vi.advanceTimersByTimeAsync(1200)
+      await flushPromises()
+      expect(mocks.accounts).toHaveBeenCalledTimes(afterSwitch)
+      expect(mocks.messages).not.toHaveBeenCalled()
+      expect(view.text()).not.toContain('Customer One')
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps the pending transcript sync when loading a list page', async () => {
+    vi.useFakeTimers()
+    try {
+      const { conversation } = setInbox()
+      const first = { data: { data: { conversations: [conversation], total: 2 } } }
+      mocks.conversations.mockResolvedValue(first)
+      const view = await mountAndSelectConversation()
+      mocks.conversations.mockClear().mockResolvedValueOnce({
+        data: { data: { conversations: [{ ...conversation, id: 'next' }], total: 2 } },
+      })
+      mocks.messages.mockClear()
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(100)
+      await view.findAll('button').find(b => b.text().includes('Load more conversations'))!.trigger('click')
+      await flushPromises()
+      expect(mocks.messages).not.toHaveBeenCalled()
+      await vi.advanceTimersByTimeAsync(500)
+      await flushPromises()
+      expect(mocks.conversations.mock.calls.map(([params]) => params.page)).toEqual([2, 1])
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
+  })
+
+  async function exerciseSlowInboxReceipt(channel: 'whatsapp' | 'messenger', mode: 'live' | 'manual' | 'blur' | 'retry' | 'switch') {
+    vi.useFakeTimers()
+    const pending = deferred<unknown>()
+    const focus = vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    try {
+      const { conversation } = setInbox()
+      if (channel === 'messenger') {
+        const page = {
+          ...savedPageResponse().data.data.accounts[1],
+          id: conversation.channel_account_id,
+          last_error: '', meta_subscription_reconciliation_required: false,
+        }
+        mocks.accounts.mockResolvedValue({ data: { data: { accounts: [page] } } })
+      }
+      function publish(count: number) {
+        mocks.conversations.mockResolvedValue({
+          data: { data: { conversations: [{ ...conversation, channel, unread_count: count }], total: 1 } },
+        })
+        const messages = Array.from({ length: count }, (_, index) => ({ message: {
+          id: 'arrival-' + (index + 1), direction: 'incoming', message_type: 'text',
+          content: 'Live arrival ' + (index + 1), status: 'received',
+          created_at: '2026-12-16T03:00:0' + index + 'Z',
+        } }))
+        mocks.messages.mockResolvedValue({ data: { data: { messages, total: count } } })
+      }
+      publish(0)
+      const view = await mountAndSelectConversation()
+      const transcript = view.get('[data-testid="omnichannel-message-viewport"]')
+      const refresh = () => view.get('[aria-label="Refresh omnichannel inbox"]').trigger('click')
+      mocks.messages.mockClear()
+      expect(mocks.markRead).not.toHaveBeenCalled()
+      mocks.markRead.mockReturnValueOnce(pending.promise)
+      publish(1)
+      inboxActivityHandler?.({ type: 'channel_sync' })
+      if (mode === 'live' || mode === 'blur') await vi.advanceTimersByTimeAsync(300)
+      else await refresh()
+      await flushPromises()
+      expect(transcript.text()).toContain('Live arrival 1')
+      expect(mocks.markRead).toHaveBeenCalledTimes(1)
+      expect(mocks.markRead).toHaveBeenLastCalledWith('conversation-1', {
+        last_visible_message_id: 'arrival-1',
+      }, 'organization-1')
+
+      if (mode === 'switch') {
+        mocks.organizationStore.selectedOrgId = 'organization-2'
+        localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+        setInbox()
+        await flushPromises()
+        pending.resolve(Promise.reject(new Error('Previous workspace')))
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(900)
+        expect(view.text()).not.toContain('Live arrival 1')
+        expect(mocks.markRead).toHaveBeenCalledTimes(1)
+        expect(mocks.messages).toHaveBeenCalledTimes(1)
+      } else if (mode === 'retry') {
+        mocks.markRead.mockRejectedValueOnce(new Error('Still unavailable'))
+        pending.resolve(Promise.reject(new Error('Read receipt unavailable')))
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(1200)
+        await flushPromises()
+        expect(mocks.messages).toHaveBeenCalledTimes(2)
+        expect(mocks.markRead).toHaveBeenCalledTimes(2)
+      } else {
+        publish(2)
+        if (mode === 'manual') await refresh()
+        else {
+          inboxActivityHandler?.({ type: 'new_message' })
+          await vi.advanceTimersByTimeAsync(300)
+        }
+        await flushPromises()
+        // The user sees the next message before the first read request finishes.
+        expect(transcript.text()).toContain('Live arrival 2')
+        expect(mocks.markRead).toHaveBeenCalledTimes(1)
+        if (mode === 'blur') focus.mockReturnValue(false)
+        pending.resolve(channel === 'messenger' || mode === 'manual'
+          ? Promise.reject(new Error('Receipt timed out'))
+          : { data: { data: { unread_count: 0 } } })
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(900)
+        await flushPromises()
+        expect(transcript.text()).toContain('Live arrival 1')
+        expect(transcript.text()).toContain('Live arrival 2')
+        expect(mocks.messages).toHaveBeenCalledTimes(2)
+        expect(mocks.markRead).toHaveBeenCalledTimes(mode === 'blur' ? 1 : 2)
+        if (mode !== 'blur') {
+          expect(mocks.markRead).toHaveBeenLastCalledWith('conversation-1', {
+            last_visible_message_id: 'arrival-2',
+          }, 'organization-1')
+        }
+      }
+      expect(mocks.toastError).not.toHaveBeenCalled()
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      pending.resolve(undefined)
+      await flushPromises()
+      focus.mockRestore()
+      vi.useRealTimers()
+    }
+  }
+
+  it('shows the next WhatsApp arrival while the previous receipt is pending', async () => {
+    await exerciseSlowInboxReceipt('whatsapp', 'live')
+  })
+
+  it('shows the next Messenger arrival before an earlier receipt timeout', async () => {
+    await exerciseSlowInboxReceipt('messenger', 'live')
+  })
+
+  it('allows manual refresh during a held receipt without an extra catch-up on failure', async () => {
+    await exerciseSlowInboxReceipt('whatsapp', 'manual')
+  })
+
+  it('shows the second arrival but defers its receipt when the tab loses focus', async () => {
+    await exerciseSlowInboxReceipt('whatsapp', 'blur')
+  })
+
+  it('keeps one recovery read after a covered event and a failed receipt', async () => {
+    await exerciseSlowInboxReceipt('whatsapp', 'retry')
+  })
+
+  it('does not re-read an old conversation after a workspace switch and a failed receipt', async () => {
+    await exerciseSlowInboxReceipt('whatsapp', 'switch')
+  })
+
+  type ReceiptSwitch = 'rapid' | 'badge' | 'newer' | 'shared' | 'frame' | 'hidden' | 'workspace'
+
+  async function switchDuringReceipt(mode: ReceiptSwitch) {
+    vi.useFakeTimers()
+    const first = deferred<unknown>()
+    vi.spyOn(document, 'hasFocus').mockReturnValue(true)
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    try {
+      const { conversation, selectedAccount } = setInbox()
+      const page = {
+        ...savedPageResponse().data.data.accounts[1], id: 'review-page',
+        last_error: '', meta_subscription_reconciliation_required: false,
+      }
+      const other = { ...selectedAccount, id: 'other-phone', name: 'Other phone' }
+      mocks.accounts.mockResolvedValue({ data: { data: { accounts: [selectedAccount, page, other] } } })
+      function publish(count: number) {
+        const rows = [selectedAccount, page, other].map((account, index) => ({
+          ...conversation,
+          id: 'conversation-' + (index + 1),
+          channel: account.channel, channel_account_id: account.id,
+          unread_count: index === 0 ? count : Number(mode === 'rapid'),
+          contact_id: 'contact-' + (index + 1),
+          contact: { ...conversation.contact, id: 'contact-' + (index + 1), profile_name: 'Reader ' + (index + 1) },
+        }))
+        mocks.conversations.mockResolvedValue({ data: { data: { conversations: rows, total: rows.length } } })
+        mocks.messages.mockImplementation((id: string) => {
+          const length = id === conversation.id ? count : 1
+          const messages = Array.from({ length }, (_, i) => ({ message: {
+            id: id + '-item-' + (i + 1), direction: 'incoming', message_type: 'text',
+            content: 'Visible ' + id + ' item ' + (i + 1), status: 'received',
+            created_at: '2026-12-16T04:00:0' + i + 'Z',
+          } }))
+          return Promise.resolve({ data: { data: { messages, total: length } } })
+        })
+      }
+      publish(0)
+      const view = await mountAndSelectConversation()
+      const row = (n: number) => view.get('[data-testid="omnichannel-conversation"][data-conversation-id="conversation-' + n + '"]')
+      const badge = (n: number) => row(1).findAll('span').some(s => s.text() === String(n))
+      const open = async (n: number) => {
+        await row(n).trigger('click')
+        await flushPromises()
+        expect(view.get('[data-testid="omnichannel-message-viewport"]').text()).toContain('Visible conversation-' + n)
+      }
+      const arrival = async (count: number) => {
+        publish(count)
+        inboxActivityHandler?.({ type: 'new_message' })
+        await vi.advanceTimersByTimeAsync(300)
+        await flushPromises()
+      }
+      const read = { data: { data: { unread_count: 0 } } }
+      mocks.markRead.mockReturnValueOnce(first.promise).mockResolvedValue(read)
+      await arrival(1)
+      expect(badge(1)).toBe(true)
+      expect(mocks.markRead).toHaveBeenCalledExactlyOnceWith('conversation-1', {
+        last_visible_message_id: 'conversation-1-item-1',
+      }, 'organization-1')
+      if (mode === 'rapid' || mode === 'badge' || mode === 'newer') {
+        await open(2)
+        if (mode === 'rapid') await open(3)
+        if (mode === 'newer') await arrival(2)
+        first.resolve(read)
+        await flushPromises()
+        await vi.advanceTimersByTimeAsync(50)
+        if (mode === 'rapid') {
+          expect(mocks.markRead.mock.calls).toEqual([1, 2, 3].map(n => [
+            'conversation-' + n, { last_visible_message_id: 'conversation-' + n + '-item-1' }, 'organization-1',
+          ]))
+        } else {
+          expect(badge(1)).toBe(false)
+          if (mode === 'newer') expect(badge(2)).toBe(true)
+          expect(mocks.markRead).toHaveBeenCalledTimes(1)
+        }
+      } else {
+        if (mode !== 'shared') await arrival(2)
+        expect(mocks.markRead).toHaveBeenCalledTimes(1)
+        if (mode === 'hidden') visibility.mockReturnValue('hidden')
+        if (mode === 'workspace' || mode === 'shared') localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+        if (mode === 'workspace') {
+          mocks.organizationStore.selectedOrgId = 'organization-2'
+          setInbox()
+          await flushPromises()
+        }
+        first.resolve(read)
+        await flushPromises()
+        // The other tab can change storage after the cursor settles but before the next frame.
+        if (mode === 'frame') localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'organization-2')
+        await vi.advanceTimersByTimeAsync(50)
+        await flushPromises()
+        expect(mocks.markRead).toHaveBeenCalledTimes(1)
+        if (mode === 'hidden') {
+          visibility.mockReturnValue('visible')
+          document.dispatchEvent(new Event('visibilitychange'))
+          await vi.advanceTimersByTimeAsync(1)
+          await flushPromises()
+          expect(mocks.markRead).toHaveBeenCalledTimes(2)
+          expect(mocks.markRead).toHaveBeenLastCalledWith('conversation-1', {
+            last_visible_message_id: 'conversation-1-item-2',
+          }, 'organization-1')
+        }
+        if (mode === 'shared' || mode === 'workspace') expect(mocks.refreshUnread).not.toHaveBeenCalled()
+        if (mode === 'workspace') expect(view.text()).not.toContain('Visible conversation-1')
+      }
+      expect(mocks.toastError).not.toHaveBeenCalled()
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      first.resolve(undefined)
+      await flushPromises()
+      vi.useRealTimers()
+    }
+  }
+
+  it('posts the visible Messenger boundary when switching rapidly between two WhatsApp accounts', async () => {
+    await switchDuringReceipt('rapid')
+  })
+
+  it('clears the unchanged original row after switching away before its receipt settles', async () => {
+    await switchDuringReceipt('badge')
+  })
+
+  it('does not refresh the previous workspace after another tab changes the saved selection', async () => {
+    await switchDuringReceipt('shared')
+  })
+
+  it('checks the saved workspace again before a queued receipt runs on the next frame', async () => {
+    await switchDuringReceipt('frame')
+  })
+
+  it('keeps a newer unread count on a different thread after the original receipt succeeds', async () => {
+    await switchDuringReceipt('newer')
+  })
+
+  it('defers the newest receipt while hidden and resumes on visibility change', async () => {
+    await switchDuringReceipt('hidden')
+  })
+
+  it('drops the queued receipt after selecting a different workspace', async () => {
+    await switchDuringReceipt('workspace')
+  })
+
+  it('queues just one follow-up when sustained activity overlaps a slow message read', async () => {
+    vi.useFakeTimers()
+    try {
+      setInbox()
+      await mountAndSelectConversation()
+      const pending = deferred<unknown>()
+      mocks.messages.mockClear().mockImplementationOnce(() => pending.promise)
+      inboxActivityHandler?.({ type: 'new_message' })
+      await vi.advanceTimersByTimeAsync(300)
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+
+      for (let i = 0; i < 9; i++) {
+        inboxActivityHandler?.({ type: 'channel_sync' })
+        await vi.advanceTimersByTimeAsync(100)
+      }
+      expect(mocks.messages).toHaveBeenCalledTimes(1)
+      pending.resolve({ data: { data: { messages: [], total: 0 } } })
+      await flushPromises()
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+      await vi.advanceTimersByTimeAsync(300)
+      expect(mocks.messages).toHaveBeenCalledTimes(2)
+    } finally {
+      wrapper?.unmount()
+      wrapper = null
+      vi.useRealTimers()
+    }
   })
 
   it('refreshes on inbox activity, follows the bottom only when the reader is already near it', async () => {

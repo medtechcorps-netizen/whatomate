@@ -130,7 +130,7 @@ const definitions: Record<IntegrationProvider, IntegrationDefinition> = {
       "WhatsApp Cloud API",
       "Embedded signup",
       "Meta webhooks",
-      "Instagram / Messenger relay",
+      "Instagram and Messenger",
       "Business calling",
     ],
     connectLabel: "Connect with Meta",

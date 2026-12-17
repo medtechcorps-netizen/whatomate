@@ -26,7 +26,8 @@ import {
   Unplug,
 } from 'lucide-vue-next'
 import PageHeader from '@/components/shared/PageHeader.vue'
-import { Button } from '@/components/ui/button'
+import { Button, buttonVariants } from '@/components/ui/button'
+import { cn } from '@/lib/utils'
 import { Input } from '@/components/ui/input'
 import { Badge } from '@/components/ui/badge'
 import {
@@ -50,7 +51,7 @@ import { useAuthStore } from '@/stores/auth'
 import { useOrganizationsStore } from '@/stores/organizations'
 import { useOmnichannelUnreadStore } from '@/stores/omnichannelUnread'
 import { i18n } from '@/i18n'
-import { getErrorMessage, unwrapItemResponse, unwrapListResponse } from '@/lib/api-utils'
+import { getErrorMessage, unwrapItemResponse, unwrapListResponse, unwrapResponse } from '@/lib/api-utils'
 import {
   effectiveAIIsAllowed,
   type ContactIdentityReviewEffectiveState,
@@ -126,6 +127,39 @@ interface InboxMessageEnvelope {
   }>
 }
 
+interface ChannelSendResult extends InboxMessageEnvelope {
+  idempotent?: boolean
+  message: InboxMessage & { organization_id?: string; inbox_conversation_id?: string }
+  outbox_job?: {
+    organization_id: string
+    channel_account_id: string
+    conversation_id: string
+    message_id?: string
+    idempotency_key: string
+  }
+}
+
+function confirmsPreviousSend(
+  result: ChannelSendResult,
+  conversation: InboxConversation,
+  organizationId: string,
+  key: string,
+) {
+  const { message, outbox_job: job } = result
+  // A saved job can outlive a failed lookup of its message. Keep the key
+  // until both identify the same outgoing reply in this conversation.
+  return typeof message?.id === 'string' && /^[a-f0-9]{8}-(?:[a-f0-9]{4}-){3}[a-f0-9]{12}$/i.test(message.id)
+    && message.id !== '00000000-0000-0000-0000-000000000000'
+    && message.organization_id === organizationId
+    && message.inbox_conversation_id === conversation.id
+    && message.direction === 'outgoing' && message.message_type === 'text'
+    && typeof message.content === 'string' && message.content.trim().length > 0
+    && typeof message.created_at === 'string' && Number.isFinite(Date.parse(message.created_at))
+    && ['pending', 'sent', 'delivered', 'read', 'failed'].includes(message.status)
+    && job?.organization_id === organizationId && job.channel_account_id === conversation.channel_account_id
+    && job.conversation_id === conversation.id && job.message_id === message.id && job.idempotency_key === key
+}
+
 interface LegacyWhatsAppMessage {
   id: string
   direction: 'incoming' | 'outgoing'
@@ -149,10 +183,11 @@ const authStore = useAuthStore()
 const organizationsStore = useOrganizationsStore()
 const omnichannelUnreadStore = useOmnichannelUnreadStore()
 const loading = ref(true)
+const workspaceReadUnavailable = ref(false)
 const loadingMessages = ref(false)
 const loadingMore = ref(false)
+const filtering = ref(false)
 const loadingOlderMessages = ref(false)
-const sending = ref(false)
 const aiStateUpdating = ref(false)
 const isIdentityReviewOpen = ref(false)
 const showConnect = ref(false)
@@ -176,7 +211,6 @@ const channelFilter = ref<ChannelType | 'all'>('all')
 // the default list is unchanged.
 const unreadOnly = ref(false)
 const search = ref('')
-const composer = ref('')
 const createdConnection = ref<CreatedConnection | null>(null)
 const metaMessengerSelection = ref<MetaMessengerSelection | null>(null)
 const selectedMetaMessengerPageKey = ref('')
@@ -186,6 +220,7 @@ const metaMessengerMissingPage = ref(false)
 const messengerReconnectError = ref<string | null>(null)
 const messengerSaveReview = ref<{
   recheckLater?: boolean
+  activation?: true
   confirmedSubscription?: 'subscribed' | 'unsubscribed'
   supportReference?: string
   pageId: string
@@ -207,7 +242,13 @@ const reviewedMessengerAccount = computed(() => {
       )
     : undefined
 })
+// Account checks and normal Inbox reads can overlap in either order.
+// Retain the most recent successful snapshot. Failed requests do not supersede it.
+let accountRequestSequence = 0
 let accountListRevision = 0
+// Inbox reads are serialized. Keep the affected approval tied to the in-flight
+// read so closing the review cannot allow another click on the old pending row.
+const inboxAccountRead = ref<{ revision: number; approvalId?: string }>()
 const metaMessengerReconnectTarget = ref<Pick<ChannelAccount, 'id' | 'name'> | null>(null)
 const metaMessengerAvailability = ref<'loading' | 'ready' | 'unavailable' | 'error'>('loading')
 const metaMessengerOnboardingReady = computed(() => metaMessengerAvailability.value === 'ready')
@@ -224,6 +265,7 @@ const bookingSettingsSaving = ref(false)
 const bookingSettingsError = ref('')
 let bookingSettingsRequest = 0
 const conversationPage = ref(1)
+let firstPageSize = 0
 const conversationTotal = ref(0)
 const messageTotal = ref(0)
 const newAccount = reactive({
@@ -241,6 +283,16 @@ const canManageIntegrations = computed(() => authStore.hasPermission('settings.i
 const canManageMetaMessenger = computed(
   () => canManageAccounts.value && canManageIntegrations.value,
 )
+const messengerAdapterLabel = computed(() => {
+  if (!canManageMetaMessenger.value) return i18n.global.t('accounts.messengerPagePicker.setupPermission')
+  if (needsMessengerSaveCheck()) return i18n.global.t('accounts.messengerPagePicker.checkConnections')
+  switch (metaMessengerAvailability.value) {
+    case 'ready': return 'Facebook Login for Business'
+    case 'loading': return i18n.global.t('accounts.messengerPagePicker.checking')
+    case 'error': return i18n.global.t('accounts.messengerPagePicker.setupFailed')
+    default: return i18n.global.t('accounts.messengerPagePicker.setupUnavailable')
+  }
+})
 const canReconcileMetaMessenger = computed(
   () => canManageMetaMessenger.value && canDeleteAccounts.value,
 )
@@ -277,12 +329,17 @@ let stopInboxActivity: (() => void) | null = null
 let stopConnectionState: (() => void) | null = null
 let pollTimer: number | null = null
 let syncDebounceTimer: number | null = null
-let filterDebounceTimer: number | null = null
+const filterDebounceTimer = ref<number | null>(null)
 let refreshInFlight = false
-let refreshQueued = false
-let organizationReloadQueued = false
+type RefreshSource = 'background' | 'manual'
+let refreshQueued: RefreshSource | false = false
+let appendQueued = false
+let reloadQueued = false
 let viewMounted = false
 let conversationViewSequence = 0
+// A local send can append a message without fetching the preceding arrivals.
+let lastTranscriptMessageID: string | undefined
+let transcriptGapSequence: number | null = null
 let conversationProjectionGeneration = 0
 let organizationGeneration = 0
 let messageViewportScrollFrame: number | null = null
@@ -290,8 +347,9 @@ let messagesContentResizeObserver: ResizeObserver | null = null
 let messagesContentObservedHeight = 0
 let messageViewportFollowingBottom = true
 let pendingBottomScroll: { viewport: HTMLElement; top: number } | null = null
-let readCursorInFlightKey: string | null = null
-let readCursorCheckQueued = false
+// Serialize each conversation's receipts independently. A delayed response in one
+// thread must not suppress a visible read in a different thread.
+const pendingReadCursors = new Map<string, { recheck: boolean }>()
 let metaMessengerContextVersion = 0
 let metaMessengerStatusSequence = 0
 let metaInstagramStatusSequence = 0
@@ -380,42 +438,53 @@ async function markOpenConversationRead(
     conversation.unread_count <= 0
     || !canReadConversations.value
     || !lastVisibleMessageID
+    // A reply may already be visible while an earlier arrival is still in flight.
+    || lastVisibleMessageID !== lastTranscriptMessageID
+    || transcriptGapSequence === viewSequence
     || !isCurrentConversationView(viewSequence, conversation.id, organizationContext)
   ) return
 
-  const cursorKey = `${organizationContext.generation}:${conversation.id}:${lastVisibleMessageID}`
-  if (readCursorInFlightKey !== null) {
-    readCursorCheckQueued = true
+  // A queued animation frame can run after another tab changes the workspace.
+  const owner = captureChannelReadOwner(organizationContext)
+  if (!owner?.ownsRow(conversation)) return
+  const pending = pendingReadCursors.get(conversation.id)
+  if (pending) {
+    pending.recheck = true
     return
   }
 
-  const organizationId = organizationContext.organizationId
+  const { organizationId } = owner
   const userId = authStore.user?.id
-  if (!organizationId) return
-  readCursorInFlightKey = cursorKey
+  const postedSnapshot = selectedConversation.value
+  const request = { recheck: false }
+  pendingReadCursors.set(conversation.id, request)
   try {
     const response = await channelsService.markRead(conversation.id, {
       last_visible_message_id: lastVisibleMessageID,
     }, organizationId)
-    // Refresh the still-active tenant even if the operator changed threads while
-    // the POST was in flight. A no-op cursor advance emits no websocket event.
+    if (!owner.isCurrent() || !canReadConversations.value) return
+    // A no-op cursor advance emits no websocket event.
     refreshOmnichannelUnread(organizationId, userId)
-    if (!isCurrentConversationView(viewSequence, conversation.id, organizationContext)) return
+    const selected = selectedConversation.value
+    if (selected?.id === conversation.id && (
+      !isCurrentConversationView(viewSequence, conversation.id, organizationContext)
+      || selected !== postedSnapshot || messages.value.at(-1)?.id !== lastVisibleMessageID
+    )) return
     const payload = response?.data?.data ?? response?.data
     if (Number.isSafeInteger(payload?.unread_count) && payload.unread_count >= 0) {
       const unreadCount = payload.unread_count as number
-      conversation.unread_count = unreadCount
+      // After navigation only the exact row we posted can accept the count.
+      // A new list can arrive before its transcript, even for the same ID.
       const listed = conversations.value.find(item => item.id === conversation.id)
-      if (listed) listed.unread_count = unreadCount
-      if (selectedConversation.value?.id === conversation.id) {
-        selectedConversation.value.unread_count = unreadCount
-      }
+      if (listed && listed === postedSnapshot) listed.unread_count = unreadCount
+      if (selected && selected === postedSnapshot) selected.unread_count = unreadCount
     }
   } finally {
-    if (readCursorInFlightKey === cursorKey) readCursorInFlightKey = null
-    if (readCursorCheckQueued && viewMounted) {
-      readCursorCheckQueued = false
-      scheduleMessageViewportReadCheck()
+    if (pendingReadCursors.get(conversation.id) === request) {
+      pendingReadCursors.delete(conversation.id)
+      if (request.recheck && viewMounted && owner.isCurrent() && selectedConversation.value?.id === conversation.id) {
+        scheduleMessageViewportReadCheck()
+      }
     }
   }
 }
@@ -491,22 +560,24 @@ const canSendWhatsAppText = computed(
     selectedAccount.value?.capabilities?.service_window === true &&
     whatsappServiceWindowOpen.value,
 )
-const whatsappReplyUnavailableReason = computed(() => {
+const openWhatsAppLabel = computed(() => i18n.global.t('chat.composer.whatsappHelp.open'))
+const whatsappReplyHelp = computed(() => {
+  if (canSendWhatsAppText.value) return i18n.global.t('chat.composer.whatsappHelp.active')
   if (!canManageConversations.value || !authStore.hasPermission('chat', 'write')) {
-    return 'You need both conversation and chat reply permission to send from this inbox.'
+    return i18n.global.t('chat.composer.whatsappHelp.permission')
   }
   if (selectedAccount.value?.provider !== 'meta_legacy') {
-    return 'Open WhatsApp to reply safely; this conversation is not backed by the native WhatsApp adapter.'
+    return i18n.global.t('chat.composer.whatsappHelp.provider')
   }
   if (
     selectedAccount.value?.config?.reply_route !== 'chat' ||
     selectedAccount.value?.config?.legacy_read_only !== true ||
     selectedAccount.value?.config?.outbound_enabled !== false
   ) {
-    return 'Open WhatsApp to reply safely; this native conversation has an incompatible routing configuration.'
+    return i18n.global.t('chat.composer.whatsappHelp.routing')
   }
   if (selectedAccount.value?.status !== 'active') {
-    return 'This WhatsApp account is not active. Open WhatsApp to review the connection.'
+    return i18n.global.t('chat.composer.whatsappHelp.inactive')
   }
   if (
     selectedAccount.value?.capabilities?.legacy_text_reply_endpoint !== true ||
@@ -514,12 +585,12 @@ const whatsappReplyUnavailableReason = computed(() => {
     selectedAccount.value?.capabilities?.replies !== true ||
     selectedAccount.value?.capabilities?.service_window !== true
   ) {
-    return 'Open WhatsApp to reply safely; this connection does not advertise every required reply capability.'
+    return i18n.global.t('chat.composer.whatsappHelp.capability')
   }
   if (!whatsappServiceWindowOpen.value) {
-    return 'The service window is closed. Open WhatsApp to send an approved template.'
+    return i18n.global.t('chat.composer.whatsappHelp.closed')
   }
-  return 'This WhatsApp adapter does not currently support text replies from the Omnichannel inbox.'
+  return i18n.global.t('chat.composer.whatsappHelp.unavailable')
 })
 const canControlConversationAI = computed(
   () =>
@@ -546,6 +617,76 @@ const conversationAIControlLabel = computed(() => {
 const selectedThreadsTarget = computed(() =>
   threadsPublicEngagementTarget(selectedConversation.value),
 )
+// Keep unsent text in this mounted Inbox only. A refreshed row is still the
+// same destination until its account, contact or provider target changes.
+function replyDestination(row: InboxConversation) {
+  return JSON.stringify([
+    row.organization_id, row.id, row.channel, row.channel_account_id, row.contact_id,
+    row.external_conversation_id, threadsPublicEngagementTarget(row)?.engagementType,
+    // Match the fallback order used by contactExternalID and contactAddress.
+    row.contact_identity?.external_id || row.contact?.phone_number || '',
+    row.contact_identity?.address || row.contact?.phone_number || '',
+  ])
+}
+const destination = computed(() => selectedConversation.value ? replyDestination(selectedConversation.value) : '')
+interface ReplyReview {
+  text: string
+  status: 'unconfirmed' | 'not-sent' | 'check-first'
+  requestKey?: string
+}
+interface InboxDraft {
+  conversationId: string
+  accountId: string
+  edit?: { text: string }
+  review: Map<string, ReplyReview>
+}
+const drafts = reactive(new Map<string, InboxDraft>())
+const currentDraft = computed(() => drafts.get(destination.value))
+const composer = computed({
+  get: () => currentDraft.value?.edit?.text ?? '',
+  set(text: string) {
+    const row = selectedConversation.value
+    if (!row) return
+    if (!currentDraft.value) {
+      if (!text) return
+      drafts.set(destination.value, {
+        conversationId: row.id, accountId: row.channel_account_id, review: new Map(),
+      })
+    }
+    // A fresh object distinguishes editing and retyping the exact same text.
+    currentDraft.value!.edit = text ? { text } : undefined
+  },
+})
+const replyReviews = computed(() => Array.from(currentDraft.value?.review.values() ?? []))
+const checkBeforeResending = computed(() =>
+  currentDraft.value?.review.get(composer.value.trim())?.status === 'check-first',
+)
+
+// Back, search, filters and partial pages do not prove that a conversation
+// disappeared. Drop a draft on removal, changed recipient or revoked access.
+function reconcileDrafts(rows: InboxConversation[], complete: boolean, confirmingId?: string) {
+  if (!drafts.size) return
+  const found = new Map(rows.map(row => [row.id, row]))
+  for (const [key, draft] of drafts) {
+    const row = found.get(draft.conversationId)
+    if (row ? replyDestination(row) !== key : complete && draft.conversationId !== confirmingId) drafts.delete(key)
+  }
+}
+function forgetAccountDrafts(id: string) {
+  for (const [key, draft] of drafts) {
+    if (draft.accountId === id) drafts.delete(key)
+  }
+}
+watch([activeOrganizationId, () => authStore.user?.id, canReadConversations, canManageConversations,
+  () => authStore.user?.role?.id ?? authStore.user?.role_id,
+  () => authStore.hasPermission('chat', 'write'), () => authStore.hasPermission('contacts', 'read')],
+  () => drafts.clear(), { flush: 'sync' })
+
+// Keep one flight per retry scope, including when a customer is reselected.
+const inFlight = reactive(new Set<string>())
+const sendScope = computed(() => JSON.stringify([activeOrganizationId.value, selectedConversation.value?.id]))
+const sending = computed(() => inFlight.has(sendScope.value))
+
 const threadsPublicReplyReady = computed(() =>
   threadsPublicEngagementAccountReady(
     selectedAccount.value,
@@ -563,6 +704,40 @@ const canSendText = computed(() => {
     selectedAccount.value?.config?.outbound_enabled === true &&
     selectedAccount.value?.capabilities?.text !== false
   )
+})
+const conversationSearchLabel = computed(() => i18n.global.t('chat.composer.inbox.search'))
+const replyShortcut = computed(() => i18n.global.t('chat.composer.inbox.shortcut'))
+const replyEntryLabel = computed(() => {
+  switch (selectedConversation.value?.channel) {
+    case 'whatsapp':
+      return i18n.global.t('chat.composer.inbox.whatsapp')
+    case 'threads':
+      if (threadsPublicReplyReady.value) return i18n.global.t('chat.composer.inbox.publicThread')
+      return selectedThreadsTarget.value
+        ? i18n.global.t('chat.composer.inbox.unsupportedThread')
+        : i18n.global.t('chat.composer.inbox.selectThread')
+    case 'tiktok':
+      return i18n.global.t('chat.composer.inbox.tiktokNeedsApproval')
+    default:
+      if (canSendText.value) return i18n.global.t('chat.typeMessage')
+      return selectedAccount.value?.config?.outbound_enabled !== true
+        ? i18n.global.t('chat.composer.inbox.approvalRequired')
+        : i18n.global.t('chat.composer.inbox.unsupportedText')
+  }
+})
+const sendReplyLabel = computed(() => {
+  switch (selectedConversation.value?.channel) {
+    case 'whatsapp':
+      return i18n.global.t('chat.composer.inbox.sendWhatsApp')
+    case 'threads':
+      return threadsPublicReplyReady.value
+        ? i18n.global.t('chat.composer.inbox.sendPublic')
+        : i18n.global.t('chat.composer.inbox.threadUnavailable')
+    case 'tiktok':
+      return i18n.global.t('chat.composer.inbox.tiktokUnavailable')
+    default:
+      return i18n.global.t('chat.send')
+  }
 })
 const activeCount = computed(() => accounts.value.filter(accountReadyForOutbound).length)
 const attentionCount = computed(() =>
@@ -646,7 +821,8 @@ function managedMetaActivationDisabled(account: ChannelAccount) {
   if (managedMetaActionBusy(account)) return true
   if (!isManagedMetaMessenger(account)) return false
   // The last known healthy row can predate an approval that already committed.
-  return needsMessengerSaveCheck(account) || Boolean(metaMessengerNeedsSubscriptionReconciliation(account))
+  return inboxAccountRead.value?.approvalId === account.id ||
+    needsMessengerSaveCheck(account) || Boolean(metaMessengerNeedsSubscriptionReconciliation(account))
 }
 
 function approveManagedMeta(account: ChannelAccount) {
@@ -828,10 +1004,25 @@ function normalizeLegacyWhatsAppMessage(message: LegacyWhatsAppMessage): InboxMe
   return { ...message, content }
 }
 
+const outboundProgress = ['pending', 'sent', 'delivered', 'read']
+
+function deliveryStatus(current: InboxMessage, next: string) {
+  const rank = outboundProgress.indexOf(next)
+  if (current.direction === 'outgoing' && rank >= 0 && outboundProgress.indexOf(current.status) > rank) {
+    return current.status
+  }
+  return next
+}
+
+function mergeTranscriptRow(current: InboxMessage | undefined, row: InboxMessage) {
+  if (current && row.direction === 'outgoing') row.status = deliveryStatus(current, row.status)
+  return row
+}
+
 function upsertInboxMessage(message: InboxMessage) {
-  const existingIndex = messages.value.findIndex(item => item.id === message.id)
-  if (existingIndex >= 0) {
-    messages.value.splice(existingIndex, 1, message)
+  const existing = messages.value.find(item => item.id === message.id)
+  if (existing) {
+    existing.status = deliveryStatus(existing, message.status)
   } else {
     messages.value.push(message)
     messageTotal.value = Math.max(messageTotal.value + 1, messages.value.length)
@@ -916,6 +1107,44 @@ function startMessagesContentResizeObserver(
   observer.observe(content)
 }
 
+// Only overlay a reply on a request that started before its confirmation.
+// Leave the rest of a filtered or paginated response intact.
+const repliesDuringRefresh = new Map<string, { message: InboxMessage, paused: boolean }>()
+
+function withConfirmedReply(row: InboxConversation) {
+  const change = repliesDuringRefresh.get(replyDestination(row))
+  if (!change) return row
+  const { message, paused } = change
+  if (row.last_message_at && compareMessageIngestionOrder(
+    { id: message.id, created_at: row.last_message_at }, message,
+  ) > 0) return row
+  return {
+    ...row,
+    last_message_preview: message.content,
+    last_message_at: message.created_at,
+    ...(paused ? { ai_paused: true, ai_pause_reason: 'human_reply' } : {}),
+  }
+}
+
+function acceptReply(conversation: InboxConversation, message: InboxMessage, replay: boolean, paused: boolean) {
+  const alreadyVisible = messages.value.some(item => item.id === message.id)
+  const oldest = messages.value[0]
+  const latest = messages.value[messages.value.length - 1]
+  const outsidePage = hasOlderMessages.value && oldest && compareMessageIngestionOrder(message, oldest) < 0
+  const behindLatest = latest && compareMessageIngestionOrder(message, latest) < 0
+  const current = selectedConversation.value
+  const previewChanged = current !== conversation && (
+    current?.last_message_at !== conversation.last_message_at ||
+    current?.last_message_preview !== conversation.last_message_preview
+  )
+  if (!outsidePage && (!alreadyVisible || conversation.channel === 'whatsapp')) upsertInboxMessage(message)
+  if (replay || alreadyVisible || behindLatest || previewChanged || outsidePage) return false
+  updateLocalConversationPreview(conversation.id, message)
+  if (paused) updateLocalConversationAIState(conversation.id, true, 'human_reply')
+  if (refreshInFlight) repliesDuringRefresh.set(replyDestination(conversation), { message, paused })
+  return true
+}
+
 function updateLocalConversationPreview(conversationId: string, message: InboxMessage) {
   const apply = (conversation: InboxConversation) => {
     conversation.last_message_preview = message.content
@@ -966,12 +1195,26 @@ function replaceLocalConversationSnapshot(
   conversationId: string,
   snapshot: InboxConversation,
 ) {
+  reconcileDrafts([snapshot], false)
   const index = conversations.value.findIndex(conversation => conversation.id === conversationId)
   if (index >= 0) conversations.value[index] = snapshot
   if (selectedConversation.value?.id === conversationId) selectedConversation.value = snapshot
 }
 
-function publishChannelAccounts(rows: ChannelAccount[]) {
+function publishChannelAccounts(rows: ChannelAccount[], revision: number) {
+  if (revision < accountListRevision) return
+  accountListRevision = revision
+  const current = new Map(rows.map(row => [row.id, row]))
+  for (const previous of accounts.value) {
+    const next = current.get(previous.id)
+    if (!next || next.channel !== previous.channel || next.provider !== previous.provider
+      || next.external_account_id !== previous.external_account_id
+      || ['suspended', 'disconnected'].includes(next.status)
+      || (previous.config?.outbound_enabled === true && next.config?.outbound_enabled === false)
+      || (previous.capabilities?.legacy_text_reply_endpoint === true && next.capabilities?.legacy_text_reply_endpoint === false)) {
+      forgetAccountDrafts(previous.id)
+    }
+  }
   accounts.value = rows
   if (settingsAccount.value) {
     settingsAccount.value = rows.find(account => account.id === settingsAccount.value?.id) ?? null
@@ -987,6 +1230,7 @@ async function checkSavedMessengerPage(manual = false) {
     if (manual) toast.error('Check the active workspace', 'Return to this workspace and reload before checking connections.')
     return
   }
+  const accountRevision = ++accountRequestSequence
   review.state = 'checking'
   try {
     // Selection and reconciliation can both commit before the response reaches us.
@@ -995,11 +1239,10 @@ async function checkSavedMessengerPage(manual = false) {
     if (!owner.isCurrent() || messengerSaveReview.value !== review || !canManageMetaMessenger.value) return
     const rows = unwrapItemResponse<{ accounts?: ChannelAccount[] }>(response)?.accounts
     if (!Array.isArray(rows) || !rows.every(owner.ownsRow)) return
-    // A normal inbox refresh started before this check must not overwrite its result.
-    accountListRevision++
-    publishChannelAccounts(rows)
+    publishChannelAccounts(rows, accountRevision)
     if (review.confirmedSubscription) {
-      const current = rows.find(row => row.id === review.reconnectAccountId)
+      // A newer Inbox read may already have supplied the current subscription status.
+      const current = accounts.value.find(row => row.id === review.reconnectAccountId)
       if (!current) {
         if (review.confirmedSubscription === 'unsubscribed') messengerSaveReview.value = null
         return
@@ -1014,6 +1257,10 @@ async function checkSavedMessengerPage(manual = false) {
       if (!manual || current.meta_subscription_reconciliation_required !== true) return
       delete review.confirmedSubscription
     }
+    const inbox = inboxAccountRead.value
+    if (review.activation && review.reconnectAccountId && inbox && inbox.revision > accountRevision) {
+      inbox.approvalId = review.reconnectAccountId
+    }
     review.state = 'checked'
     if (manual) review.recheckLater = false
   } catch {
@@ -1023,20 +1270,43 @@ async function checkSavedMessengerPage(manual = false) {
   }
 }
 
-async function load(silent = false, append = false) {
+async function load(silent = false, append = false, source: RefreshSource = 'background') {
+  if (silent && filterDebounceTimer.value !== null) return
   if (refreshInFlight) {
     // Realtime events can arrive while the canonical fetch is in flight. Keep
     // one trailing refresh instead of silently dropping the newest state.
-    if (!append) refreshQueued = true
+    // Background activity must not downgrade a queued staff refresh.
+    if (!append && refreshQueued !== 'manual') refreshQueued = source
     return
   }
   const organizationContext = captureOrganizationContext()
   const owner = captureChannelReadOwner(organizationContext)
-  if (!owner) return
+  if (!owner) {
+    // A tab can be waiting for another workspace selection to settle.
+    if (loading.value) workspaceReadUnavailable.value = true
+    return
+  }
+  // A focus or poll refresh can be the first valid read after a switch.
+  const openingWorkspace = loading.value
+  const resumesWorkspace = workspaceReadUnavailable.value
+  workspaceReadUnavailable.value = false
   const projectionGeneration = conversationProjectionGeneration
-  const accountRevision = accountListRevision
+  const accountRevision = ++accountRequestSequence
+  inboxAccountRead.value = { revision: accountRevision }
   refreshInFlight = true
-  if (!silent) loading.value = true
+  // Focus or polling may be the first read after a workspace selection settles.
+  // Finish a waiting search as a fresh first page, even on that recovery path.
+  const filterRead = !append && filtering.value
+  if (filterRead) silent = false
+  // A full read dispatched after a committed event already covers that event.
+  // Appending a page doesn't refresh page one or the selected transcript.
+  const coversPendingSync = silent && !append && syncDebounceTimer !== null
+  let syncComplete = false
+  if ((filterRead || coversPendingSync) && syncDebounceTimer !== null) {
+    window.clearTimeout(syncDebounceTimer)
+    syncDebounceTimer = null
+  }
+  if (!silent && !filterRead) loading.value = true
   if (append) loadingMore.value = true
   try {
     const page = append ? conversationPage.value + 1 : 1
@@ -1049,49 +1319,79 @@ async function load(silent = false, append = false) {
       channelsService.accounts(owner),
       channelsService.conversations(conversationParams, owner),
     ])
-    if (
-      !owner.isCurrent()
-      || projectionGeneration !== conversationProjectionGeneration
-    ) return
-    if (accountResult.status === 'rejected') throw accountResult.reason
-    if (accountRevision === accountListRevision) {
-      const rows = unwrapListResponse<ChannelAccount>(accountResult.value, 'accounts')
-      if (!rows.every(owner.ownsRow)) return
-      publishChannelAccounts(rows)
+    if (!owner.isCurrent()) return
+    // A change to the conversation filter cannot supersede a Page status check.
+    if (accountResult.status === 'rejected') {
+      if (projectionGeneration !== conversationProjectionGeneration) return
+      throw accountResult.reason
     }
+    if (accountRevision > accountListRevision) {
+      // A missing list is not a verified empty list. Keep the last known Page in that case.
+      const payload = unwrapResponse<ChannelAccount[] | { accounts?: ChannelAccount[] }>(accountResult.value)
+      const rows = Array.isArray(payload) ? payload : payload?.accounts
+      if (!Array.isArray(rows) || !rows.every(owner.ownsRow)) return
+      publishChannelAccounts(rows, accountRevision)
+    }
+    inboxAccountRead.value = undefined
+    if (projectionGeneration !== conversationProjectionGeneration) return
     if (conversationResult.status === 'rejected') {
-      if (!silent) toast.error('Conversations could not be loaded', getErrorMessage(conversationResult.reason))
+      if (!silent || source === 'manual') {
+        toast.error('Conversations could not be loaded', getErrorMessage(conversationResult.reason))
+      }
       return
     }
     const conversationResponse = conversationResult.value
-    const incoming = unwrapListResponse<InboxConversation>(conversationResponse, 'conversations')
-    if (!incoming.every(owner.ownsRow)) return
+    if (source === 'manual') {
+      const payload = unwrapResponse<{ conversations?: InboxConversation[], total?: number }>(conversationResponse)
+      if (!Array.isArray(payload?.conversations) || typeof payload.total !== 'number'
+        || !Number.isSafeInteger(payload.total) || payload.total < 0) {
+        toast.error('Conversations could not be loaded', 'The conversation list was incomplete. Please refresh again.')
+        return
+      }
+    }
+    const receivedRows = unwrapListResponse<InboxConversation>(conversationResponse, 'conversations')
+    if (!receivedRows.every(owner.ownsRow)) return
+    const incoming = receivedRows.map(withConfirmedReply)
     const incomingIDs = new Set(incoming.map((item) => item.id))
+    const previousTotal = conversationTotal.value
     conversationTotal.value = totalFromResponse(conversationResponse)
+    const total = conversationResponse?.data?.data?.total ?? conversationResponse?.data?.total
+    const complete = !append && !conversationParams.channel && !conversationParams.search && !conversationParams.unread
+      && Number.isSafeInteger(total) && total === incoming.length && total === incomingIDs.size
+    reconcileDrafts(incoming, complete, silent ? selectedConversation.value?.id : undefined)
     if (append) {
       conversations.value = [
         ...conversations.value.filter((item) => !incomingIDs.has(item.id)),
         ...incoming,
       ]
       conversationPage.value = page
-    } else if (silent) {
-      conversations.value = [
-        ...incoming,
-        ...conversations.value.filter((item) => !incomingIDs.has(item.id)),
-      ].slice(0, Math.max(conversationTotal.value, incoming.length))
     } else {
-      conversations.value = incoming
-      conversationPage.value = 1
+      // A row missing from page one may no longer match the search or Unread.
+      // Only keep pages actually loaded at the same boundary. Otherwise an
+      // obsolete row can fill the last slot and hide Load more.
+      // A manual refresh starts a fresh list. Later pages can change even
+      // when the first page and total are identical. Preserve the open chat.
+      const keepLaterPages = silent && source === 'background' && conversationPage.value > 1
+        && previousTotal === conversationTotal.value && firstPageSize === incoming.length
+        && conversations.value.slice(0, firstPageSize).every(row => incomingIDs.has(row.id))
+      if (keepLaterPages) {
+        conversations.value = [...incoming, ...conversations.value.slice(firstPageSize)]
+      } else {
+        conversations.value = incoming
+        conversationPage.value = 1
+      }
+      firstPageSize = incoming.length
     }
 
+    let incompleteDetail = false
     if (selectedConversation.value) {
       const selectedConversationId = selectedConversation.value.id
       const refreshedSelection = conversations.value.find(item => item.id === selectedConversationId)
-      // A silent page-one refresh can legitimately trim an off-page selection.
-      // Retain it until the exact-ID canonical lookup below refreshes or fences it.
+      // A filtered list need not include the open conversation. The page-one
+      // sync checks it by ID below. Loading another page must keep that selection.
       if (refreshedSelection) {
         selectedConversation.value = refreshedSelection
-      } else if (!silent || append) {
+      } else if (!silent) {
         selectedConversation.value = null
         stopMessagesContentResizeObserver()
         messageViewportFollowingBottom = true
@@ -1128,16 +1428,21 @@ async function load(silent = false, append = false) {
         !owner.isCurrent() || !isCurrentConversationView(viewSequence, conversationId, organizationContext)
         || projectionGeneration !== conversationProjectionGeneration
       ) return
-      if (canonicalConversation) replaceLocalConversationSnapshot(conversationId, canonicalConversation)
-      else if (canonicalLookupSucceeded) {
+      if (canonicalConversation) {
+        replaceLocalConversationSnapshot(conversationId, withConfirmedReply(canonicalConversation))
+      } else if (canonicalLookupSucceeded) {
+        drafts.delete(destination.value)
+        conversations.value = conversations.value.filter(row => row.id !== conversationId)
         selectedConversation.value = null
         stopMessagesContentResizeObserver()
         messageViewportFollowingBottom = true
       } else {
+        incompleteDetail = true
         updateLocalConversationIdentityReviewState(conversationId, unavailableIdentityReviewState())
       }
     }
-    if (silent && selectedConversation.value) {
+    // Pagination extends the list only. A queued sync owns the transcript read.
+    if (silent && !append && selectedConversation.value) {
       const conversationId = selectedConversation.value.id
       const viewSequence = conversationViewSequence
       const quoteOwner = captureReplyContext()
@@ -1149,12 +1454,55 @@ async function load(silent = false, append = false) {
       ) return
       const latest = unwrapListResponse<InboxMessageEnvelope>(messageResponse, 'messages')
         .map(row => normalizeMessage(row, quoteOwner))
-        .reverse()
+        .sort(compareMessageIngestionOrder)
+      // A busy thread can move by more than one page while the tab is hidden.
+      // Keep the visible transcript intact until we reach its last confirmed row.
+      const total = totalFromResponse(messageResponse)
+      const anchor = lastTranscriptMessageID
+      const received = new Map(latest.map(message => [message.id, message]))
+      if (anchor && latest.length === 100 && !received.has(anchor)) {
+        transcriptGapSequence = viewSequence
+        let cursor = latest[0]
+        while (cursor && !received.has(anchor) && received.size < total) {
+          const page = await channelsService.messages(conversationId, {
+            before: cursor.id,
+            limit: 100,
+          }, quoteOwner ?? owner.organizationId)
+          if (
+            !owner.isCurrent() || (quoteOwner && !quoteOwner.isCurrent())
+            || !isCurrentConversationView(viewSequence, conversationId, organizationContext)
+            || projectionGeneration !== conversationProjectionGeneration
+          ) return
+          const older = unwrapListResponse<InboxMessageEnvelope>(page, 'messages')
+          if (!older.length || older.length > 100) return
+          for (const row of older) {
+            const message = normalizeMessage(row, quoteOwner)
+            // The before cursor is exclusive. A repeated or out-of-order page
+            // must not trigger a loop or advance the conversation's read cursor.
+            if (received.has(message.id) || compareMessageIngestionOrder(message, cursor) >= 0) return
+            received.set(message.id, message)
+            cursor = message
+          }
+        }
+        if (!received.has(anchor)) return
+      }
       const shouldFollowLatestMessage = isMessageViewportNearBottom()
-      messageTotal.value = totalFromResponse(messageResponse)
-      const merged = new Map(messages.value.map((message) => [message.id, message]))
-      for (const message of latest) merged.set(message.id, message)
+      const merged = new Map(messages.value.map(message => [message.id, message]))
+      for (const message of received.values()) {
+        merged.set(message.id, mergeTranscriptRow(merged.get(message.id), message))
+      }
+      messageTotal.value = total
       messages.value = [...merged.values()].sort(compareMessageIngestionOrder)
+      lastTranscriptMessageID = latest.at(-1)?.id ?? anchor
+      transcriptGapSequence = null
+      // A live read can finish before the request that opened this conversation.
+      // Show the newer snapshot now and leave the older response superseded.
+      if (loadingMessages.value) {
+        loadingMessages.value = false
+        await presentOpeningTranscript(selectedConversation.value, viewSequence, organizationContext)
+        syncComplete = !incompleteDetail
+        return
+      }
       if (shouldFollowLatestMessage) {
         // A smooth scroll returns before the viewport reaches its destination.
         // Use an immediate positioning step whenever this refresh may advance
@@ -1171,44 +1519,87 @@ async function load(silent = false, append = false) {
         && document.hasFocus()
         && isMessageViewportNearBottom()
       ) {
-        try {
-          await markOpenConversationRead(
-            selectedConversation.value,
-            viewSequence,
-            organizationContext,
-          )
-        } catch {
-          // Keep it unread when the cursor update fails. A later activity
-          // event or poll will retry without creating repeated error toasts.
-        }
+        // A slow read receipt must not hold the Inbox refresh queue. The cursor
+        // helper serializes writes and rechecks the latest visible boundary.
+        const snapshot = selectedConversation.value
+        void markOpenConversationRead(snapshot, viewSequence, organizationContext).catch(() => {
+          // Keep the covered event's one recovery read only for this snapshot.
+          if (
+            coversPendingSync && viewMounted && owner.isCurrent()
+            && projectionGeneration === conversationProjectionGeneration
+            && isCurrentConversationView(viewSequence, conversationId, organizationContext)
+            && selectedConversation.value === snapshot
+            && !refreshInFlight && !refreshQueued && !reloadQueued && syncDebounceTimer === null
+          ) scheduleChannelRefresh()
+        })
       }
     }
+    syncComplete = !incompleteDetail
   } catch (error) {
-    if (!silent && owner.isCurrent()) {
+    if ((!silent || source === 'manual') && owner.isCurrent() && projectionGeneration === conversationProjectionGeneration) {
       toast.error('Channels could not be loaded', getErrorMessage(error))
     }
   } finally {
-    if (!silent) loading.value = false
+    // Only the current workspace can finish its initial load. A new selection
+    // may still be waiting for the shared browser selection to catch up.
+    if ((!silent || resumesWorkspace) && isCurrentOrganizationContext(organizationContext)) {
+      // Keep Retry until the first account list is usable. A newer Page
+      // confirmation or a conversation-only outage must leave connections visible.
+      const missingAccounts = accountListRevision < accountRevision
+      workspaceReadUnavailable.value = openingWorkspace && (!owner.isCurrent() || missingAccounts)
+      loading.value = workspaceReadUnavailable.value
+    }
+    if (filterRead && !reloadQueued && filterDebounceTimer.value === null) filtering.value = false
+    const nextPage = appendQueued
+    appendQueued = false
     loadingMore.value = false
+    inboxAccountRead.value = undefined
+    repliesDuringRefresh.clear()
     refreshInFlight = false
-    if (organizationReloadQueued && viewMounted && activeOrganizationId.value) {
-      organizationReloadQueued = false
+    // Keep one catch-up if the covering request failed. Its own timer is
+    // consumed before load starts, so a second failure cannot retry itself.
+    if (
+      coversPendingSync && !syncComplete && viewMounted && owner.isCurrent()
+      && projectionGeneration === conversationProjectionGeneration
+      && !refreshQueued && !reloadQueued && syncDebounceTimer === null
+    ) scheduleChannelRefresh()
+    if (reloadQueued && viewMounted && activeOrganizationId.value) {
+      reloadQueued = false
       refreshQueued = false
-      void load()
+      // If the user kept typing, the newest timer owns the next request.
+      if (filterDebounceTimer.value === null) void load()
+    } else if (
+      nextPage && viewMounted && owner.isCurrent()
+      && conversations.value.length < conversationTotal.value
+    ) {
+      // A queued page-one sync still runs when this user-requested page settles.
+      void load(true, true)
     } else if (refreshQueued && viewMounted) {
+      const queued = refreshQueued
       refreshQueued = false
-      void load(true)
+      void load(true, false, queued)
     }
   }
 }
 
 function loadMoreConversations() {
+  if (loadingMore.value || filterDebounceTimer.value !== null) return
+  if (refreshInFlight) {
+    appendQueued = true
+    loadingMore.value = true
+    return
+  }
   void load(true, true)
 }
 
 function scheduleChannelRefresh(delay = 300) {
   if (document.visibilityState !== 'visible') return
-  if (syncDebounceTimer !== null) window.clearTimeout(syncDebounceTimer)
+  if (syncDebounceTimer !== null) {
+    // Let the first event set the deadline, even on a continuously busy Inbox.
+    // Focus, reconnect, polling and send completion can still bring it forward.
+    if (delay > 0) return
+    window.clearTimeout(syncDebounceTimer)
+  }
   syncDebounceTimer = window.setTimeout(() => {
     syncDebounceTimer = null
     void load(true)
@@ -1256,7 +1647,7 @@ function applyInboxMessageStatus(event: InboxActivityEvent) {
   const status = event.payload?.status
   if (typeof messageID === 'string' && typeof status === 'string') {
     const message = messages.value.find(item => item.id === messageID)
-    if (message) message.status = status
+    if (message) message.status = deliveryStatus(message, status)
   }
   return true
 }
@@ -1279,30 +1670,43 @@ function handleOnline() {
 
 async function selectConversation(conversation: InboxConversation) {
   const organizationContext = captureOrganizationContext()
+  const owner = captureChannelReadOwner(organizationContext)
+  if (!owner?.ownsRow(conversation)) return
   const viewSequence = ++conversationViewSequence
+  lastTranscriptMessageID = undefined
+  transcriptGapSequence = null
   stopMessagesContentResizeObserver()
   messageViewportFollowingBottom = true
   selectedConversation.value = conversation
   messages.value = []
   messageTotal.value = 0
   loadingOlderMessages.value = false
-  sending.value = false
   aiStateUpdating.value = false
   if (isWorkspaceRail.value) isWorkspaceOpen.value = true
   loadingMessages.value = true
   let loaded = false
   try {
     const quoteOwner = captureReplyContext()
-    const response = await channelsService.messages(conversation.id, { limit: 100 }, quoteOwner)
-    if (quoteOwner && !quoteOwner.isCurrent()) return
+    const response = await channelsService.messages(conversation.id, { limit: 100 }, quoteOwner ?? owner.organizationId)
+    if (!owner.isCurrent() || !loadingMessages.value || (quoteOwner && !quoteOwner.isCurrent())) return
     if (!isCurrentConversationView(viewSequence, conversation.id, organizationContext)) return
-    messages.value = unwrapListResponse<InboxMessageEnvelope>(response, 'messages')
+    const opening = unwrapListResponse<InboxMessageEnvelope>(response, 'messages')
       .map(row => normalizeMessage(row, quoteOwner))
-      .reverse()
-    messageTotal.value = totalFromResponse(response)
+      .sort(compareMessageIngestionOrder)
+    // The composer stays active while opening. Keep any confirmed replies absent
+    // from this snapshot, but only the fetched page can establish a read boundary.
+    const merged = new Map(opening.map(message => [message.id, message]))
+    const fetchedCount = merged.size
+    for (const reply of messages.value) {
+      const fetched = merged.get(reply.id)
+      merged.set(reply.id, fetched ? mergeTranscriptRow(reply, fetched) : reply)
+    }
+    messages.value = [...merged.values()].sort(compareMessageIngestionOrder)
+    messageTotal.value = totalFromResponse(response) + (merged.size - fetchedCount)
+    lastTranscriptMessageID = opening.at(-1)?.id
     loaded = true
   } catch (error) {
-    if (isCurrentConversationView(viewSequence, conversation.id, organizationContext)) {
+    if (owner.isCurrent() && loadingMessages.value && isCurrentConversationView(viewSequence, conversation.id, organizationContext)) {
       toast.error('Messages could not be loaded', getErrorMessage(error))
     }
   } finally {
@@ -1312,7 +1716,17 @@ async function selectConversation(conversation: InboxConversation) {
   }
 
   if (!loaded || !isCurrentConversationView(viewSequence, conversation.id, organizationContext)) return
-  await scrollMessagesToBottom()
+  await presentOpeningTranscript(conversation, viewSequence, organizationContext)
+}
+
+async function presentOpeningTranscript(
+  conversation: InboxConversation,
+  viewSequence: number,
+  organizationContext: OrganizationRequestContext,
+) {
+  await scrollMessagesToBottom(false, () =>
+    isCurrentConversationView(viewSequence, conversation.id, organizationContext),
+  )
   if (!isCurrentConversationView(viewSequence, conversation.id, organizationContext)) return
   startMessagesContentResizeObserver(viewSequence, conversation.id, organizationContext)
 
@@ -1322,6 +1736,7 @@ async function selectConversation(conversation: InboxConversation) {
   if (
     document.visibilityState !== 'visible'
     || !document.hasFocus()
+    || !messagesViewport.value
     || !isMessageViewportNearBottom()
   ) return
 
@@ -1342,12 +1757,9 @@ function closeMobileConversation() {
   isWorkspaceOpen.value = false
   messages.value = []
   messageTotal.value = 0
-  composer.value = ''
   loadingMessages.value = false
   loadingOlderMessages.value = false
-  sending.value = false
   aiStateUpdating.value = false
-  readCursorCheckQueued = false
 }
 
 function resetOrganizationScopedInboxState(organizationId: string | null) {
@@ -1359,6 +1771,7 @@ function resetOrganizationScopedInboxState(organizationId: string | null) {
   stopMessagesContentResizeObserver()
   messageViewportFollowingBottom = true
   accounts.value = []
+  inboxAccountRead.value = undefined
   messengerSaveReview.value = null
   conversations.value = []
   selectedConversation.value = null
@@ -1371,15 +1784,15 @@ function resetOrganizationScopedInboxState(organizationId: string | null) {
   conversationPage.value = 1
   conversationTotal.value = 0
   messageTotal.value = 0
-  composer.value = ''
+  drafts.clear()
+  workspaceReadUnavailable.value = false
   loading.value = Boolean(organizationId)
+  filtering.value = false
   loadingMessages.value = false
   loadingMore.value = false
   loadingOlderMessages.value = false
-  sending.value = false
   aiStateUpdating.value = false
-  readCursorInFlightKey = null
-  readCursorCheckQueued = false
+  pendingReadCursors.clear()
 }
 
 async function loadOlderMessages() {
@@ -1387,6 +1800,8 @@ async function loadOlderMessages() {
   const oldest = messages.value[0]
   if (!conversation || !oldest || loadingOlderMessages.value || !hasOlderMessages.value) return
   const organizationContext = captureOrganizationContext()
+  const owner = captureChannelReadOwner(organizationContext)
+  if (!owner?.ownsRow(conversation)) return
   const viewSequence = conversationViewSequence
   const viewport = messagesViewport.value
   const previousScrollHeight = viewport?.scrollHeight ?? 0
@@ -1397,8 +1812,8 @@ async function loadOlderMessages() {
     const response = await channelsService.messages(conversation.id, {
       before: oldest.id,
       limit: 100,
-    }, quoteOwner)
-    if (quoteOwner && !quoteOwner.isCurrent()) return
+    }, quoteOwner ?? owner.organizationId)
+    if (!owner.isCurrent() || (quoteOwner && !quoteOwner.isCurrent())) return
     if (!isCurrentConversationView(viewSequence, conversation.id, organizationContext)) return
     const older = unwrapListResponse<InboxMessageEnvelope>(response, 'messages')
       .map(row => normalizeMessage(row, quoteOwner))
@@ -1418,7 +1833,7 @@ async function loadOlderMessages() {
       viewport.scrollTop = previousScrollTop + (viewport.scrollHeight - previousScrollHeight)
     }
   } catch (error) {
-    if (isCurrentConversationView(viewSequence, conversation.id, organizationContext)) {
+    if (owner.isCurrent() && isCurrentConversationView(viewSequence, conversation.id, organizationContext)) {
       toast.error('Older messages could not be loaded', getErrorMessage(error))
     }
   } finally {
@@ -1445,7 +1860,32 @@ async function sendMessage() {
   if (!canSendText.value) return
   const organizationContext = captureOrganizationContext()
   const viewSequence = conversationViewSequence
-  sending.value = true
+  const owner = captureChannelReadOwner(organizationContext)
+  if (!owner?.ownsRow(conversation)) return
+  const scope = sendScope.value
+  const target = destination.value
+  const state = drafts.get(target)
+  if (!state?.edit || checkBeforeResending.value) return
+  const submitted = state.edit
+  const prior = state.review.get(messageText)
+  let requestKey: string | undefined
+  const ownsDraft = () => owner.isCurrent() && drafts.get(target) === state
+  const stillSelected = () => ownsDraft() && destination.value === target
+  const rememberReply = (status: ReplyReview['status']) => {
+    if (!ownsDraft()) return
+    // An interrupted retry cannot make the original attempt less ambiguous.
+    if (prior && status === 'not-sent') return
+    state.review.set(messageText, { text: messageText, status, requestKey })
+  }
+  const sameView = () => stillSelected() && isCurrentConversationView(viewSequence, conversation.id, organizationContext)
+  const acknowledgeDraft = () => {
+    if (!ownsDraft()) return
+    state.review.delete(messageText)
+    if (state.edit === submitted) state.edit = undefined
+    // The original response cannot be inserted into a reopened transcript.
+    if (stillSelected() && !sameView()) scheduleChannelRefresh(0)
+  }
+  inFlight.add(scope)
   try {
     if (conversation.channel === 'whatsapp') {
       const organizationId = organizationContext.organizationId
@@ -1457,10 +1897,12 @@ async function sendMessage() {
         body: messageText,
         serviceWindowEndsAt,
       })
-      if (
-        !isCurrentConversationView(viewSequence, conversation.id, organizationContext) ||
-        activeOrganizationId.value !== organizationId
-      ) {
+      // The legacy endpoint keeps one retry key per conversation. Once that
+      // key changes, the older text must be checked before a fresh send.
+      for (const notice of state.review.values()) {
+        if (notice.requestKey && notice.requestKey !== attempt.key) notice.status = 'check-first'
+      }
+      if (!sameView() || !canSendText.value || prior?.status === 'check-first') {
         // A newly-created key has not reached the server and is safe to drop.
         // A reused key represents an earlier ambiguous request and must remain.
         if (!attempt.reused) {
@@ -1469,8 +1911,10 @@ async function sendMessage() {
             attempt.key,
           )
         }
+        rememberReply('not-sent')
         return
       }
+      requestKey = attempt.key
       const response = await channelsService.replyLegacyWhatsApp(conversation.id, {
         type: 'text',
         content: { body: messageText },
@@ -1497,10 +1941,11 @@ async function sendMessage() {
       // A settled response belongs to the original conversation even if the
       // operator switched away while it was in flight. Retire its retry key
       // before applying the view guard, otherwise a later same-body send could
-      // replay the already-sent backend row. All UI mutations remain guarded.
-      if (!isCurrentConversationView(viewSequence, conversation.id, organizationContext)) return
-      upsertInboxMessage(message)
-      updateLocalConversationPreview(conversation.id, message)
+      // replay the already-sent backend row. Retire only that exact draft.
+      if (replyAcknowledged) acknowledgeDraft()
+      else rememberReply('unconfirmed')
+      if (!sameView()) return
+      const follow = acceptReply(conversation, message, attempt.reused, false)
       if (replyAcknowledged) {
         if (acknowledgedAttemptCleanupFailed) {
           toast.warning(
@@ -1508,34 +1953,41 @@ async function sendMessage() {
             'The server confirmed the reply, but secure retry state could not be cleared. Open native Chat before sending another reply.',
           )
         }
-        composer.value = ''
       }
-      void scrollMessagesToBottom(true)
+      if (follow) void scrollMessagesToBottom(true, sameView)
       scheduleChannelRefresh(0)
       return
     }
 
+    // The outbox verifies the destination and payload on a repeated key.
+    requestKey = prior?.requestKey ?? crypto.randomUUID()
     const payload: Record<string, unknown> = {
-      idempotency_key: crypto.randomUUID(),
+      idempotency_key: requestKey,
       purpose: 'service',
       parts: [{ type: 'text', text: messageText }],
     }
     if (threadsTarget) {
       payload.reply_to_external_id = threadsTarget.externalId
     }
+    const decisionAtSend = conversationProjectionGeneration
     const response = await channelsService.send(conversation.id, payload)
-    if (!isCurrentConversationView(viewSequence, conversation.id, organizationContext)) return
-    const result = unwrapItemResponse<InboxMessageEnvelope>(response)
+    const result = unwrapItemResponse<ChannelSendResult>(response)
+    if (result.idempotent === true && !confirmsPreviousSend(result, conversation, owner.organizationId, requestKey)) {
+      throw new Error('The previous reply could not be confirmed.')
+    }
     const message = normalizeMessage(result)
-    upsertInboxMessage(message)
-    updateLocalConversationPreview(conversation.id, message)
-    updateLocalConversationAIState(conversation.id, true, 'human_reply')
-    composer.value = ''
-    void scrollMessagesToBottom(true)
+    acknowledgeDraft()
+    if (!sameView()) return
+    const pause = conversationProjectionGeneration === decisionAtSend && selectedConversation.value === conversation
+    if (acceptReply(conversation, message, result.idempotent === true, pause)) {
+      void scrollMessagesToBottom(true, sameView)
+    }
     scheduleChannelRefresh(0)
   } catch (error) {
-    if (isCurrentConversationView(viewSequence, conversation.id, organizationContext)) {
-      const status = (error as { response?: { status?: number } })?.response?.status
+    const status = (error as { response?: { status?: number } })?.response?.status
+    const notSent = !requestKey || (conversation.channel === 'whatsapp' && (status === 404 || status === 409))
+    rememberReply(notSent ? 'not-sent' : 'unconfirmed')
+    if (sameView() || (stillSelected() && state.edit === submitted)) {
       if (
         conversation.channel === 'whatsapp' &&
         error instanceof LegacyWhatsAppReplyAttemptStorageError
@@ -1552,13 +2004,14 @@ async function sendMessage() {
       } else if (conversation.channel === 'whatsapp' && status === 409) {
         toast.warning('WhatsApp reply unavailable', getErrorMessage(error))
       } else {
-        toast.error('Message was not sent', getErrorMessage(error))
+        const title = notSent
+          ? i18n.global.t('chat.composer.replyReview.failedTitle')
+          : i18n.global.t('chat.composer.replyReview.uncertainTitle')
+        toast.error(title, getErrorMessage(error))
       }
     }
   } finally {
-    if (isCurrentConversationView(viewSequence, conversation.id, organizationContext)) {
-      sending.value = false
-    }
+    inFlight.delete(scope)
   }
 }
 
@@ -1598,6 +2051,8 @@ async function toggleConversationAI() {
       identity_review_ai_state: ContactIdentityReviewEffectiveState
     }>(response)
     if (!isCurrentConversationView(viewSequence, conversation.id, organizationContext)) return
+    conversationProjectionGeneration += 1
+    if (refreshInFlight) void load(true)
     updateLocalConversationAIState(
       conversation.id,
       state.ai_paused,
@@ -1944,8 +2399,7 @@ function applyConfirmedMessengerResult(
     if (previous.external_account_id !== pageId || !isManagedMetaMessenger(previous)) return false
     rows[index] = { ...account, outbox_pending: previous.outbox_pending, outbox_failed: previous.outbox_failed }
   }
-  accountListRevision++
-  publishChannelAccounts(rows)
+  publishChannelAccounts(rows, ++accountRequestSequence)
   return true
 }
 
@@ -2222,7 +2676,7 @@ async function approveMetaMessenger(account: ChannelAccount) {
     if (settingsAccount.value?.id === account.id && settingsAccount.value.external_account_id === pageId) {
       settingsAccount.value = null
     }
-    messengerSaveReview.value = { pageId, reconnectAccountId: account.id, state: 'unknown' }
+    messengerSaveReview.value = { pageId, reconnectAccountId: account.id, state: 'unknown', activation: true }
     await checkSavedMessengerPage()
   }
   metaMessengerBusy.value = true
@@ -2306,7 +2760,7 @@ async function reconcileMetaMessenger(account: ChannelAccount) {
     }
     // Reconciliation returns an acknowledgement, not an up-to-date account.
     // Discard reads that started before this response and fetch only the accounts.
-    accountListRevision++
+    accountListRevision = ++accountRequestSequence
     messengerSaveReview.value = {
       pageId, reconnectAccountId: account.id, state: 'unknown', recheckLater,
       confirmedSubscription: confirmed ? desired : undefined,
@@ -2535,6 +2989,7 @@ async function disconnectAccount() {
     }
     if (!isMetaMessengerContextCurrent(organizationId, contextVersion)) return
     settingsAccount.value = null
+    forgetAccountDrafts(account.id)
     if (selectedConversation.value?.channel_account_id === account.id) {
       closeMobileConversation()
     }
@@ -2670,6 +3125,7 @@ function retireReplyContexts() {
 
 function onReplySessionEnding() {
   endingInboxSession = currentTabSession() ?? endingInboxSession
+  drafts.clear()
   retireReplyContexts()
 }
 
@@ -2677,6 +3133,7 @@ function onReplySessionChange() {
   const session = currentTabSession()
   if (session === quoteSession) return
   quoteSession = session
+  drafts.clear()
   retireReplyContexts()
 }
 
@@ -2687,6 +3144,7 @@ function onReplyStorage(event: StorageEvent) {
     (event.key === SELECTED_ORGANIZATION_STORAGE_KEY && event.oldValue !== event.newValue) ||
     (event.key === LOGICAL_SESSION_STORAGE_KEY && event.oldValue !== event.newValue) ||
     (event.key === 'user' && recordIdentity(event.oldValue) !== recordIdentity(event.newValue))) {
+    drafts.clear()
     retireReplyContexts()
   }
 }
@@ -2748,16 +3206,17 @@ watch(activeOrganizationId, (organizationId, previousOrganizationId) => {
     window.clearTimeout(syncDebounceTimer)
     syncDebounceTimer = null
   }
-  if (filterDebounceTimer !== null) {
-    window.clearTimeout(filterDebounceTimer)
-    filterDebounceTimer = null
+  if (filterDebounceTimer.value !== null) {
+    window.clearTimeout(filterDebounceTimer.value)
+    filterDebounceTimer.value = null
   }
   refreshQueued = false
+  appendQueued = false
   if (viewMounted && organizationId) {
-    if (refreshInFlight) organizationReloadQueued = true
+    if (refreshInFlight) reloadQueued = true
     else void load()
   } else {
-    organizationReloadQueued = false
+    reloadQueued = false
   }
   metaMessengerAuthorizationController.value?.abort()
   metaMessengerAuthorizationController.value = null
@@ -2785,11 +3244,19 @@ watch(activeOrganizationId, (organizationId, previousOrganizationId) => {
 })
 
 watch([search, channelFilter, unreadOnly], () => {
-  if (filterDebounceTimer !== null) window.clearTimeout(filterDebounceTimer)
-  filterDebounceTimer = window.setTimeout(() => {
-    filterDebounceTimer = null
+  conversationProjectionGeneration += 1
+  appendQueued = false
+  if (filterDebounceTimer.value !== null) window.clearTimeout(filterDebounceTimer.value)
+  filterDebounceTimer.value = window.setTimeout(() => {
+    filterDebounceTimer.value = null
     closeMobileConversation()
-    void load()
+    filtering.value = true
+    // Never merge the new first page with the previous search or its page number.
+    conversations.value = []
+    conversationPage.value = 1
+    conversationTotal.value = 0
+    if (refreshInFlight) reloadQueued = true
+    else void load()
   }, 300)
 })
 
@@ -2806,11 +3273,13 @@ watch(
 onBeforeUnmount(() => {
   viewMounted = false
   window.removeEventListener(SESSION_ENDING_EVENT, onReplySessionEnding)
+  drafts.clear()
   window.removeEventListener(AUTH_SESSION_EVENT, onReplySessionChange)
   window.removeEventListener('storage', onReplyStorage)
   retireReplyContexts()
   refreshQueued = false
-  organizationReloadQueued = false
+  appendQueued = false
+  reloadQueued = false
   organizationGeneration += 1
   metaMessengerAuthorizationController.value?.abort()
   metaMessengerAuthorizationController.value = null
@@ -2835,13 +3304,13 @@ onBeforeUnmount(() => {
     window.cancelAnimationFrame(messageViewportScrollFrame)
     messageViewportScrollFrame = null
   }
-  readCursorCheckQueued = false
+  pendingReadCursors.clear()
   organizationsStore.unblockOrganizationSwitch(metaMessengerSwitchLockOwner)
   stopInboxActivity?.()
   stopConnectionState?.()
   if (pollTimer !== null) window.clearInterval(pollTimer)
   if (syncDebounceTimer !== null) window.clearTimeout(syncDebounceTimer)
-  if (filterDebounceTimer !== null) window.clearTimeout(filterDebounceTimer)
+  if (filterDebounceTimer.value !== null) window.clearTimeout(filterDebounceTimer.value)
 })
 
 onBeforeRouteLeave(() => {
@@ -2896,7 +3365,7 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
             <AlertCircle class="h-3.5 w-3.5" />
             {{ attentionCount }} attention
           </Badge>
-          <Button variant="outline" size="icon" aria-label="Refresh omnichannel inbox" @click="load">
+          <Button variant="outline" size="icon" aria-label="Refresh omnichannel inbox" @click="load(true, false, 'manual')">
             <RefreshCw class="h-4 w-4" />
           </Button>
           <Button v-if="canManageAccounts" class="hidden bg-sky-400 text-black hover:bg-sky-300 lg:inline-flex" @click="showConnect = !showConnect">
@@ -3302,7 +3771,15 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
       </div>
     </details>
 
-    <div v-if="loading" class="flex flex-1 items-center justify-center">
+    <div v-if="loading && workspaceReadUnavailable" class="flex flex-1 flex-col items-center justify-center gap-3 px-6 text-center">
+      <p role="status" class="max-w-md text-sm text-white/80 light:text-slate-700">
+        {{ $t('accounts.workspaceReadUnavailable') }}
+      </p>
+      <Button type="button" variant="outline" data-testid="workspace-read-retry" @click="load()">
+        {{ $t('common.retry') }}
+      </Button>
+    </div>
+    <div v-else-if="loading" class="flex flex-1 items-center justify-center">
       <Loader2 class="h-6 w-6 animate-spin text-sky-300" />
     </div>
 
@@ -3422,14 +3899,17 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
           >
             <component :is="channel.icon" class="h-4 w-4 text-white/45 light:text-slate-600" />
             <p class="mt-2 text-[10px] font-medium text-white/65 light:text-slate-800">{{ channel.label }}</p>
-            <p class="mt-0.5 text-[9px] text-white/25 light:text-slate-500">
+            <p
+              :data-testid="channel.key === 'messenger' ? 'messenger-adapter-status' : undefined"
+              class="mt-0.5 text-[10px] text-white/65 light:text-slate-600"
+            >
               {{
                 channel.key === 'threads'
                   ? 'OAuth managed in Settings → Integrations'
                   : channel.key === 'instagram' && metaInstagramOnboardingReady
                     ? 'Managed Instagram Login'
                     : channel.key === 'messenger'
-                      ? 'Facebook Login for Business'
+                      ? messengerAdapterLabel
                       : channel.connectable
                         ? 'Signed relay'
                         : channel.gated
@@ -3450,7 +3930,13 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
         <div class="border-b border-white/[0.07] p-3 light:border-slate-300">
           <div class="relative">
             <AtSign class="absolute left-3 top-2.5 h-4 w-4 text-white/25 light:text-slate-500" />
-            <Input v-model="search" class="pl-9" placeholder="Search conversations" />
+            <Input
+              v-model="search"
+              data-testid="omnichannel-conversation-search"
+              class="pl-9"
+              :placeholder="conversationSearchLabel"
+              :aria-label="conversationSearchLabel"
+            />
           </div>
           <div class="mt-2 flex gap-2 overflow-x-auto pb-1">
             <button
@@ -3536,7 +4022,11 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
               </Badge>
             </div>
           </button>
-          <div v-if="filteredConversations.length === 0" class="p-8 text-center">
+          <div v-if="filtering" role="status" class="flex items-center justify-center gap-2 p-8 text-xs">
+            <Loader2 class="h-4 w-4 animate-spin" aria-hidden="true" />
+            Searching conversations…
+          </div>
+          <div v-else-if="filteredConversations.length === 0" class="p-8 text-center">
             <Inbox class="mx-auto h-6 w-6 text-white/20 light:text-slate-400" />
             <p class="mt-3 text-xs text-white/35 light:text-slate-600">No matching conversations</p>
           </div>
@@ -3544,7 +4034,7 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
             <Button
               variant="outline"
               size="sm"
-              :disabled="loadingMore"
+              :disabled="loadingMore || filterDebounceTimer !== null"
               @click="loadMoreConversations"
             >
               <Loader2 v-if="loadingMore" class="mr-2 h-3.5 w-3.5 animate-spin" />
@@ -3705,6 +4195,32 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
           </div>
 
           <footer class="border-t border-white/[0.08] bg-[#0d0f10] p-3 light:border-slate-300 light:bg-slate-50 sm:p-4">
+            <section
+              v-if="replyReviews.length"
+              :aria-label="$t('chat.composer.replyReview.label')"
+              dir="auto"
+              aria-live="polite"
+              data-testid="inbox-reply-review"
+              class="mb-2 max-h-32 space-y-2 overflow-y-auto rounded-xl border border-amber-400/30 bg-amber-400/5 p-3 text-xs leading-5 text-amber-100 light:text-amber-950"
+            >
+              <div v-for="(notice, index) in replyReviews" :key="notice.text">
+                <div class="flex items-start justify-between gap-3">
+                  <p :id="'reply-status-' + index">
+                    <template v-if="notice.status === 'not-sent'">{{ $t('chat.composer.replyReview.notSent') }}</template>
+                    <template v-else-if="notice.status === 'check-first'">{{ $t('chat.composer.replyReview.checkFirst') }}</template>
+                    <template v-else>{{ $t('chat.composer.replyReview.unconfirmed') }}</template>
+                  </p>
+                  <button
+                    type="button"
+                    class="shrink-0 font-medium underline underline-offset-2"
+                    :disabled="sending"
+                    :aria-describedby="'reply-status-' + index + ' reply-original-' + index"
+                    @click="currentDraft?.review.delete(notice.text)"
+                  >{{ $t('chat.composer.replyReview.reviewed') }}</button>
+                </div>
+                <p :id="'reply-original-' + index" dir="auto" class="select-text whitespace-pre-wrap break-words">{{ notice.text }}</p>
+              </div>
+            </section>
             <div
               v-if="selectedConversation.channel === 'whatsapp'"
               data-testid="whatsapp-direct-reply-notice"
@@ -3716,17 +4232,18 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
               "
             >
               <p
+                dir="auto"
                 class="text-xs leading-5"
                 :class="canSendWhatsAppText ? 'text-emerald-100/65 light:text-emerald-800' : 'text-amber-100/65 light:text-amber-800'"
               >
-                {{
-                  canSendWhatsAppText
-                    ? 'Text replies can be sent here during the active service window. Open WhatsApp for templates and media.'
-                    : whatsappReplyUnavailableReason
-                }}
+                {{ whatsappReplyHelp }}
               </p>
-              <RouterLink :to="`/chat/${selectedConversation.contact_id}`">
-                <Button size="sm" class="bg-emerald-300 text-black hover:bg-emerald-200">Open WhatsApp</Button>
+              <RouterLink
+                :to="`/chat/${selectedConversation.contact_id}`"
+                dir="auto"
+                :class="cn(buttonVariants({ size: 'sm' }), 'bg-emerald-300 text-black hover:bg-emerald-200')"
+              >
+                {{ openWhatsAppLabel }}
               </RouterLink>
             </div>
             <div
@@ -3770,52 +4287,37 @@ function guardMetaMessengerNavigation(event: BeforeUnloadEvent) {
               </div>
               <div class="flex items-end gap-3">
               <textarea
+                :key="destination"
                 v-model="composer"
                 data-testid="omnichannel-reply-composer"
                 rows="2"
                 class="min-h-11 flex-1 resize-none rounded-xl border border-white/10 bg-black/20 px-3 py-2.5 text-sm text-white outline-none placeholder:text-white/20 focus:border-sky-300/35 light:border-slate-400 light:bg-white light:text-slate-950 light:placeholder:text-slate-500"
                 :disabled="!canSendText"
-                :placeholder="
-                  selectedConversation.channel === 'whatsapp'
-                    ? 'Write a WhatsApp reply...'
-                    : selectedConversation.channel === 'threads'
-                    ? threadsPublicReplyReady
-                      ? 'Write a public Threads reply...'
-                      : selectedThreadsTarget
-                        ? 'Threads public replies are unavailable for this connection'
-                        : 'Select an existing public Threads reply or mention'
-                    : selectedConversation.channel === 'tiktok'
-                      ? 'TikTok replies are unavailable — approval required'
-                    : canSendText
-                      ? 'Write a reply...'
-                      : selectedAccount?.config?.outbound_enabled !== true
-                        ? 'Outbound delivery requires explicit approval'
-                        : 'This adapter does not support text replies'
-                "
+                :placeholder="replyEntryLabel"
+                :aria-label="replyEntryLabel"
+                :aria-describedby="canSendText ? 'omnichannel-reply-shortcut' : undefined"
                 @keydown.ctrl.enter.prevent="sendMessage"
               />
               <Button
                 data-testid="omnichannel-send-reply"
                 size="icon"
                 class="h-11 w-11 shrink-0 bg-sky-300 text-black hover:bg-sky-200"
-                :disabled="sending || !composer.trim() || !canSendText"
-                :aria-label="
-                  selectedConversation.channel === 'whatsapp'
-                    ? 'Send WhatsApp reply'
-                    : selectedConversation.channel === 'threads'
-                    ? threadsPublicReplyReady
-                      ? 'Send public Threads reply'
-                      : 'Threads reply unavailable'
-                    : selectedConversation.channel === 'tiktok'
-                      ? 'TikTok reply unavailable'
-                    : 'Send reply'
-                "
+                :disabled="sending || !composer.trim() || !canSendText || checkBeforeResending"
+                :aria-label="sendReplyLabel"
+                :aria-keyshortcuts="canSendText ? 'Control+Enter' : undefined"
                 @click="sendMessage"
               >
                 <Loader2 v-if="sending" class="h-4 w-4 animate-spin" />
                 <Send v-else class="h-4 w-4" />
               </Button>
               </div>
+              <p
+                v-if="canSendText"
+                id="omnichannel-reply-shortcut"
+                data-testid="omnichannel-reply-shortcut"
+                dir="auto"
+                class="sr-only text-end text-xs text-white/60 light:text-slate-600 lg:not-sr-only"
+              >{{ replyShortcut }}</p>
             </div>
           </footer>
         </template>

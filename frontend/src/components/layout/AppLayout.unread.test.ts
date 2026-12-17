@@ -257,6 +257,71 @@ describe('AppLayout Omnichannel unread marker', () => {
     )
   })
 
+  it('updates unread badges during sustained activity and limits repeated reads', async () => {
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    try {
+      mocks.authStore.isAuthenticated = true
+      wrapper = mountLayout()
+      await vi.advanceTimersByTimeAsync(0)
+      const refresh = mocks.unreadStore.refresh
+      refresh.mockClear().mockImplementation(async () => {
+        mocks.unreadStore.unreadConversationCount++
+        return true
+      })
+      const activity = mocks.onInboxActivity.mock.calls[0]?.[0]
+      for (let i = 0; i < 25; i++) {
+        activity?.({ type: 'channel_sync' })
+        await vi.advanceTimersByTimeAsync(100)
+        if (i === 2) {
+          expect(refresh).toHaveBeenCalledTimes(1)
+          expect(desktopBadge(wrapper).text()).toBe('1')
+        }
+      }
+      expect(refresh).toHaveBeenCalledTimes(3)
+      expect(mobileBadge(wrapper).text()).toBe('3')
+      await vi.advanceTimersByTimeAsync(2000)
+      expect(refresh).toHaveBeenCalledTimes(4)
+      expect(desktopBadge(wrapper).text()).toBe('4')
+    } finally {
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
+  it('keeps unread catch-up immediate and drops the old workspace timer', async () => {
+    vi.useFakeTimers()
+    const visibility = vi.spyOn(document, 'visibilityState', 'get').mockReturnValue('visible')
+    try {
+      mocks.authStore.isAuthenticated = true
+      wrapper = mountLayout()
+      await vi.advanceTimersByTimeAsync(0)
+      const refresh = mocks.unreadStore.refresh
+      refresh.mockClear()
+      const activity = mocks.onInboxActivity.mock.calls[0]?.[0]
+      activity?.({ type: 'new_message' })
+      window.dispatchEvent(new Event('focus'))
+      activity?.({ type: 'channel_sync' })
+      await vi.advanceTimersByTimeAsync(0)
+      expect(refresh).toHaveBeenCalledTimes(1)
+
+      activity?.({ type: 'channel_sync' })
+      visibility.mockReturnValue('hidden')
+      mocks.authStore.organizationId = 'organization-2'
+      await nextTick()
+      await vi.advanceTimersByTimeAsync(1200)
+      expect(refresh).toHaveBeenCalledTimes(1)
+      visibility.mockReturnValue('visible')
+      document.dispatchEvent(new Event('visibilitychange'))
+      await vi.advanceTimersByTimeAsync(0)
+      expect(refresh).toHaveBeenCalledTimes(2)
+      expect(refresh).toHaveBeenLastCalledWith('organization-2', 'agent-1')
+    } finally {
+      visibility.mockRestore()
+      vi.useRealTimers()
+    }
+  })
+
   it('refreshes on mount and debounced inbox activity, then removes its listener', async () => {
     vi.useFakeTimers()
     const visibility = vi

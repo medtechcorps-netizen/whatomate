@@ -27,6 +27,26 @@ function integrationState(
 }
 
 describe("integrationReadiness", () => {
+  it.each([true, false])("uses the Inbox path regardless of WhatsApp signup availability (%s)", (available) => {
+    const items = integrationReadiness(integrationState("meta", {
+      oauth: { supported: true, available, mode: "embedded_signup" },
+      channel_connections: {
+        messenger: { account_count: 0, active_count: 0, pending_count: 0 },
+      },
+    }));
+    const byKey = Object.fromEntries(items.map((item) => [item.key, item]));
+    const entry = byKey.active_messenger_connection;
+    expect(entry?.state).toBe("missing");
+    expect(entry?.detail).toContain("Omnichannel Inbox");
+    expect(entry?.detail).toContain("Connect → Messenger");
+    expect(entry?.detail).toContain("Continue with Facebook");
+    expect(entry?.detail).toContain("Activation is separate");
+    expect(entry?.detail).not.toMatch(/relay|secrets|Page ID/i);
+    expect(byKey.meta_relay_credentials?.detail).toContain("existing signed relay");
+    expect(byKey.meta_relay_credentials?.detail).toContain("Another workspace's tokens");
+    expect(byKey.meta_relay_credentials?.detail).not.toContain("Every Instagram and Messenger");
+  });
+
   it("reports WhatsApp, Instagram and Messenger connections separately", () => {
     const readiness = integrationReadiness(
       integrationState("meta", {

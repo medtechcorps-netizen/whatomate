@@ -307,7 +307,7 @@ function metaChannelConnectionRequirements(
       channel: "messenger",
       label: "Messenger connection",
       emptyDetail:
-        "Create this workspace's Messenger signed-relay connection, register the same Page ID and secrets in the Meta relay runtime, then run Test.",
+        "On desktop, open Omnichannel Inbox and choose Connect → Messenger. Choose Continue with Facebook, then select your Page. Expand Channel connections if needed and run Test beside the Page. Activation is separate. If setup is unavailable, ask a workspace administrator.",
     },
   ];
   const intended = integration.intended_channels;
@@ -419,7 +419,7 @@ const builders: Record<
       label: "Meta relay registration",
       state: "managed",
       detail:
-        "Every Instagram and Messenger account needs its own tenant channel record plus a matching operator-managed relay mapping. Another workspace's tokens, Page IDs and signing secrets cannot satisfy this workspace.",
+        "Connect new Messenger Pages through Facebook in Omnichannel Inbox. For an existing signed relay, ask the operator to check this workspace’s mapping. Another workspace's tokens cannot be used here.",
     },
     {
       key: "business_calling",
