@@ -124,3 +124,18 @@ it("shows both inbox links for an authorized reader and updates them when access
     view.unmount();
   }
 });
+
+it("shows the Messenger setup path on the Meta card without suggesting a manual relay", async () => {
+  const view = await openIntegrations();
+  try {
+    const card = view.get('[data-testid="integration-card-meta"]');
+    const details = card.get('[data-testid="integration-readiness-meta-active_messenger_connection"]');
+    expect(details.text()).toContain("Continue with Facebook");
+    expect(details.text()).toContain("desktop");
+    expect(details.text()).toContain("Channel connections");
+    expect(details.text()).not.toMatch(/Page ID|secrets|relay/i);
+    expect(card.text()).not.toContain("Instagram / Messenger relay");
+  } finally {
+    view.unmount();
+  }
+});

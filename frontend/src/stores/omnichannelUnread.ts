@@ -62,11 +62,14 @@ export const useOmnichannelUnreadStore = defineStore('omnichannelUnread', () => 
   let identityGeneration = 0
   let refreshGeneration = 0
   let refreshController: AbortController | null = null
+  let queuedRefresh: { result: Promise<boolean>; finish: (ok: boolean) => void } | null = null
 
   function cancelRefresh() {
     refreshGeneration++
     refreshController?.abort()
     refreshController = null
+    queuedRefresh?.finish(false)
+    queuedRefresh = null
     loading.value = false
   }
 
@@ -92,9 +95,19 @@ export const useOmnichannelUnreadStore = defineStore('omnichannelUnread', () => 
     setIdentity(requestedOrganizationId, requestedUserId)
     if (!requestedOrganizationId || !requestedUserId) return false
 
+    // Activity and read acknowledgements can arrive faster than the summary.
+    // Let it finish and share one fresh read among all waiting callers.
+    if (refreshController) {
+      if (!queuedRefresh) {
+        let finish!: (ok: boolean) => void
+        const result = new Promise<boolean>(resolve => { finish = resolve })
+        queuedRefresh = { result, finish }
+      }
+      return queuedRefresh.result
+    }
+
     const identity = identityGeneration
     const requestGeneration = ++refreshGeneration
-    refreshController?.abort()
     const controller = new AbortController()
     refreshController = controller
     loading.value = true
@@ -139,7 +152,13 @@ export const useOmnichannelUnreadStore = defineStore('omnichannelUnread', () => 
         refreshController === controller
       ) {
         refreshController = null
-        loading.value = false
+        const queued = queuedRefresh
+        queuedRefresh = null
+        if (queued) {
+          void refresh(requestedOrganizationId, requestedUserId).then(queued.finish)
+        } else {
+          loading.value = false
+        }
       }
     }
   }

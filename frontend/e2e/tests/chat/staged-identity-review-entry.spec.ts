@@ -73,6 +73,13 @@ async function mockApi(page: Page, user: typeof reviewer | typeof agent, stagedR
 
   // Fallback first: Playwright gives later routes priority.
   await page.route("**/api/**", (route) => route.fulfill({ json: { data: {} } }));
+  // Inbox distinguishes a verified empty workspace from a missing account list.
+  await page.route(/\/api\/channel-accounts(?:\?.*)?$/, (route) =>
+    route.fulfill({ json: { data: { accounts: [] } } }),
+  );
+  await page.route(/\/api\/conversations(?:\?.*)?$/, (route) =>
+    route.fulfill({ json: { data: { conversations: [], total: 0, page: 1, limit: 100 } } }),
+  );
   await page.route(/\/api\/me(?:\?.*)?$/, (route) => route.fulfill({ json: { data: options.freshUserName ? { ...user, full_name: options.freshUserName } : user } }));
   await page.route(/\/api\/product\/entitlements(?:\?.*)?$/, (route) =>
     route.fulfill({

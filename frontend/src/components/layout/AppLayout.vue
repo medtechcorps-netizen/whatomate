@@ -43,6 +43,7 @@ let layoutMounted = false
 let stopInboxActivity: (() => void) | null = null
 let stopInboxConnectionState: (() => void) | null = null
 let unreadRefreshTimer: number | null = null
+let nextUnreadActivityAt = 0
 let unreadPollTimer: number | null = null
 const inboxConnectionState = ref<WebSocketConnectionState>(wsService.getConnectionState())
 
@@ -270,14 +271,21 @@ function scheduleOmnichannelUnreadRefresh(delay = 250) {
     || document.visibilityState !== 'visible'
   ) return
 
-  if (unreadRefreshTimer !== null) window.clearTimeout(unreadRefreshTimer)
+  // The first notification sets the deadline. Further activity can trigger
+  // one read per second, while focus and reconnect can still catch up now.
+  if (unreadRefreshTimer !== null) {
+    if (delay > 0) return
+    window.clearTimeout(unreadRefreshTimer)
+  }
+  const wait = delay === 0 ? 0 : Math.max(delay, Math.ceil(nextUnreadActivityAt - performance.now()))
   unreadRefreshTimer = window.setTimeout(() => {
     unreadRefreshTimer = null
     const organizationId = activeOrganizationId.value
     const userId = activeUserId.value
-    if (!organizationId || !userId || !canAccessOmnichannel.value) return
+    if (!organizationId || !userId || !canAccessOmnichannel.value || document.visibilityState !== 'visible') return
+    if (delay > 0) nextUnreadActivityAt = performance.now() + 1000
     void omnichannelUnreadStore.refresh(organizationId, userId)
-  }, delay)
+  }, wait)
 }
 
 function catchUpOmnichannelUnread() {
@@ -328,6 +336,9 @@ function stopOmnichannelUnreadMonitoring() {
 watch(
   [activeOrganizationId, activeUserId, canAccessOmnichannel],
   ([organizationId, userId, canAccess]) => {
+    if (unreadRefreshTimer !== null) window.clearTimeout(unreadRefreshTimer)
+    unreadRefreshTimer = null
+    nextUnreadActivityAt = 0
     if (!organizationId || !userId || !canAccess) {
       omnichannelUnreadStore.resetForIdentityChange()
       return

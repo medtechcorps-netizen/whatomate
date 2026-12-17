@@ -500,6 +500,41 @@
     "sendMedia": "Send Media",
     "attachFile": "Attach file",
     "composer": {
+      "whatsappHelp": {
+        "open": "Open WhatsApp",
+        "active": "You can send text replies here while the service window is open. Open WhatsApp for templates and media.",
+        "permission": "You need permission to reply in both Conversations and Chat.",
+        "provider": "This conversation uses a different connection. Open WhatsApp to reply.",
+        "routing": "This account’s routing settings prevent replies here. Open WhatsApp to reply.",
+        "inactive": "This WhatsApp account is inactive. Open WhatsApp to check the connection.",
+        "capability": "This connection lacks a feature needed to reply here. Open WhatsApp to reply.",
+        "closed": "The service window is closed. Open WhatsApp to send an approved template.",
+        "unavailable": "Text replies are unavailable for this WhatsApp conversation in this inbox."
+      },
+      "inbox": {
+        "search": "Search conversations",
+        "whatsapp": "Write a WhatsApp reply...",
+        "sendWhatsApp": "Send WhatsApp reply",
+        "publicThread": "Write a public Threads reply...",
+        "sendPublic": "Send public Threads reply",
+        "unsupportedThread": "Threads public replies are unavailable for this connection",
+        "selectThread": "Select an existing public Threads reply or mention",
+        "threadUnavailable": "Threads reply unavailable",
+        "tiktokNeedsApproval": "TikTok replies require approval",
+        "tiktokUnavailable": "TikTok reply unavailable",
+        "approvalRequired": "Outbound delivery requires explicit approval",
+        "unsupportedText": "This connection does not support text replies",
+        "shortcut": "Ctrl+Enter to send"
+      },
+      "replyReview": {
+        "label": "Replies to check",
+        "notSent": "Reply not sent. Review the text before sending.",
+        "checkFirst": "Check this chat first. Sending this text again could duplicate the reply.",
+        "unconfirmed": "Delivery unconfirmed. Check this chat before sending again.",
+        "reviewed": "Reviewed",
+        "failedTitle": "Message was not sent",
+        "uncertainTitle": "Delivery unconfirmed"
+      },
       "textSend": {
         "accepted": "Message accepted.",
         "scopeChanged": "The conversation or workspace changed. Reload this conversation before sending.",
@@ -1521,7 +1556,11 @@
     "passwordChangeFailed": "Failed to change password"
   },
   "accounts": {
+    "workspaceReadUnavailable": "Check the selected workspace and try again. If Inbox still won’t open, reload this tab.",
     "messengerPagePicker": {
+      "setupPermission": "Setup permission required",
+      "setupUnavailable": "Setup unavailable",
+      "setupFailed": "Setup check failed",
       "checking": "Checking Messenger setup…",
       "checkFailed": "We couldn’t check Messenger setup. Try again.",
       "authorizationFailed": "Messenger authorization did not finish",
@@ -1695,7 +1734,7 @@
     "coexistenceStatusInProgress": "Mobile sync in progress",
     "coexistenceDescriptionNotStarted": "Initial contact and history sync has not been requested yet.",
     "coexistenceDescriptionReconnect": "Meta disconnected or offboarded this number. Complete Embedded Signup again before using it.",
-    "coexistenceDescriptionExpired": "Meta's 24-hour initial sync request window has closed. Offboard the number, then complete Embedded Signup again.",
+    "coexistenceDescriptionExpired": "The recorded window for new initial sync requests has ended. Requests already accepted can still receive updates.",
     "coexistenceDescriptionAttention": "Meta rejected at least one initial sync request. Retry the eligible stage within 24 hours.",
     "coexistenceDescriptionHistorySkipped": "The contact-sync request was accepted, but chat history was not shared.",
     "coexistenceDescriptionAccepted": "Meta accepted both initial requests. If eligible chat history exists, it will arrive in the background.",
@@ -1729,7 +1768,25 @@
     "account": "Account",
     "appId": "App ID",
     "defaults": "Defaults",
-    "status": "Status"
+    "status": "Status",
+    "coexistenceStatusUnconfirmed": "Sync request unconfirmed",
+    "coexistenceDescriptionUnconfirmed": "ReReply is waiting for confirmation of an initial sync request. That request will not be repeated.",
+    "syncStages": {
+      "historyConsent": "History sharing consent",
+      "consentGranted": "Granted",
+      "title": "Mobile app sync",
+      "contact": "Contact sync request",
+      "history": "Chat history import",
+      "progress": "Last reported history progress",
+      "notRequested": "Not requested",
+      "accepted": "Request accepted",
+      "inProgress": "In progress",
+      "declined": "Declined",
+      "expired": "Request window expired",
+      "unknown": "Unknown",
+      "storedProgress": "Stored history progress",
+      "zeroProgress": "{percent} (may be the initial value)"
+    }
   },
   "dashboard": {
     "title": "Dashboard",

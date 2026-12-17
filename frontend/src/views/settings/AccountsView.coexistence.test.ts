@@ -43,7 +43,7 @@ vi.mock("@/stores/organizations", async () => {
 vi.mock("vue-router", () => ({ onBeforeRouteLeave: vi.fn() }));
 vi.mock("vue-i18n", async (importOriginal) => ({
   ...(await importOriginal<typeof import("vue-i18n")>()),
-  useI18n: () => ({ t: (key: string) => key }),
+  useI18n: () => ({ t: (key: string) => key, n: (value: number) => String(value * 100) + "%" }),
 }));
 vi.mock("vue-sonner", () => ({
   toast: {
@@ -95,7 +95,7 @@ vi.mock("@/components/shared", async () => {
     DataTable: defineComponent({
       props: { items: { type: Array, default: () => [] } },
       template:
-        '<div><slot v-if="!items.length" name="empty-action" /><span v-for="item in items" :key="item.id">{{ item.name }}</span></div>',
+        '<div><slot v-if="!items.length" name="empty-action" /><div data-testid="account-row" v-for="item in items" :key="item.id">{{ item.name }}<slot name="cell-status" :item="item" /></div></div>',
     }),
   };
 });
@@ -691,5 +691,46 @@ describe("AccountsView Coexistence number step", () => {
     // longer known to be current, so nothing is offered.
     await chooseCoexistence(view);
     expect(view.find("#coexistence-reconnect-account").exists()).toBe(false);
+  });
+});
+
+describe("Stored mobile sync status in Accounts", () => {
+  const row = {
+    id: "synthetic-sync", name: "Sample account", status: "active", is_smb: true,
+    coexistence: {
+      lifecycle_status: "connected", onboarding_status: "syncing",
+      contact_sync_status: "requesting", history_sync_status: "requesting",
+      history_consent: "unknown", history_progress_percent: 0,
+      sync_deadline_at: "2020-01-01T00:00:00Z",
+    },
+  };
+
+  it("keeps both unconfirmed requests visible after the deadline without another account read", async () => {
+    mocks.accounts = [row];
+    const view = await openAccounts();
+    const reads = mocks.get.mock.calls.length;
+    expect(view.get('[data-testid="account-row"] span[title]').text()).toBe("accounts.coexistenceStatusUnconfirmed");
+    expect(view.get('[data-testid="account-row"] span[title]').attributes("title")).toBe("accounts.coexistenceDescriptionUnconfirmed");
+    await view.get("summary").trigger("click");
+    expect(view.findAll("dd").map(dd => dd.text())).toEqual([
+      "accounts.coexistenceStatusUnconfirmed", "accounts.coexistenceStatusUnconfirmed",
+      "accounts.syncStages.unknown", "accounts.syncStages.zeroProgress",
+    ]);
+    expect(mocks.get).toHaveBeenCalledTimes(reads);
+    expect(mocks.post).not.toHaveBeenCalled();
+  });
+
+  it("shows disconnected status before any stored acknowledgement and omits invalid progress", async () => {
+    mocks.accounts = [{ ...row, coexistence: {
+      ...row.coexistence, lifecycle_status: "disconnected", history_progress_percent: 101,
+    } }];
+    const view = await openAccounts();
+    expect(view.get('[data-testid="account-row"] span[title]').text()).toBe("accounts.coexistenceStatusReconnect");
+    expect(view.findAll("dd")).toHaveLength(3);
+  });
+
+  it("keeps the sync summary off non-mobile accounts and rows without a stored sync", async () => {
+    mocks.accounts = [{ ...row, is_smb: false }, { ...row, id: "other", coexistence: null }];
+    expect((await openAccounts()).find("details").exists()).toBe(false);
   });
 });

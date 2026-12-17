@@ -70,7 +70,7 @@ declare global {
   }
 }
 
-const { t } = useI18n();
+const { t, n } = useI18n();
 const organizationsStore = useOrganizationsStore();
 const authStore = useAuthStore();
 
@@ -239,7 +239,7 @@ const columns = computed<Column<WhatsAppAccount>[]>(() => [
   },
   {
     key: "created",
-    label: t("common.created"),
+    label: t("common.createdAt"),
     sortable: true,
     sortKey: "created_at",
   },
@@ -809,6 +809,40 @@ function coexistenceHasFailure(sync: WhatsAppCoexistenceStatus) {
   );
 }
 
+const syncStageLabels = new Map<string, string>([
+  ["not_requested", "accounts.syncStages.notRequested"],
+  ["pending", "common.pending"],
+  ["requesting", "accounts.coexistenceStatusUnconfirmed"],
+  ["requested", "accounts.syncStages.accepted"],
+  ["in_progress", "accounts.syncStages.inProgress"],
+  ["completed", "common.completed"],
+  ["failed", "common.failed"],
+  ["declined", "accounts.syncStages.declined"],
+  ["expired", "accounts.syncStages.expired"],
+]);
+function syncStageLabel(status?: string) {
+  return t(syncStageLabels.get(status ?? "") ?? "accounts.syncStages.unknown");
+}
+function consentLabel(status?: string) {
+  if (status === "granted") return t("accounts.syncStages.consentGranted");
+  if (status === "declined") return t("accounts.syncStages.declined");
+  return t("accounts.syncStages.unknown");
+}
+
+function displayProgress(percent?: number) {
+  if (typeof percent !== "number" || !Number.isInteger(percent) || percent < 0 || percent > 100) {
+    return null;
+  }
+  const value = n(percent / 100, { style: "percent" });
+  // Zero is also the database default before the first progress report.
+  return percent === 0 ? t("accounts.syncStages.zeroProgress", { percent: value }) : value;
+}
+
+function unconfirmedSync(sync: WhatsAppCoexistenceStatus) {
+  // A deadline for new requests does not settle a missing acknowledgement.
+  return sync.contact_sync_status === "requesting" || sync.history_sync_status === "requesting";
+}
+
 function coexistenceStatusLabel(account: WhatsAppAccount) {
   const sync = account.coexistence;
   // A reconnect event does not reactivate the API credential. The account's
@@ -819,7 +853,7 @@ function coexistenceStatusLabel(account: WhatsAppAccount) {
   if (!sync) {
     return account.is_smb ? t("accounts.coexistenceStatusNotStarted") : "";
   }
-  // Lifecycle loss always wins over a stale aggregate sync result.
+  if (unconfirmedSync(sync)) return t("accounts.coexistenceStatusUnconfirmed");
   if (
     sync.onboarding_status === "expired" ||
     isCoexistenceWindowExpired(sync)
@@ -870,6 +904,7 @@ function coexistenceStatusDescription(account: WhatsAppAccount) {
     return t("accounts.coexistenceDescriptionReconnect");
   }
   if (!sync) return t("accounts.coexistenceDescriptionNotStarted");
+  if (unconfirmedSync(sync)) return t("accounts.coexistenceDescriptionUnconfirmed");
   if (
     sync.onboarding_status === "expired" ||
     isCoexistenceWindowExpired(sync)
@@ -900,7 +935,7 @@ function coexistenceStatusDescription(account: WhatsAppAccount) {
 function coexistenceStatusClasses(account: WhatsAppAccount) {
   const sync = account.coexistence;
   if (coexistenceNeedsReconnect(account)) return "text-destructive";
-  if (!sync) return "text-amber-400 light:text-amber-600";
+  if (!sync || unconfirmedSync(sync)) return "text-amber-400 light:text-amber-600";
   if (
     sync.onboarding_status === "expired" ||
     isCoexistenceWindowExpired(sync)
@@ -1172,6 +1207,33 @@ async function confirmDelete() {
                       />
                       {{ coexistenceStatusLabel(account) }}
                     </span>
+                    <details
+                      v-if="account.is_smb && account.coexistence"
+                      class="max-w-56 whitespace-normal text-xs"
+                    >
+                      <summary class="cursor-pointer py-1 text-primary">
+                        {{ $t("accounts.syncStages.title") }}
+                        <span class="sr-only">{{ account.name }}</span>
+                      </summary>
+                      <dl class="mt-1 space-y-2">
+                        <div>
+                          <dt class="text-muted-foreground">{{ $t("accounts.syncStages.contact") }}</dt>
+                          <dd>{{ syncStageLabel(account.coexistence.contact_sync_status) }}</dd>
+                        </div>
+                        <div>
+                          <dt class="text-muted-foreground">{{ $t("accounts.syncStages.history") }}</dt>
+                          <dd>{{ syncStageLabel(account.coexistence.history_sync_status) }}</dd>
+                        </div>
+                        <div>
+                          <dt class="text-muted-foreground">{{ $t("accounts.syncStages.historyConsent") }}</dt>
+                          <dd>{{ consentLabel(account.coexistence.history_consent) }}</dd>
+                        </div>
+                        <div v-if="displayProgress(account.coexistence.history_progress_percent) !== null">
+                          <dt class="text-muted-foreground">{{ $t("accounts.syncStages.storedProgress") }}</dt>
+                          <dd>{{ displayProgress(account.coexistence.history_progress_percent) }}</dd>
+                        </div>
+                      </dl>
+                    </details>
                   </div>
                 </template>
                 <template #cell-created="{ item: account }">

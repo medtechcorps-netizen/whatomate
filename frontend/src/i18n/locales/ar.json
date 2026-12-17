@@ -325,6 +325,41 @@
   },
   "chat": {
     "composer": {
+      "whatsappHelp": {
+        "open": "فتح واتساب",
+        "active": "يمكنك الرد بنص هنا خلال فترة خدمة العملاء. افتح واتساب لاستخدام القوالب أو إرسال الوسائط.",
+        "permission": "تحتاج إلى صلاحية الرد في كل من المحادثات والدردشة.",
+        "provider": "تستخدم هذه المحادثة اتصالًا مختلفًا. افتح واتساب للرد.",
+        "routing": "تمنع إعدادات التوجيه لهذا الحساب الرد هنا. افتح واتساب للرد.",
+        "inactive": "حساب واتساب هذا غير نشط. افتح واتساب للتحقق من الاتصال.",
+        "capability": "يفتقر هذا الاتصال إلى ميزة مطلوبة للرد هنا. افتح واتساب للرد.",
+        "closed": "انتهت فترة خدمة العملاء. افتح واتساب لإرسال قالب معتمد.",
+        "unavailable": "لا يمكنك الرد بنص على محادثة واتساب هذه من صندوق الوارد هذا."
+      },
+      "inbox": {
+        "search": "البحث في المحادثات",
+        "whatsapp": "اكتب ردًا على واتساب...",
+        "sendWhatsApp": "إرسال رد على واتساب",
+        "publicThread": "اكتب ردًا علنيًا على Threads...",
+        "sendPublic": "إرسال رد علني على Threads",
+        "unsupportedThread": "الردود العلنية على Threads غير متاحة عبر هذا الاتصال",
+        "selectThread": "اختر ردًا علنيًا أو إشارة علنية على Threads",
+        "threadUnavailable": "الرد على Threads غير متاح",
+        "tiktokNeedsApproval": "يتطلب الرد على TikTok موافقة",
+        "tiktokUnavailable": "الرد على TikTok غير متاح",
+        "approvalRequired": "يتطلب إرسال الرسائل موافقة صريحة",
+        "unsupportedText": "هذا الاتصال لا يدعم الردود النصية",
+        "shortcut": "اضغط على Ctrl+Enter للإرسال"
+      },
+      "replyReview": {
+        "label": "ردود تحتاج إلى مراجعة",
+        "notSent": "لم يتم إرسال الرد. راجع النص قبل إرساله.",
+        "checkFirst": "راجع المحادثة أولًا. قد يتكرر الرد إذا أرسلت هذا النص مرة أخرى.",
+        "unconfirmed": "لم يتم تأكيد التسليم. راجع المحادثة قبل إعادة إرسال الرد.",
+        "reviewed": "تمت المراجعة",
+        "failedTitle": "لم يتم إرسال الرسالة",
+        "uncertainTitle": "التسليم غير مؤكد"
+      },
       "textSend": {
         "accepted": "تم قبول الرسالة.",
         "scopeChanged": "تغيّرت المحادثة أو مساحة العمل. أعد تحميل هذه المحادثة قبل الإرسال.",
@@ -1107,7 +1142,11 @@
     "passwordChangeFailed": "فشل تغيير كلمة السر"
   },
   "accounts": {
+    "workspaceReadUnavailable": "تحقق من مساحة العمل المحددة وحاول مرة أخرى. إذا لم يفتح صندوق الوارد، فأعد تحميل علامة التبويب هذه.",
     "messengerPagePicker": {
+      "setupPermission": "يلزم إذن للإعداد",
+      "setupUnavailable": "الإعداد غير متاح",
+      "setupFailed": "تعذر التحقق من الإعداد",
       "checking": "جارٍ التحقق من إعداد Messenger…",
       "checkFailed": "تعذّر التحقق من إعداد Messenger. حاول مرة أخرى.",
       "authorizationFailed": "لم يكتمل تفويض Messenger",
@@ -1281,7 +1320,7 @@
     "coexistenceStatusInProgress": "مزامنة الهاتف قيد التقدم",
     "coexistenceDescriptionNotStarted": "لم يُطلب بعد إجراء المزامنة الأولية لجهات الاتصال والسجل.",
     "coexistenceDescriptionReconnect": "قامت ميتا بفصل هذا الرقم أو إلغاء ربطه. أكمل التسجيل المضمّن مرة أخرى قبل استخدامه.",
-    "coexistenceDescriptionExpired": "انتهت نافذة ميتا البالغة 24 ساعة لطلب المزامنة الأولية. ألغِ ربط الرقم أولاً، ثم أكمل التسجيل المضمّن مرة أخرى.",
+    "coexistenceDescriptionExpired": "انتهت المهلة المسجلة لطلبات المزامنة الأولية الجديدة. قد تستمر التحديثات للطلبات المقبولة سابقًا.",
     "coexistenceDescriptionAttention": "رفضت ميتا طلب مزامنة أولية واحداً على الأقل. أعد محاولة المرحلة المؤهلة خلال 24 ساعة.",
     "coexistenceDescriptionHistorySkipped": "تم قبول طلب مزامنة جهات الاتصال، لكن سجل المحادثات لم تتم مشاركته.",
     "coexistenceDescriptionAccepted": "قبلت ميتا طلبي المزامنة الأولية. إذا وُجد سجل محادثات مؤهل، فسيصل في الخلفية.",
@@ -1315,7 +1354,25 @@
     "account": "الحساب",
     "appId": "معرف التطبيق",
     "defaults": "الافتراضيات",
-    "status": "الحالة"
+    "status": "الحالة",
+    "coexistenceStatusUnconfirmed": "لم يتأكد طلب المزامنة",
+    "coexistenceDescriptionUnconfirmed": "ينتظر ReReply تأكيد طلب المزامنة الأولية. لن يُعاد إرسال هذا الطلب.",
+    "syncStages": {
+      "historyConsent": "الموافقة على مشاركة سجل المحادثات",
+      "consentGranted": "تمت الموافقة",
+      "title": "مزامنة تطبيق الهاتف",
+      "contact": "طلب مزامنة جهات الاتصال",
+      "history": "استيراد سجل المحادثات",
+      "progress": "آخر نسبة تقدم مسجلة لاستيراد السجل",
+      "notRequested": "لم يُطلب",
+      "accepted": "تم قبول الطلب",
+      "inProgress": "قيد التنفيذ",
+      "declined": "تم الرفض",
+      "expired": "انتهت مهلة الطلب",
+      "unknown": "غير معروف",
+      "storedProgress": "تقدّم استيراد السجل المحفوظ",
+      "zeroProgress": "{percent} (قد تكون هذه القيمة الأولية)"
+    }
   },
   "businessProfile": {
     "title": "ملف النشاط التجاري",

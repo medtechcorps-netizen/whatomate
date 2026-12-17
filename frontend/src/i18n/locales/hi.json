@@ -85,7 +85,8 @@
     "deleteConfirmMessage": "क्या आप वाकई इस {resource} को हटाना चाहते हैं? यह कार्रवाई वापस नहीं ली जा सकती।",
     "searchPlaceholder": "{resource} खोजें",
     "selectPlaceholder": "{resource} चुनें",
-    "copiedToClipboard": "क्लिपबोर्ड पर कॉपी किया गया"
+    "copiedToClipboard": "क्लिपबोर्ड पर कॉपी किया गया",
+    "createdAt": "बनाने की तारीख"
   },
   "auth": {
     "login": "लॉगिन",
@@ -289,6 +290,41 @@
   },
   "chat": {
     "composer": {
+      "whatsappHelp": {
+        "open": "WhatsApp खोलें",
+        "active": "सेवा अवधि के दौरान आप यहाँ टेक्स्ट में जवाब दे सकते हैं। टेम्पलेट या मीडिया भेजने के लिए WhatsApp खोलें।",
+        "permission": "आपको बातचीत और चैट दोनों में जवाब देने की अनुमति चाहिए।",
+        "provider": "यह बातचीत किसी दूसरे कनेक्शन पर है। जवाब देने के लिए WhatsApp खोलें।",
+        "routing": "इस खाते की रूटिंग सेटिंग के कारण यहाँ जवाब नहीं दिया जा सकता। जवाब देने के लिए WhatsApp खोलें।",
+        "inactive": "यह WhatsApp खाता सक्रिय नहीं है। कनेक्शन जाँचने के लिए WhatsApp खोलें।",
+        "capability": "इस कनेक्शन में यहाँ जवाब देने के लिए ज़रूरी सुविधा उपलब्ध नहीं है। जवाब देने के लिए WhatsApp खोलें।",
+        "closed": "सेवा अवधि समाप्त हो गई है। स्वीकृत टेम्पलेट भेजने के लिए WhatsApp खोलें।",
+        "unavailable": "इस इनबॉक्स से इस WhatsApp बातचीत में टेक्स्ट में जवाब नहीं दिया जा सकता।"
+      },
+      "inbox": {
+        "search": "बातचीत खोजें",
+        "whatsapp": "WhatsApp पर जवाब लिखें...",
+        "sendWhatsApp": "WhatsApp पर जवाब भेजें",
+        "publicThread": "Threads पर सार्वजनिक जवाब लिखें...",
+        "sendPublic": "Threads पर सार्वजनिक जवाब भेजें",
+        "unsupportedThread": "इस कनेक्शन से Threads पर सार्वजनिक जवाब नहीं दे सकते",
+        "selectThread": "Threads पर कोई सार्वजनिक जवाब या उल्लेख चुनें",
+        "threadUnavailable": "Threads पर जवाब नहीं दे सकते",
+        "tiktokNeedsApproval": "TikTok पर जवाब देने के लिए मंज़ूरी चाहिए",
+        "tiktokUnavailable": "TikTok पर जवाब नहीं दे सकते",
+        "approvalRequired": "संदेश भेजने के लिए स्पष्ट मंज़ूरी चाहिए",
+        "unsupportedText": "इस कनेक्शन से टेक्स्ट में जवाब नहीं दे सकते",
+        "shortcut": "भेजने के लिए Ctrl+Enter दबाएँ"
+      },
+      "replyReview": {
+        "label": "जाँच के लिए जवाब",
+        "notSent": "जवाब नहीं भेजा गया। भेजने से पहले संदेश पढ़ लें।",
+        "checkFirst": "पहले यह चैट जाँचें। यही संदेश फिर से भेजने पर जवाब दो बार जा सकता है।",
+        "unconfirmed": "डिलीवरी की पुष्टि नहीं हुई है। जवाब दोबारा भेजने से पहले यह चैट जाँचें।",
+        "reviewed": "जाँच लिया",
+        "failedTitle": "संदेश नहीं भेजा गया",
+        "uncertainTitle": "डिलीवरी की पुष्टि नहीं हुई"
+      },
       "textSend": {
         "accepted": "संदेश स्वीकार किया गया है।",
         "scopeChanged": "बातचीत या कार्यक्षेत्र बदल गया है। भेजने से पहले यह बातचीत फिर से लोड करें।",
@@ -1171,7 +1207,11 @@
     "passwordChangeFailed": "विफल"
   },
   "accounts": {
+    "workspaceReadUnavailable": "चुने गए कार्यस्थान की जाँच करें और फिर से कोशिश करें। अगर इनबॉक्स नहीं खुलता है, तो यह टैब फिर से लोड करें।",
     "messengerPagePicker": {
+      "setupPermission": "सेटअप की अनुमति चाहिए",
+      "setupUnavailable": "सेटअप उपलब्ध नहीं है",
+      "setupFailed": "सेटअप की जाँच नहीं हो सकी",
       "checking": "Messenger सेटअप की जाँच हो रही है…",
       "checkFailed": "Messenger सेटअप की जाँच नहीं हो सकी। फिर से कोशिश करें।",
       "authorizationFailed": "Messenger को अनुमति देने की प्रक्रिया पूरी नहीं हुई",
@@ -1284,7 +1324,26 @@
     "setupStep6": "सब्सक्राइब करें",
     "connectDescription": "Connect Cloud API.",
     "businessProfile": "प्रोफ़ाइल",
-    "contactOptions": "विकल्प"
+    "contactOptions": "विकल्प",
+    "coexistenceStatusUnconfirmed": "सिंक अनुरोध की पुष्टि बाकी है",
+    "coexistenceDescriptionUnconfirmed": "ReReply शुरुआती सिंक अनुरोध की पुष्टि की प्रतीक्षा कर रहा है। यह अनुरोध दोबारा नहीं भेजा जाएगा।",
+    "coexistenceDescriptionExpired": "शुरुआती सिंक के नए अनुरोधों की समयसीमा समाप्त हो गई है। पहले से स्वीकार किए गए अनुरोधों के अपडेट अब भी आ सकते हैं।",
+    "syncStages": {
+      "historyConsent": "चैट इतिहास साझा करने की सहमति",
+      "consentGranted": "सहमति दी गई",
+      "title": "मोबाइल ऐप सिंक",
+      "contact": "संपर्क सिंक का अनुरोध",
+      "history": "चैट इतिहास का इम्पोर्ट",
+      "progress": "इतिहास इम्पोर्ट की पिछली दर्ज प्रगति",
+      "notRequested": "अनुरोध नहीं किया गया",
+      "accepted": "अनुरोध स्वीकार हुआ",
+      "inProgress": "जारी है",
+      "declined": "अस्वीकृत",
+      "expired": "अनुरोध की अवधि समाप्त",
+      "unknown": "अज्ञात",
+      "storedProgress": "इतिहास की सहेजी गई प्रगति",
+      "zeroProgress": "{percent} (यह शुरुआती मान हो सकता है)"
+    }
   },
   "dashboard": {
     "title": "डैशबोर्ड",

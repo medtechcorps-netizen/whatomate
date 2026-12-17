@@ -85,7 +85,8 @@
     "deleteConfirmMessage": "¿Está seguro de que desea eliminar este {resource}? Esta acción no se puede deshacer.",
     "searchPlaceholder": "Buscar {resource}",
     "selectPlaceholder": "Seleccionar {resource}",
-    "copiedToClipboard": "Copiado al portapapeles"
+    "copiedToClipboard": "Copiado al portapapeles",
+    "createdAt": "Fecha de creación"
   },
   "auth": {
     "login": "Iniciar sesión",
@@ -289,6 +290,41 @@
   },
   "chat": {
     "composer": {
+      "whatsappHelp": {
+        "open": "Abrir WhatsApp",
+        "active": "Puedes responder con texto mientras la ventana de atención esté abierta. Abre WhatsApp para usar plantillas o enviar archivos multimedia.",
+        "permission": "Necesitas permiso para responder tanto en Conversaciones como en Chat.",
+        "provider": "Esta conversación usa otra conexión. Abre WhatsApp para responder.",
+        "routing": "La configuración de enrutamiento de esta cuenta impide responder aquí. Abre WhatsApp para responder.",
+        "inactive": "Esta cuenta de WhatsApp está inactiva. Abre WhatsApp para revisar la conexión.",
+        "capability": "A esta conexión le falta una función necesaria para responder aquí. Abre WhatsApp para responder.",
+        "closed": "La ventana de atención se ha cerrado. Abre WhatsApp para enviar una plantilla aprobada.",
+        "unavailable": "No se puede responder con texto a esta conversación de WhatsApp desde esta bandeja."
+      },
+      "inbox": {
+        "search": "Buscar conversaciones",
+        "whatsapp": "Escribe una respuesta de WhatsApp...",
+        "sendWhatsApp": "Enviar respuesta de WhatsApp",
+        "publicThread": "Escribe una respuesta pública en Threads...",
+        "sendPublic": "Enviar respuesta pública en Threads",
+        "unsupportedThread": "Las respuestas públicas en Threads no están disponibles en esta conexión",
+        "selectThread": "Selecciona una respuesta o mención pública de Threads",
+        "threadUnavailable": "No se puede responder en Threads",
+        "tiktokNeedsApproval": "Para responder en TikTok se necesita aprobación",
+        "tiktokUnavailable": "No se puede responder en TikTok",
+        "approvalRequired": "El envío de mensajes requiere aprobación explícita",
+        "unsupportedText": "Esta conexión no admite respuestas de texto",
+        "shortcut": "Ctrl+Enter para enviar"
+      },
+      "replyReview": {
+        "label": "Respuestas por revisar",
+        "notSent": "No se envió la respuesta. Revisa el texto antes de enviarlo.",
+        "checkFirst": "Revisa el chat primero. Si vuelves a enviar este texto, podrías duplicar la respuesta.",
+        "unconfirmed": "No se ha confirmado la entrega. Revisa el chat antes de volver a enviar la respuesta.",
+        "reviewed": "Revisada",
+        "failedTitle": "No se envió el mensaje",
+        "uncertainTitle": "Entrega sin confirmar"
+      },
       "textSend": {
         "accepted": "Mensaje aceptado.",
         "scopeChanged": "La conversación o el espacio de trabajo ha cambiado. Vuelve a cargar esta conversación antes de enviar.",
@@ -1171,7 +1207,11 @@
     "passwordChangeFailed": "Error al cambiar la contraseña"
   },
   "accounts": {
+    "workspaceReadUnavailable": "Comprueba el espacio de trabajo seleccionado e inténtalo de nuevo. Si la bandeja de entrada sigue sin abrirse, vuelve a cargar esta pestaña.",
     "messengerPagePicker": {
+      "setupPermission": "Se requiere permiso para configurar",
+      "setupUnavailable": "Configuración no disponible",
+      "setupFailed": "No se pudo verificar la configuración",
       "checking": "Comprobando la configuración de Messenger…",
       "checkFailed": "No se pudo comprobar la configuración de Messenger. Inténtalo de nuevo.",
       "authorizationFailed": "No se completó la autorización de Messenger",
@@ -1284,7 +1324,26 @@
     "setupStep6": "Suscribirse al campo de webhook de mensajes",
     "connectDescription": "Conecte su cuenta de WhatsApp Business usando la API en la nube de Meta.",
     "businessProfile": "Perfil de negocio",
-    "contactOptions": "Opciones de contacto"
+    "contactOptions": "Opciones de contacto",
+    "coexistenceStatusUnconfirmed": "Solicitud de sincronización sin confirmar",
+    "coexistenceDescriptionUnconfirmed": "ReReply está esperando la confirmación de una solicitud de sincronización inicial. Esa solicitud no se repetirá.",
+    "coexistenceDescriptionExpired": "Se ha cerrado el plazo para nuevas solicitudes de sincronización inicial. Las solicitudes ya aceptadas aún pueden recibir actualizaciones.",
+    "syncStages": {
+      "historyConsent": "Consentimiento para compartir el historial",
+      "consentGranted": "Otorgado",
+      "title": "Sincronización de la aplicación móvil",
+      "contact": "Solicitud de sincronización de contactos",
+      "history": "Importación del historial de chats",
+      "progress": "Último avance registrado de la importación",
+      "notRequested": "Sin solicitar",
+      "accepted": "Solicitud aceptada",
+      "inProgress": "En curso",
+      "declined": "Rechazada",
+      "expired": "El plazo de solicitud ha vencido",
+      "unknown": "Se desconoce",
+      "storedProgress": "Progreso del historial guardado",
+      "zeroProgress": "{percent} (puede ser el valor inicial)"
+    }
   },
   "dashboard": {
     "title": "Panel de control",

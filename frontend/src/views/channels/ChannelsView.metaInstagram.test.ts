@@ -35,6 +35,11 @@ vi.mock("@vueuse/core", () => ({
   useMediaQuery: () => ({ value: false }),
 }));
 
+vi.mock("@/lib/tabSession", async (importOriginal) => ({
+  ...(await importOriginal<typeof import("@/lib/tabSession")>()),
+  currentTabSession: () => "instagram-test-session",
+}));
+
 vi.mock("vue-router", () => ({
   onBeforeRouteLeave: vi.fn(),
 }));
@@ -165,6 +170,7 @@ describe("Channels managed Instagram creation gate", () => {
   async function mountChannels() {
     wrapper = shallowMount(ChannelsView, {
       global: {
+        mocks: { $t: (key: string) => key },
         stubs: {
           PageHeader: PageHeaderStub,
           Button: ButtonStub,
@@ -179,6 +185,8 @@ describe("Channels managed Instagram creation gate", () => {
       },
     });
     await openConnect(wrapper);
+    expect(mocks.accounts).toHaveBeenCalled();
+    expect(wrapper.find('[data-testid="workspace-read-retry"]').exists()).toBe(false);
     return wrapper;
   }
 
