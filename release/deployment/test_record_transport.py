@@ -217,6 +217,179 @@ class ReleaseTransportTests(unittest.TestCase):
         client.capture_snapshot()
         return client, self.collect(client)
 
+    def test_staging_tag_workers_isolate_homes_charge_bytes_and_repeat_both_snapshots(self):
+        previous = "prod-0000"
+        for i in range(1, 10):
+            doc = support.manifest(kind="promote", sha=str(i) * 40, images=support.NEW,
+                                   previous=previous, deployed_at=f"2026-10-04T12:00:0{i}Z")
+            self.world.add(doc)
+            previous = doc["release"]
+        client = self.client(profile="staging-history")
+        budget = client.budget
+        before = budget.commands, budget.captured_bytes
+        gate = threading.Barrier(4, timeout=5)
+        lock = threading.Lock()
+        homes, sizes, final = {}, [], []
+        main_home = str(client._config)
+
+        def capture(argv, **options):
+            if argv[4].startswith(rt.API + "/git/ref/tags/"):
+                self.assertEqual(argv[1:4], ["api", "--method", "GET"])
+                env = options["env"]
+                path = env["GH_CONFIG_DIR"]
+                if path == main_home:
+                    final.append(argv[4])
+                else:
+                    self.assertTrue(all(env[k] == path for k in ("HOME", "USERPROFILE", "XDG_CACHE_HOME", "LOCALAPPDATA")))
+                    self.assertNotIn("SHIP_DO_TOKEN", env)
+                    with lock:
+                        first = path not in homes
+                        homes.setdefault(path, []).append(argv[4])
+                    if first:
+                        gate.wait()
+            result = self.world(argv, **options)
+            with lock:
+                sizes.append(len(result.stdout) + len(result.stderr))
+            return result
+
+        budget._capture = capture
+        start = client.capture_snapshot()
+        paths = [rt.API + "/git/ref/tags/" + row.release for row in start.records]
+        self.assertEqual(len(paths), 9)
+        self.assertCountEqual([tag for part in homes.values() for tag in part], paths)
+        self.assertEqual(len(homes), 4)
+        self.assertFalse(final)
+        first = set(homes)
+        self.assertIs(client.recheck(start, selected_tag=start.records[0].release,
+                                     latest_tag=start.records[-1].release), start)
+        self.assertCountEqual([tag for key in homes.keys() - first for tag in homes[key]], paths)
+        self.assertEqual(len(homes), 8)
+        self.assertEqual(final, [paths[0], paths[-1]])
+        self.assertTrue(all(not Path(path).exists() for path in homes))
+        self.assertEqual((budget.commands, budget.captured_bytes), (before[0] + len(sizes), before[1] + sum(sizes)))
+
+    def test_staging_rechecks_paged_tag_targets_and_the_final_selection(self):
+        doc = self.first()
+        self.world.add(doc)
+        tag = doc["release"]
+        path = rt.API + "/git/ref/tags/" + tag
+        changed = {"ref": "refs/tags/" + tag, "object": {"type": "commit", "sha": "f" * 40}}
+        for when in (1, 2, 3):
+            with self.subTest(when=when):
+                client = self.client(profile="staging-history")
+                calls = []
+
+                def capture(argv, **options):
+                    if argv[4] == path:
+                        calls.append(options["env"]["GH_CONFIG_DIR"])
+                        if len(calls) == when:
+                            return rt.runtime.Capture(0, common.canonical_file_bytes(changed), b"")
+                    return self.world(argv, **options)
+
+                client.budget._capture = capture
+                with self.assertRaises(rt.TransportRefusal):
+                    initial = client.capture_snapshot()
+                    client.recheck(initial, selected_tag=tag, latest_tag=tag)
+                self.assertTrue(client.budget.failed)
+                self.assertEqual(len(calls), when)
+                self.assertTrue(all(not Path(p).exists() for p in calls[:2]))
+                if when == 3:
+                    self.assertEqual(calls[-1], str(client._config))
+
+    def test_staging_tag_error_stops_the_snapshot_and_joins_peers(self):
+        docs = self.first(), wire.v2()
+        for doc in docs:
+            self.world.add(doc)
+        client = self.client(profile="staging-history")
+        entered = threading.Barrier(2, timeout=5)
+        exited = threading.Event()
+        homes = []
+
+        def capture(argv, **options):
+            if not argv[4].startswith(rt.API + "/git/ref/tags/"):
+                return self.world(argv, **options)
+            homes.append(options["env"]["GH_CONFIG_DIR"])
+            entered.wait()
+            if argv[4].endswith("/" + docs[0]["release"]):
+                return rt.runtime.Capture(1, b"", b"failed")
+            try:
+                return self.world(argv, **options)
+            finally:
+                exited.set()
+
+        client.budget._capture = capture
+        with self.assertRaises(rt.TransportRefusal):
+            client.capture_snapshot()
+        self.assertIsNone(client._snapshot)
+        self.assertTrue(client.budget.failed)
+        self.assertTrue(exited.is_set())
+        self.assertTrue(all(not Path(p).exists() for p in homes))
+        self.assertFalse(client.budget._lock.locked())
+
+    def test_staging_tag_workers_never_receive_a_fresh_budget(self):
+        self.world.add(self.first())
+        for fault in ("commands", "bytes", "deadline"):
+            with self.subTest(fault=fault):
+                client = self.client(profile="staging-history")
+                budget = client.budget
+                exact = []
+                self.clock.now = 100
+
+                def capture(argv, **options):
+                    if argv[4].startswith(rt.API + "/git/ref/tags/"):
+                        exact.append(argv[4])
+                        self.assertEqual(fault, "deadline")
+                        self.assertLessEqual(options["timeout"], 0.75)
+                        self.clock.now = 700
+                    result = self.world(argv, **options)
+                    if argv[4].startswith(rt.API + "/tags?"):
+                        if fault == "commands":
+                            budget.commands = rt.MAX_COMMANDS
+                        elif fault == "bytes":
+                            budget.captured_bytes = rt.MAX_BYTES - len(result.stdout) - len(result.stderr) - 65536
+                        else:
+                            self.clock.now = 697
+                    return result
+
+                budget._capture = capture
+                with self.assertRaises(rt.TransportRefusal):
+                    client.capture_snapshot()
+                self.assertTrue(budget.failed)
+                self.assertIsNone(client._snapshot)
+                self.assertEqual(len(exact), int(fault == "deadline"))
+                self.assertEqual(budget._failure_category, "deadline" if fault == "deadline" else "bound")
+
+    def test_staging_tag_scope_rejects_unlisted_or_repeated_commands(self):
+        doc = self.first()
+        self.world.add(doc)
+        tag = doc["release"]
+        self.assertNotEqual(tag, wire.v2()["release"])
+        path = rt.API + "/git/ref/tags/" + tag
+        for fault in ("repeated", "unexpected", "verb", "image", "binary", "profile", "limit"):
+            with self.subTest(fault=fault):
+                client = self.client(profile="default" if fault == "profile" else "staging-history")
+                budget = client.budget
+                original = budget.commands
+                args = [client.gh_bin, "api", "--method", "GET", path, *rt.HEADERS]
+                options = dict(env=client._env, timeout=30, stdout_limit=4 * rt.MIB, stderr_limit=65536)
+                with self.assertRaises(rt.TransportRefusal):
+                    batch = rt._StagingTagBatch(budget, client.gh_bin, [(tag, doc["sha"])])
+                    if fault == "repeated":
+                        batch.capture(args, **options)
+                    elif fault == "unexpected":
+                        args[4] = rt.API + "/git/ref/tags/" + wire.v2()["release"]
+                    elif fault == "verb":
+                        args[3] = "POST"
+                    elif fault == "binary":
+                        args[0] = "different"
+                    elif fault == "image":
+                        args[1:] = ["attestation", "verify", "oci://image"]
+                    elif fault == "limit":
+                        options["timeout"] = 60
+                    batch.capture(args, **options)
+                self.assertEqual(budget.commands, original + int(fault == "repeated"))
+                self.assertTrue(budget.failed)
+
     def test_staging_image_reads_overlap_with_isolated_homes_and_ordered_results(self):
         client, items = self.staging_pair()
         budget = client.budget

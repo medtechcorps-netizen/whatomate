@@ -950,7 +950,10 @@ def _resolve(client, repo_dir, git_binary, selected_tag, candidate_sha, *, forwa
                 if sha in required:
                     # A missing/unsupported complete contract cannot fall back
                     # to reader0, even if this SHA also appears in the v1 prefix.
-                    facts.append(reader.reviewed_v0(sha))
+                    if budget.profile == "staging-history":
+                        facts.append(reader.reviewed_staging_v0(sha))
+                    else:
+                        facts.append(reader.reviewed_v0(sha))
                 elif sha in legacy:
                     facts.append(policy.legacy_reader0(sha))
                 else:

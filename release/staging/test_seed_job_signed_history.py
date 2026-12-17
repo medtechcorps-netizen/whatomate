@@ -50,6 +50,104 @@ class StagingProductHistoryTests(unittest.TestCase):
         self.enterContext(mock.patch.multiple(seed, RELEASE=document["release"], SOURCE=document["sha"],
             MANIFEST=fixture.common.sha256_bytes(raw), WEB=document["images"]["web"]))
 
+    def expected_staging_commands(self, commands):
+        # Replace exactly seven adjacent single-tree, size and contents triples.
+        # Preserve every blob read, its OID and the boundaries of the other work.
+        paths = fixture.policy.SOURCE_PATHS
+        output = []
+        index = groups = 0
+        while index < len(commands):
+            cmd = commands[index]
+            if not (cmd[-5:-3] == ["ls-tree", "-z"] and cmd[-2:] == ["--", paths[0]]):
+                output.append(cmd)
+                index += 1
+                continue
+            prefix, sha = cmd[:-5], cmd[-3]
+            self.assertEqual(prefix[0], str(self.git))
+            self.assertEqual(prefix[-1], "advice.graftFileDeprecated=false")
+            output.append(prefix + ["ls-tree", "-l", "-z", "--full-tree", sha, "--", *paths])
+            for path in paths:
+                entry, size, contents = commands[index:index + 3]
+                self.assertEqual(entry, prefix + ["ls-tree", "-z", sha, "--", path])
+                self.assertEqual(size, prefix + ["cat-file", "-s", contents[-1]])
+                self.assertEqual(contents, prefix + ["cat-file", "blob", contents[-1]])
+                output.append(contents)
+                index += 3
+            groups += 1
+        self.assertGreater(groups, 0)
+        self.assertEqual(len(commands) - len(output), groups * 13)
+        return output
+
+    def test_staging_combined_metadata_rejects_invalid_entries(self):
+        git = fixture.resolver.source_git
+        paths = fixture.policy.SOURCE_PATHS
+        rev = "1" * 40
+        oid = "a" * 40
+        good = [f"100644 blob {oid}       1\t{path}\0".encode() for path in paths]
+        other = good[1:]
+        for label, entries in (
+            ("missing", other),
+            ("missing terminator", good[:-1] + [good[-1][:-1]]),
+            ("duplicate", [good[1], *other]),
+            ("unexpected", [good[0].replace(b"internal/", b"other/"), *other]),
+            ("reordered", [good[1], good[0], *good[2:]]),
+            ("trailing", [*good, b"\0"]),
+            ("symlink", [good[0].replace(b"100644", b"120000"), *other]),
+            ("tree", [good[0].replace(b"blob", b"tree"), *other]),
+            ("object", [good[0].replace(oid.encode(), b"a" * 39 + b"g"), *other]),
+            ("unknown", [good[0].replace(b"1\t", b"-\t"), *other]),
+            ("zero", [good[0].replace(b"1\t", b"0\t"), *other]),
+            ("large", [good[0].replace(b"1\t", b"4194305\t"), *other]),
+            ("sum", [item.replace(b"1\t", b"2000000\t") for item in good]),
+        ):
+            with self.subTest(case=label):
+                reader = git.ImmutableGit(self.repo, self.git, capture=self.world)
+                seen = []
+                original = self.world.git
+                def capture(args):
+                    if args[:2] == ["cat-file", "-t"]:
+                        seen.append(args)
+                        return fixture.rt.runtime.Capture(0, b"commit\n", b"")
+                    if args[0] == "ls-tree":
+                        seen.append(args)
+                        self.assertEqual(args, ["ls-tree", "-l", "-z", "--full-tree", rev, "--", *paths])
+                        return fixture.rt.runtime.Capture(0, b"".join(entries), b"")
+                    return original(args)
+                with mock.patch.object(self.world, "git", side_effect=capture):
+                    with self.assertRaises(git.SourceGitRefusal):
+                        with reader.operation():
+                            reader.reviewed_staging_v0(rev)
+                self.assertTrue(reader.failed)
+                self.assertEqual(len(seen), 2)
+
+    def test_staging_combined_metadata_returns_same_facts_and_checks_sizes(self):
+        git = fixture.resolver.source_git
+        rev = self.add()["sha"]
+        source = git.ImmutableGit(self.repo, self.git, capture=self.world)
+        with source.operation():
+            before = source.calls
+            original = source.reviewed_v0(rev)
+            split = source.calls
+            combined = source.reviewed_staging_v0(rev)
+            self.assertEqual((split - before, source.calls - split), (22, 9))
+            self.assertEqual(combined, original)
+        original_git = self.world.git
+        for fault in ("truncated", "same-length replacement"):
+            with self.subTest(fault=fault):
+                def capture(args):
+                    result = original_git(args)
+                    if args[:2] != ["cat-file", "blob"]:
+                        return result
+                    data = result.stdout
+                    changed = data[:-1] if fault == "truncated" else b"\0" + data[1:]
+                    return fixture.rt.runtime.Capture(0, changed, b"")
+                reader = git.ImmutableGit(self.repo, self.git, capture=self.world)
+                with mock.patch.object(self.world, "git", side_effect=capture):
+                    with self.assertRaises(git.SourceGitRefusal):
+                        with reader.operation():
+                            reader.reviewed_staging_v0(rev)
+                self.assertTrue(reader.failed)
+
     def test_staging_preserves_full_history_trace_and_caps_immutable_git(self):
         old = self.add(version=1)
         latest = self.add()
@@ -68,7 +166,7 @@ class StagingProductHistoryTests(unittest.TestCase):
                 start = self.clock.now
                 normal = ship_records.read(self.repo, gh_binary=self.gh, git_binary=self.git, token=fixture.support.GH_TOKEN,
                     scratch_dir=self.root / f"reference-{start}-{elapsed}", selected_tag=tag, deadline=start + 600)
-                reference = commands()
+                reference = self.expected_staging_commands(commands())
                 self.assertEqual(normal.selected.release, expected["release"])
                 self.assertTrue(any("attestation" in argv for argv in reference))
                 self.world.trace.clear()
@@ -80,10 +178,25 @@ class StagingProductHistoryTests(unittest.TestCase):
                 with mock.patch.object(git, "ImmutableGit", wraps=git.ImmutableGit) as opened:
                     result = setup.signed_product(self.runner, self.world.main, tag=tag)
                 self.assertEqual(result.document, expected)
-                # Only the OCI checks of distinct, already authenticated
-                # releases can interleave. The bootstrap checks, manifests,
-                # source Git and final inventory retain their original order.
+                # Normalize only the two listed tag GETs inside each snapshot.
+                # Keep selected/latest rereads and both snapshot boundaries exact.
                 actual = commands()
+                def tag_pages(trace):
+                    return [i for i, argv in enumerate(trace)
+                            if argv[1:4] == ["api", "--method", "GET"]
+                            and argv[4] == ship_records.transport.API + "/tags?per_page=100&page=1"]
+                pages = tag_pages(reference)
+                self.assertEqual(len(pages), 2)
+                self.assertEqual(tag_pages(actual), pages)
+                for offset in pages:
+                    block = slice(offset + 1, offset + 3)
+                    self.assertEqual([argv[1:4] for argv in reference[block]],
+                                     [["api", "--method", "GET"]] * 2)
+                    self.assertCountEqual([argv[4] for argv in reference[block]],
+                                          [ship_records.transport.API + "/git/ref/tags/" + row["release"]
+                                           for row in (old, latest)])
+                    self.assertCountEqual(actual[block], reference[block])
+                    actual[block] = reference[block]
                 def image_positions(trace):
                     return [i for i, argv in enumerate(trace)
                             if argv[1:3] == ['attestation', 'verify'] and argv[3].startswith('oci://')]
