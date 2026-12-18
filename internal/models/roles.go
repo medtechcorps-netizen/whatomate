@@ -198,6 +198,7 @@ func DefaultPermissions() []Permission {
 		// Chat
 		{Resource: ResourceChat, Action: ActionRead, Description: "View chat conversations"},
 		{Resource: ResourceChat, Action: ActionWrite, Description: "Send messages"},
+		{Resource: ResourceChat, Action: ActionExport, Description: "Export chat conversations"},
 		{Resource: ResourceChatAssign, Action: ActionWrite, Description: "Assign conversations to agents"},
 
 		// Contacts
@@ -337,9 +338,13 @@ func DefaultPermissions() []Permission {
 // SystemRolePermissions returns the default permission mappings for system roles
 func SystemRolePermissions() map[string][]string {
 	// Format: "resource:action"
-	allPermissions := []string{}
+	adminPermissions := []string{}
 	for _, p := range DefaultPermissions() {
-		allPermissions = append(allPermissions, p.Resource+":"+p.Action)
+		// Transcript export requires an explicit grant for every workspace role.
+		if p.Resource == ResourceChat && p.Action == ActionExport {
+			continue
+		}
+		adminPermissions = append(adminPermissions, p.Resource+":"+p.Action)
 	}
 
 	managerPermissions := []string{
@@ -435,7 +440,7 @@ func SystemRolePermissions() map[string][]string {
 	}
 
 	return map[string][]string{
-		"admin":   allPermissions,
+		"admin":   adminPermissions,
 		"manager": managerPermissions,
 		"agent":   agentPermissions,
 	}

@@ -3,6 +3,11 @@ import { clearLegacyWhatsAppReplyAttemptNamespace } from './legacyWhatsAppReplyA
 export const SELECTED_ORGANIZATION_STORAGE_KEY = 'selected_organization_id'
 
 let selectedOrganizationIdentityCleared = false
+let selectionRevision = 0
+
+export function organizationSelectionRevision() {
+  return selectionRevision
+}
 
 export function readSelectedOrganizationId() {
   if (selectedOrganizationIdentityCleared) return null
@@ -14,6 +19,7 @@ export function readSelectedOrganizationId() {
 }
 
 export function setSelectedOrganizationId(organizationId: string) {
+  if (organizationId !== readSelectedOrganizationId()) selectionRevision++
   try {
     localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, organizationId)
     if (localStorage.getItem(SELECTED_ORGANIZATION_STORAGE_KEY) === organizationId) {
@@ -28,6 +34,7 @@ export function setSelectedOrganizationId(organizationId: string) {
 // This tab stops using the selected organization without touching the stored
 // one (it belongs to a newer session in another tab).
 export function suppressBrowserOrganizationIdentity() {
+  selectionRevision++
   selectedOrganizationIdentityCleared = true
 }
 
@@ -38,6 +45,7 @@ export function resumeBrowserOrganizationIdentity() {
 }
 
 export function clearBrowserOrganizationIdentity() {
+  selectionRevision++
   selectedOrganizationIdentityCleared = true
   try {
     localStorage.removeItem(SELECTED_ORGANIZATION_STORAGE_KEY)

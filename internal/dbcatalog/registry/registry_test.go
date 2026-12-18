@@ -103,11 +103,12 @@ func stepID(c stepContract) string {
 func reviewedRevision(id string) (int, error) {
 	switch id {
 	case "SeedSystemRolesForAllOrgs", "SeedSystemRolesForAllOrgs/legacy-super-admin-update":
-		return 3, nil
+		return 4, nil
 	case "SeedPermissionsAndRoles",
 		"SeedSystemRolesForAllOrgs/seedSystemRolesForOrg",
-		"SeedSystemRolesForAllOrgs/FixSystemRolePermissions",
-		"SeedSystemRolesForAllOrgs/ApplyManagerSettingsPolicyMigration",
+		"SeedSystemRolesForAllOrgs/FixSystemRolePermissions":
+		return 3, nil
+	case "SeedSystemRolesForAllOrgs/ApplyManagerSettingsPolicyMigration",
 		"SeedSystemRolesForAllOrgs/MigrateExistingUserRoles",
 		"EnsurePlatformReseller", "EnsureReReplyProductCatalog", "SeedDefaultWidgets":
 		return 2, nil
@@ -448,6 +449,7 @@ func TestReviewedRegistryRevisionInventory(t *testing.T) {
 	}
 	seen := map[string]bool{}
 	advanced := []string{}
+	export := []string{}
 	paired := []string{}
 	unchanged := 0
 	for _, c := range stepContracts {
@@ -466,6 +468,8 @@ func TestReviewedRegistryRevisionInventory(t *testing.T) {
 		case 2:
 			advanced = append(advanced, id)
 		case 3:
+			export = append(export, id)
+		case 4:
 			paired = append(paired, id)
 		default:
 			t.Fatalf("unreviewed revision %d for %s", revision, id)
@@ -480,16 +484,18 @@ func TestReviewedRegistryRevisionInventory(t *testing.T) {
 		}
 	}
 	wantAdvanced := []string{
-		"SeedPermissionsAndRoles",
-		"SeedSystemRolesForAllOrgs/seedSystemRolesForOrg",
-		"SeedSystemRolesForAllOrgs/FixSystemRolePermissions",
 		"SeedSystemRolesForAllOrgs/ApplyManagerSettingsPolicyMigration",
 		"SeedSystemRolesForAllOrgs/MigrateExistingUserRoles",
 		"EnsurePlatformReseller", "EnsureReReplyProductCatalog", "SeedDefaultWidgets",
 	}
+	wantExport := []string{
+		"SeedPermissionsAndRoles",
+		"SeedSystemRolesForAllOrgs/seedSystemRolesForOrg",
+		"SeedSystemRolesForAllOrgs/FixSystemRolePermissions",
+	}
 	wantPaired := []string{"SeedSystemRolesForAllOrgs", "SeedSystemRolesForAllOrgs/legacy-super-admin-update"}
-	if unchanged != 11 || !reflect.DeepEqual(advanced, wantAdvanced) || !reflect.DeepEqual(paired, wantPaired) {
-		t.Fatalf("unexpected revision transition: unchanged=%d advanced=%v paired=%v", unchanged, advanced, paired)
+	if unchanged != 11 || !reflect.DeepEqual(advanced, wantAdvanced) || !reflect.DeepEqual(export, wantExport) || !reflect.DeepEqual(paired, wantPaired) {
+		t.Fatalf("unexpected revision transition: unchanged=%d advanced=%v export=%v paired=%v", unchanged, advanced, export, paired)
 	}
 	for _, id := range []string{"", "legacy-super-admin-update", "SeedSystemRolesForAllOrgs/unknown", "UnreviewedStep"} {
 		if _, err := reviewedRevision(id); err == nil {
