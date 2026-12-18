@@ -90,26 +90,16 @@ func (a *App) publishRealtimeEvent(event queue.RealtimeEvent, fallback *websocke
 			eventCopy.OccurredAt = time.Now().UTC()
 		}
 
-		if root.WSHub != nil {
-			message := websocket.WSMessage{
-				Type:    websocket.TypeRealtimeSync,
-				Payload: eventCopy,
-			}
-			if fallback != nil && fallback.Type != "" {
-				message = *fallback
-			}
-			if eventCopy.UserID != nil {
-				root.WSHub.BroadcastToUser(eventCopy.OrganizationID, *eventCopy.UserID, message)
-			} else {
-				root.WSHub.BroadcastToOrg(eventCopy.OrganizationID, message)
-			}
-		}
+		root.deliverRealtimeEvent(&eventCopy, fallback)
 
 		if root.Redis == nil {
 			return
 		}
 		ctx, cancel := context.WithTimeout(context.Background(), realtimePublishTimeout)
-		err := queue.NewPublisher(root.Redis, root.Log).PublishRealtime(ctx, &eventCopy)
+		// The hub can still be encoding eventCopy. PublishRealtime normalizes
+		// the timestamp in place, so give the Redis publisher its own copy.
+		remoteEvent := eventCopy
+		err := queue.NewPublisher(root.Redis, root.Log).PublishRealtime(ctx, &remoteEvent)
 		cancel()
 		if err != nil {
 			root.Log.Warn(
@@ -120,6 +110,34 @@ func (a *App) publishRealtimeEvent(event queue.RealtimeEvent, fallback *websocke
 			)
 		}
 	})
+}
+
+func (a *App) deliverRealtimeEvent(event *queue.RealtimeEvent, fallback *websocket.WSMessage) {
+	if a.WSHub == nil {
+		return
+	}
+	if event.Kind == queue.RealtimeEventPermissionsChanged {
+		if event.UserID != nil {
+			a.notifyWorkspacePermissionsChanged(event.OrganizationID, *event.UserID)
+		}
+		return
+	}
+	message := websocket.WSMessage{Type: websocket.TypeRealtimeSync, Payload: event}
+	if fallback != nil && fallback.Type != "" {
+		message = *fallback
+	}
+	if event.UserID != nil {
+		a.WSHub.BroadcastToUser(event.OrganizationID, *event.UserID, message)
+	} else {
+		a.WSHub.BroadcastToOrg(event.OrganizationID, message)
+	}
+}
+
+func (a *App) receiveRealtimeEvent(event *queue.RealtimeEvent) {
+	if event == nil || event.OrganizationID == uuid.Nil || event.SourceID == a.realtimeSourceID() {
+		return
+	}
+	a.deliverRealtimeEvent(event, nil)
 }
 
 // StartRealtimeSubscriber fans shared invalidation hints into this replica's
@@ -133,23 +151,7 @@ func (a *App) StartRealtimeSubscriber() error {
 	root.realtimeSourceID()
 	ctx, cancel := context.WithCancel(context.Background())
 	subscriber := queue.NewSubscriber(root.Redis, root.Log)
-	if err := subscriber.SubscribeRealtime(ctx, func(event *queue.RealtimeEvent) {
-		if event == nil || event.OrganizationID == uuid.Nil {
-			return
-		}
-		if event.SourceID != "" && event.SourceID == root.realtimeSourceID() {
-			return
-		}
-		message := websocket.WSMessage{
-			Type:    websocket.TypeRealtimeSync,
-			Payload: event,
-		}
-		if event.UserID != nil {
-			root.WSHub.BroadcastToUser(event.OrganizationID, *event.UserID, message)
-		} else {
-			root.WSHub.BroadcastToOrg(event.OrganizationID, message)
-		}
-	}); err != nil {
+	if err := subscriber.SubscribeRealtime(ctx, root.receiveRealtimeEvent); err != nil {
 		cancel()
 		return err
 	}
