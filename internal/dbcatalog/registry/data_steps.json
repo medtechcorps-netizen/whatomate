@@ -382,7 +382,7 @@
   },
   {
     "id": "SeedPermissionsAndRoles",
-    "rev": 2,
+    "rev": 3,
     "func": "github.com/shridarpatil/whatomate/internal/database.SeedPermissionsAndRoles",
     "kind": "seed-reconciler",
     "baseline": true,
@@ -441,11 +441,11 @@
       "pkg/whatsapp/types.go",
       "pkg/whatsapp/webhook.go"
     ],
-    "closure_sha256": "50a49d5b2e65fe2251a4bf40a4e2850321f31cd424dc30ec750d5346acba704c"
+    "closure_sha256": "5368cc4375362e64c2d5a4b102cc135c58a4eab82bcb0b52a0b6488334582d43"
   },
   {
     "id": "SeedSystemRolesForAllOrgs",
-    "rev": 3,
+    "rev": 4,
     "func": "github.com/shridarpatil/whatomate/internal/database.SeedSystemRolesForAllOrgs",
     "kind": "seed-reconciler",
     "baseline": true,
@@ -504,11 +504,11 @@
       "pkg/whatsapp/types.go",
       "pkg/whatsapp/webhook.go"
     ],
-    "closure_sha256": "df122650fcac7b7b2e900b886753df3c13d09c1207247da0601bb6c2d8f62544"
+    "closure_sha256": "8189c9325d82f824733b601ab841bb037d43dea66f45bbe8339a7df0c6d33708"
   },
   {
     "id": "SeedSystemRolesForAllOrgs/seedSystemRolesForOrg",
-    "rev": 2,
+    "rev": 3,
     "func": "github.com/shridarpatil/whatomate/internal/database.seedSystemRolesForOrg",
     "kind": "seed-reconciler",
     "baseline": true,
@@ -567,12 +567,12 @@
       "pkg/whatsapp/types.go",
       "pkg/whatsapp/webhook.go"
     ],
-    "closure_sha256": "a90a7ae5e4accf7c772c61ace380324d61a04789536fc115a8a8a5ac3bc52ed4",
+    "closure_sha256": "51eebb07ec125f542848b8f2e995d5063c5b7e2b77a4f1e3dcfc41978a1fef4a",
     "parent": "SeedSystemRolesForAllOrgs"
   },
   {
     "id": "SeedSystemRolesForAllOrgs/FixSystemRolePermissions",
-    "rev": 2,
+    "rev": 3,
     "func": "github.com/shridarpatil/whatomate/internal/database.FixSystemRolePermissions",
     "kind": "seed-reconciler",
     "baseline": true,
@@ -631,7 +631,7 @@
       "pkg/whatsapp/types.go",
       "pkg/whatsapp/webhook.go"
     ],
-    "closure_sha256": "7115433b36d468f2ffcb7db15ebe51f48d9b9539d4897827b337b3af1cdf36e5",
+    "closure_sha256": "21eaf3352aff9c309d08daa774a68d7c323ecf08789401e13e8899c142fc5c62",
     "parent": "SeedSystemRolesForAllOrgs"
   },
   {
@@ -764,7 +764,7 @@
   },
   {
     "id": "SeedSystemRolesForAllOrgs/legacy-super-admin-update",
-    "rev": 3,
+    "rev": 4,
     "func": "github.com/shridarpatil/whatomate/internal/database.SeedSystemRolesForAllOrgs",
     "kind": "seed-reconciler",
     "baseline": true,
@@ -823,7 +823,7 @@
       "pkg/whatsapp/types.go",
       "pkg/whatsapp/webhook.go"
     ],
-    "closure_sha256": "df122650fcac7b7b2e900b886753df3c13d09c1207247da0601bb6c2d8f62544",
+    "closure_sha256": "8189c9325d82f824733b601ab841bb037d43dea66f45bbe8339a7df0c6d33708",
     "parent": "SeedSystemRolesForAllOrgs"
   },
   {
@@ -950,7 +950,7 @@
       "pkg/whatsapp/types.go",
       "pkg/whatsapp/webhook.go"
     ],
-    "closure_sha256": "61138620f200cf28278be07f1fbe2ecada8599e6753e2d59324a80d19c820335"
+    "closure_sha256": "4ed81849a047b32713afbd59654efb59ee754ba993694b0fceb7e9e6e8b1d191"
   },
   {
     "id": "EnsurePlatformReseller",
@@ -1436,7 +1436,7 @@
       "pkg/whatsapp/types.go",
       "pkg/whatsapp/webhook.go"
     ],
-    "closure_sha256": "693ed08a8191fcd6316d0e7fa6930ecc9c2cf57126d039e9d3da55be11b96905"
+    "closure_sha256": "b28fd4fd623fdd90f49bfc387e8b0be824c971ddb8b0d7a2bc4f7f64b20bb810"
   },
   {
     "id": "BackfillLegacyWhatsAppInbox",
