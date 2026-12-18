@@ -1531,6 +1531,97 @@ func TestMetaMessengerSessionDeadlineHint(t *testing.T) {
 	}
 }
 
+func TestMetaMessengerDiscoveryIncompleteResponse(t *testing.T) {
+	const denied = `{"error":{"code":200,"error_subcode":0,"message":"private-detail"}}`
+	const timeoutHint = "messenger_page_lookup_timeout"
+	const deniedHint = "messenger_portfolio_access_denied"
+	for _, tc := range []struct {
+		name     string
+		status   int
+		readErr  error
+		tooLarge bool
+		want     string
+	}{
+		{"gateway_short", 504, io.ErrUnexpectedEOF, false, timeoutHint},
+		{"gateway_large", 504, nil, true, timeoutHint},
+		{"gateway_complete", 504, nil, false, timeoutHint},
+		{"gateway_canceled", 504, context.Canceled, false, ""},
+		{"gateway_deadline", 504, context.DeadlineExceeded, false, timeoutHint},
+		{"forbidden_short", 403, io.ErrUnexpectedEOF, false, ""},
+		{"forbidden_large", 403, nil, true, ""},
+		{"forbidden_complete", 403, nil, false, deniedHint},
+		{"bad_gateway_short", 502, io.ErrUnexpectedEOF, false, ""},
+		{"ok_short", 200, errors.New("private-detail 504"), false, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var ownedCalls atomic.Int32
+			app := newMetaMessengerInventoryTransportApp(func(req *http.Request) (*http.Response, error) {
+				status := http.StatusOK
+				var body io.Reader = strings.NewReader(`{"data":[]}`)
+				switch req.URL.Path {
+				case "/v25.0/" + metaLifecycleTestUserID + "/assigned_pages",
+					"/v25.0/" + metaLifecycleTestUserID + "/accounts":
+				case "/v25.0/" + metaLifecycleTestBusinessID + "/owned_pages":
+					ownedCalls.Add(1)
+					status = tc.status
+					// Even a complete-looking JSON prefix is untrusted if the read fails.
+					body = strings.NewReader(denied)
+					if tc.readErr != nil {
+						body = io.MultiReader(body, iotest.ErrReader(tc.readErr))
+					} else if tc.tooLarge {
+						body = io.MultiReader(body, strings.NewReader(strings.Repeat(" ", int(metaMessengerGraphMaxResponse))))
+					}
+				default:
+					return nil, errors.New("unexpected inventory endpoint")
+				}
+				return &http.Response{Request: req, StatusCode: status, Body: io.NopCloser(body)}, nil
+			})
+			businesses, pages, err := app.discoverMetaMessengerSystemUserInventory(
+				t.Context(), "synthetic", metaMessengerTokenInspection{BusinessEdgeProofRequired: true},
+				metaMessengerPlatformUser{
+					UserID: metaLifecycleTestUserID, TokenKind: metaMessengerTokenKindSystemUser,
+					ClientBusinessID: metaLifecycleTestBusinessID,
+				},
+			)
+			require.Equal(t, int32(1), ownedCalls.Load())
+			require.Nil(t, businesses)
+			require.Nil(t, pages)
+			var stage *metaMessengerRevalidationError
+			require.ErrorAs(t, err, &stage)
+			require.Equal(t, metaMessengerRevalidationStageOwnedPages, stage.Stage)
+			require.Equal(t, tc.readErr == context.Canceled, errors.Is(err, context.Canceled))
+			require.Equal(t, tc.readErr == context.DeadlineExceeded, errors.Is(err, context.DeadlineExceeded))
+			request := testutil.NewJSONRequest(t, map[string]any{})
+			require.NoError(t, sendMetaMessengerPageLookupError(request, err))
+			require.Equal(t, http.StatusBadGateway, testutil.GetResponseStatusCode(request))
+			var got map[string]any
+			testutil.ParseJSONResponse(t, request, &got)
+			want := map[string]any{"status": "error", "message": "Meta Page ownership could not be verified", "data": nil}
+			if tc.want != "" {
+				want["error_type"] = tc.want
+			}
+			assert.Equal(t, want, got)
+
+			var logs bytes.Buffer
+			app.Log = metaMessengerDebugTestLogger(&logs)
+			app.logMessengerAttempt(request, "MR-123456abcdef", "callback", "discovery", time.Now(), err)
+			line := logs.String()
+			assert.Contains(t, line, "stage=owned_pages")
+			assert.Contains(t, line, "handler_status=502")
+			assert.NotContains(t, line, "private-detail")
+			if tc.readErr == io.ErrUnexpectedEOF || tc.tooLarge {
+				assert.Equal(t, tc.status == http.StatusGatewayTimeout, strings.Contains(line, "meta_http_status=504"))
+				assert.NotContains(t, line, "meta_code=")
+				assert.NotContains(t, line, "meta_subcode=")
+				assert.Empty(t, metaMessengerAuthorizationHint(err))
+				outcome, reason := classifyMetaMessengerRevalidationError(err)
+				assert.Equal(t, "transient", outcome)
+				assert.Equal(t, "provider_revalidation_failed", reason)
+			}
+		})
+	}
+}
+
 func TestMetaMessengerOwnedPagesDeadlineClassification(t *testing.T) {
 	for _, phase := range []string{"request", "response body", "request canceled", "body canceled", "provider 504"} {
 		t.Run(phase, func(t *testing.T) {
@@ -1953,6 +2044,153 @@ func TestMetaMessengerSystemUserSelectionRejectsInvalidAssignment(t *testing.T) 
 			var staged *metaMessengerRevalidationError
 			require.True(t, errors.As(err, &staged))
 			assert.Equal(t, testCase.expectedStage, staged.Stage)
+		})
+	}
+}
+
+func TestMetaMessengerApprovalVerifiesSubscriptionOnce(t *testing.T) {
+	const unavailable = "ReReply could not verify this Page. Check its connection before trying activation again."
+	for _, tc := range []struct {
+		name         string
+		subscription int
+		allowed      bool
+		transient    bool
+	}{
+		{"system_user", 1, true, false},
+		{"duplicate_would_time_out", 1, true, false},
+		{"subscription_timeout", 1, false, true},
+		{"subscription_deadline", 1, false, true},
+		{"ownership_timeout", 0, false, true},
+		{"subscription_denied", 1, false, false},
+		{"subscription_missing", 1, false, false},
+		{"wrong_field", 1, false, false},
+		{"wrong_app", 1, false, false},
+		{"assignment_removed", 0, false, false},
+		{"credential_replaced", 0, false, false},
+		{"development_user", 1, true, false},
+		{"development_timeout", 1, false, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			started := time.Now().UTC()
+			snapshot := metaMessengerRevalidationSnapshot{
+				OrganizationID: uuid.New(),
+				AuthorityToken: "fixture-authority",
+				PageToken:      "fixture-page",
+			}
+			snapshot.OAuth.ID, snapshot.OAuth.Version = uuid.New(), 3
+			snapshot.Webhook.ID, snapshot.Webhook.Version = uuid.New(), 5
+			snapshot.Account.ExternalAccountID = metaLifecycleTestPageID
+			metadata := models.JSONB{
+				"meta_platform_app_id":                 metaLifecycleTestAppID,
+				"meta_authorizing_user_id":             metaLifecycleTestUserID,
+				"meta_business_id":                     metaLifecycleTestBusinessID,
+				"meta_granted_scopes":                  append([]string(nil), metaMessengerSystemUserRequiredScopes...),
+				"meta_ownership_checked_at":            started.Format(time.RFC3339Nano),
+				metaMessengerAuthorizationTokenKindKey: metaMessengerTokenKindSystemUser,
+			}
+			development := strings.HasPrefix(tc.name, "development_")
+			if development {
+				metadata[metaMessengerAuthorizationTokenKindKey] = metaMessengerTokenKindUser
+				metadata["meta_granted_scopes"] = append([]string(nil), metaMessengerRequiredScopes...)
+			} else {
+				setMetaMessengerBusinessAuthorityEvidence(
+					metadata, metaLifecycleTestAppID, metaLifecycleTestUserID, metaLifecycleTestBusinessID,
+					metaLifecycleTestPageID, started, snapshot.OAuth.ID, snapshot.OAuth.Version,
+				)
+			}
+			snapshot.Account.Metadata = metadata
+			if tc.name == "credential_replaced" {
+				snapshot.OAuth.Version++
+			}
+
+			var calls []string
+			var subscriptions int
+			app := newMetaMessengerInventoryTransportApp(func(req *http.Request) (*http.Response, error) {
+				require.Equal(t, http.MethodGet, req.Method)
+				path := strings.TrimPrefix(req.URL.Path, "/v25.0/")
+				calls = append(calls, path)
+				status := http.StatusOK
+				var body string
+				switch path {
+				case "debug_token":
+					switch req.URL.Query().Get("input_token") {
+					case snapshot.AuthorityToken:
+						body = `{"data":{"is_valid":true,"app_id":"100000000000001","type":"SYSTEM_USER","user_id":"900000000000001","scopes":["public_profile","pages_show_list","pages_manage_metadata","pages_messaging"]}}`
+					case snapshot.PageToken:
+						body = `{"data":{"is_valid":true,"app_id":"100000000000001","type":"PAGE","user_id":"700000000000001"}}`
+					default:
+						t.Fatal("unexpected inspection")
+					}
+				case "me":
+					body = `{"id":"900000000000001","client_business_id":"200000000000001"}`
+				case metaLifecycleTestUserID + "/assigned_pages":
+					body = `{"data":[{"id":"700000000000001","name":"Review","tasks":["MESSAGING","MODERATE"]}]}`
+					if tc.name == "assignment_removed" {
+						body = `{"data":[]}`
+					}
+				case metaLifecycleTestUserID + "/accounts":
+					body = `{"data":[{"id":"700000000000001","name":"Review","access_token":"fixture-page"}]}`
+				case metaLifecycleTestBusinessID + "/owned_pages":
+					body = `{"data":[{"id":"700000000000001","name":"Review"}]}`
+					if tc.name == "ownership_timeout" {
+						status, body = http.StatusGatewayTimeout, "fixture unavailable"
+					}
+				case metaLifecycleTestPageID + "/subscribed_apps":
+					subscriptions++
+					body = `{"data":[{"id":"100000000000001","subscribed_fields":["messages"]}]}`
+					switch tc.name {
+					case "duplicate_would_time_out":
+						if subscriptions > 1 {
+							status, body = http.StatusGatewayTimeout, "fixture unavailable"
+						}
+					case "subscription_timeout", "development_timeout":
+						status, body = http.StatusGatewayTimeout, "fixture unavailable"
+					case "subscription_deadline":
+						return nil, context.DeadlineExceeded
+					case "subscription_denied":
+						status, body = http.StatusForbidden, `{"error":{"code":200}}`
+					case "subscription_missing":
+						body = `{"data":[]}`
+					case "wrong_field":
+						body = `{"data":[{"id":"100000000000001","subscribed_fields":["feed"]}]}`
+					case "wrong_app":
+						body = `{"data":[{"id":"100000000000002","subscribed_fields":["messages"]}]}`
+					}
+				default:
+					t.Fatal("unexpected Graph operation")
+				}
+				return &http.Response{Request: req, StatusCode: status, Body: io.NopCloser(strings.NewReader(body))}, nil
+			})
+
+			got, err := app.freshMetaMessengerSubscriptionApproval(t.Context(), snapshot)
+			require.Equal(t, tc.subscription, subscriptions)
+			if tc.name == "credential_replaced" {
+				require.Empty(t, calls)
+			}
+			if tc.subscription == 1 {
+				expected := []string{metaLifecycleTestPageID + "/subscribed_apps"}
+				if !development {
+					expected = append([]string{
+						"debug_token", "me", metaLifecycleTestUserID + "/assigned_pages",
+						metaLifecycleTestUserID + "/accounts", metaLifecycleTestBusinessID + "/owned_pages", "debug_token",
+					}, expected...)
+				}
+				require.Equal(t, expected, calls)
+			}
+			if !tc.allowed {
+				require.Error(t, err)
+				require.Equal(t, metaMessengerSubscriptionApproval{}, got)
+				require.Equal(t, tc.transient, err.Error() == unavailable)
+				return
+			}
+			require.NoError(t, err)
+			require.Equal(t, metaLifecycleTestPageID, got.PageID)
+			require.Equal(t, snapshot.OAuth.ID, got.OAuthCredentialID)
+			require.Equal(t, snapshot.OAuth.Version, got.OAuthCredentialVersion)
+			require.Equal(t, snapshot.Webhook.ID, got.WebhookCredentialID)
+			require.Equal(t, snapshot.Webhook.Version, got.WebhookCredentialVersion)
+			require.False(t, got.CheckedAt.Before(started))
+			require.Equal(t, development, got.BusinessAuthorityCheckedAt.IsZero())
 		})
 	}
 }
@@ -2773,7 +3011,9 @@ func TestMetaMessengerLifecycleUsesRealRedisForRateAndReplayFences(t *testing.T)
 	startKey := metaMessengerStartStateKey(organizationID, userID, nonce)
 	selectionKey := metaMessengerSelectionStateKey(organizationID, userID, sessionID)
 	t.Cleanup(func() {
-		_ = redisClient.Del(t.Context(), rateKey, replayKey, startKey, selectionKey).Err()
+		ctx, cancel := context.WithTimeout(context.Background(), time.Second)
+		defer cancel()
+		assert.NoError(t, redisClient.Del(ctx, rateKey, replayKey, startKey, selectionKey).Err())
 	})
 
 	first := testutil.NewJSONRequest(t, map[string]any{})

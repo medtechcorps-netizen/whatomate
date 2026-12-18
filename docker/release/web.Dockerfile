@@ -40,6 +40,8 @@ ADD --checksum=sha256:70b188a86d81f30d7510aab30e25d638ed5037dded6691af1533952b71
 ADD --checksum=sha256:e6fe66bfd5bbb40043020611458689937464965f928832128bb952deb6c4e37f https://security.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.39-0ubuntu8.13_amd64.deb /tmp/libc6-security.deb
 ADD --checksum=sha256:12b06e00f91375635149b5f6a20da4bb85da6f916a57128dbb429653764fb18b https://security.ubuntu.com/ubuntu/pool/main/g/glibc/libc-bin_2.39-0ubuntu8.13_amd64.deb /tmp/libc-bin-security.deb
 ADD --checksum=sha256:5542bd2ade4f6442c1d35f5d8e24ca15874dc656e7b5c48b181d4c736d32e898 https://security.ubuntu.com/ubuntu/pool/main/d/dbus/libdbus-1-3_1.14.10-4ubuntu4.2_amd64.deb /tmp/libdbus-1-3-security.deb
+ADD --checksum=sha256:6b746d6b5a1181d3b966edcaa7c7fa7cdeda5049153ba6f41cfeedae973616b0 https://security.ubuntu.com/ubuntu/pool/main/s/shadow/login_4.13+dfsg1-4ubuntu3.4_amd64.deb /tmp/login-security.deb
+ADD --checksum=sha256:58a25490f051a4e0d40407d908d619c60c0dfecf23fa6bc1fb8af3c93227a892 https://security.ubuntu.com/ubuntu/pool/main/s/shadow/passwd_4.13+dfsg1-4ubuntu3.4_amd64.deb /tmp/passwd-security.deb
 
 ADD --checksum=sha256:a50cb45f355b7af1f6d758c1b360717877ba0a398cc8cbe6d2a7a3a26e225992 https://github.com/rhasspy/piper/releases/download/2023.11.14-2/piper_linux_x86_64.tar.gz /tmp/piper.tar.gz
 RUN tar xf /tmp/piper.tar.gz -C /tmp && rm /tmp/piper.tar.gz
@@ -155,6 +157,11 @@ RUN --mount=type=bind,from=piper-download,source=/tmp/libc6-security.deb,target=
     && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' libc6:amd64)" = '2.39-0ubuntu8.13 amd64 install ok installed' \
     && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' libc-bin:amd64)" = '2.39-0ubuntu8.13 amd64 install ok installed' \
     && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' libdbus-1-3:amd64)" = '1.14.10-4ubuntu4.2 amd64 install ok installed'
+RUN --mount=type=bind,from=piper-download,source=/tmp/login-security.deb,target=/tmp/login-security.deb,ro \
+    --mount=type=bind,from=piper-download,source=/tmp/passwd-security.deb,target=/tmp/passwd-security.deb,ro \
+    DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/login-security.deb /tmp/passwd-security.deb \
+    && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' login:amd64)" = '1:4.13+dfsg1-4ubuntu3.4 amd64 install ok installed' \
+    && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' passwd:amd64)" = '1:4.13+dfsg1-4ubuntu3.4 amd64 install ok installed'
 COPY --from=builder /app/rereply ./rereply
 COPY --from=builder /app/media-reference-inventory ./media-reference-inventory
 COPY --from=builder /app/config.example.toml ./config.toml

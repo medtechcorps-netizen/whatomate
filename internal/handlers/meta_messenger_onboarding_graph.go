@@ -1487,6 +1487,15 @@ func (a *App) metaMessengerPageHasConfiguredAppSubscription(
 	return false, nil
 }
 
+// Page discovery can use a confirmed HTTP 504 even if the body is unreadable.
+// Keep the ordinary invalid-response error for other callers. No provider
+// fields can be inferred from a partial response.
+type metaMessengerIncompleteGatewayBody struct{}
+
+func (metaMessengerIncompleteGatewayBody) Error() string {
+	return "meta provider response was invalid"
+}
+
 // The transport may include a URL or response data in its error. Retain
 // only the standard context cause and a message safe for the caller.
 type metaMessengerGraphInterruption struct {
@@ -1555,11 +1564,12 @@ func (a *App) doMetaMessengerGraphJSON(
 	}
 	defer func() { _ = response.Body.Close() }()
 	payload, err := io.ReadAll(io.LimitReader(response.Body, metaMessengerGraphMaxResponse+1))
-	if err != nil {
+	if err != nil || int64(len(payload)) > metaMessengerGraphMaxResponse {
+		if response.StatusCode == http.StatusGatewayTimeout &&
+			!errors.Is(err, context.Canceled) && !errors.Is(err, context.DeadlineExceeded) {
+			return metaMessengerIncompleteGatewayBody{}
+		}
 		return metaMessengerGraphIOError(err, "meta provider response was invalid")
-	}
-	if int64(len(payload)) > metaMessengerGraphMaxResponse {
-		return errors.New("meta provider response was invalid")
 	}
 	if response.StatusCode < http.StatusOK || response.StatusCode >= http.StatusMultipleChoices {
 		var envelope metaMessengerGraphErrorEnvelope

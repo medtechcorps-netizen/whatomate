@@ -17,6 +17,8 @@ import (
 	"gorm.io/gorm/clause"
 )
 
+const errMetaMessengerActivationUnverified metaMessengerSubscriptionError = "ReReply could not verify this Page. Check its connection before trying activation again."
+
 type approveMetaMessengerRequest struct {
 	Approve bool `json:"approve"`
 }
@@ -61,6 +63,9 @@ func (a *App) ApproveMetaMessengerActivation(r *fastglue.Request) error {
 	providerCtx, cancel := context.WithTimeout(requestContext(r), metaMessengerProviderOperationLimit)
 	evidence, subscriptionErr := a.freshMetaMessengerSubscriptionApproval(providerCtx, snapshot)
 	cancel()
+	if errors.Is(subscriptionErr, errMetaMessengerActivationUnverified) {
+		return r.SendErrorEnvelope(fasthttp.StatusConflict, errMetaMessengerActivationUnverified.Error(), nil, "")
+	}
 	if subscriptionErr != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusConflict, "Meta no longer reports the required Page messages subscription; reconnect and test again", nil, "")
 	}
@@ -95,24 +100,36 @@ func (a *App) freshMetaMessengerSubscriptionApproval(
 		) {
 			return metaMessengerSubscriptionApproval{}, errors.New("stored Messenger business authority is invalid")
 		}
+		// The final step in this ownership check is a fresh messages subscription
+		// read for this exact Page and app. Do not repeat that Graph request.
 		outcome, _, businessAuthorityVerified := a.checkMetaMessengerOwnership(ctx, snapshot)
+		if outcome == "transient" {
+			return metaMessengerSubscriptionApproval{}, errMetaMessengerActivationUnverified
+		}
 		if outcome != "" || !businessAuthorityVerified {
 			return metaMessengerSubscriptionApproval{}, errors.New("messenger business authority is no longer current")
 		}
 		if usesExactBusinessAuthority {
 			businessAuthorityCheckedAt = time.Now().UTC()
 		}
+	} else {
+		subscribed, err := a.metaMessengerPageHasConfiguredAppSubscription(
+			ctx,
+			snapshot.Account.ExternalAccountID,
+			snapshot.PageToken,
+		)
+		if err != nil {
+			if outcome, _ := classifyMetaMessengerRevalidationError(err); outcome == "transient" {
+				return metaMessengerSubscriptionApproval{}, errMetaMessengerActivationUnverified
+			}
+			return metaMessengerSubscriptionApproval{}, err
+		}
+		if !subscribed {
+			return metaMessengerSubscriptionApproval{}, errors.New("required Page messages subscription is missing")
+		}
 	}
-	subscribed, err := a.metaMessengerPageHasConfiguredAppSubscription(
-		ctx,
-		snapshot.Account.ExternalAccountID,
-		snapshot.PageToken,
-	)
-	if err != nil {
-		return metaMessengerSubscriptionApproval{}, err
-	}
-	if !subscribed {
-		return metaMessengerSubscriptionApproval{}, errors.New("required Page messages subscription is missing")
+	if ctx.Err() != nil {
+		return metaMessengerSubscriptionApproval{}, errMetaMessengerActivationUnverified
 	}
 	return metaMessengerSubscriptionApproval{
 		PageID: snapshot.Account.ExternalAccountID, CheckedAt: time.Now().UTC(),

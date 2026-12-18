@@ -386,7 +386,7 @@ func sendMetaMessengerPageLookupError(r *fastglue.Request, err error) error {
 	var provider *metaMessengerProviderError
 	fromProvider := errors.As(err, &provider) && provider != nil
 	switch {
-	case metaMessengerProviderTimedOut(err):
+	case metaMessengerProviderTimedOut(err), errors.Is(err, metaMessengerIncompleteGatewayBody{}):
 		kind = "messenger_page_lookup_timeout"
 	case fromProvider && provider.StatusCode == fasthttp.StatusForbidden &&
 		provider.Code == 200 && provider.Subcode == 0 && provider.nonTransient &&
@@ -416,6 +416,8 @@ func (a *App) logMessengerAttempt(r *fastglue.Request, ref, phase, step string, 
 	var provider *metaMessengerProviderError
 	if errors.As(cause, &provider) && provider != nil {
 		fields = append(fields, "meta_http_status", provider.StatusCode, "meta_code", provider.Code, "meta_subcode", provider.Subcode)
+	} else if phase == "callback" && step == "discovery" && errors.Is(cause, metaMessengerIncompleteGatewayBody{}) {
+		fields = append(fields, "meta_http_status", fasthttp.StatusGatewayTimeout)
 	}
 	a.Log.Info("Messenger onboarding attempt", fields...)
 }
