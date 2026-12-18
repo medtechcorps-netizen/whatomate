@@ -264,7 +264,7 @@ func TestSeedSystemRolesForOrg_AgentIsDefault(t *testing.T) {
 	assert.True(t, agentRole.IsDefault, "agent role should be the default role")
 }
 
-func TestSeedSystemRolesForOrg_AdminRoleHasAllPermissions(t *testing.T) {
+func TestSeedSystemRolesForOrg_AdminGetsDefaultPermissions(t *testing.T) {
 	db := testutil.SetupTestDB(t)
 	cleanAll(t, db)
 
@@ -287,8 +287,26 @@ func TestSeedSystemRolesForOrg_AdminRoleHasAllPermissions(t *testing.T) {
 	err = db.Model(&adminRole).Association("Permissions").Find(&perms)
 	require.NoError(t, err)
 
-	totalPerms := len(models.DefaultPermissions())
-	assert.Equal(t, totalPerms, len(perms), "admin role should have all permissions")
+	var keys []string
+	for _, permission := range perms {
+		keys = append(keys, permission.Resource+":"+permission.Action)
+	}
+	require.ElementsMatch(t, models.SystemRolePermissions()["admin"], keys)
+	require.NotContains(t, keys, "chat:export")
+
+	var export models.Permission
+	require.NoError(t, db.Where("resource = ? AND action = ?", models.ResourceChat, models.ActionExport).First(&export).Error)
+	// Clear leaves GORM's association statement bound to the join table.
+	// Start each role operation with a fresh association.
+	require.NoError(t, db.Model(&adminRole).Association("Permissions").Clear())
+	require.False(t, roleHasPermission(t, db, adminRole.ID, models.ResourceChat, models.ActionRead))
+	require.NoError(t, database.FixSystemRolePermissions(db))
+	require.True(t, roleHasPermission(t, db, adminRole.ID, models.ResourceChat, models.ActionRead))
+	require.False(t, roleHasPermission(t, db, adminRole.ID, models.ResourceChat, models.ActionExport))
+	require.NoError(t, db.Model(&adminRole).Association("Permissions").Append(&export))
+	require.True(t, roleHasPermission(t, db, adminRole.ID, models.ResourceChat, models.ActionExport))
+	require.NoError(t, database.FixSystemRolePermissions(db))
+	require.True(t, roleHasPermission(t, db, adminRole.ID, models.ResourceChat, models.ActionExport))
 }
 
 func TestSeedSystemRolesForOrg_ManagerKeepsOperationsButNotSensitiveSettings(t *testing.T) {

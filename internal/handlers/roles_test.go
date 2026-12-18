@@ -260,6 +260,80 @@ func TestApp_UpdateRole_Success(t *testing.T) {
 	assert.Len(t, resp.Data.Permissions, 3)
 }
 
+func TestApp_UpdateRole_ExplicitEmptyPermissions(t *testing.T) {
+	app := newTestApp(t)
+	org := testutil.CreateTestOrganization(t, app.DB)
+	permissions := testutil.GetOrCreateTestPermissions(t, app.DB)
+	require.GreaterOrEqual(t, len(permissions), 2)
+	operator := createRoleOperator(t, app, org.ID, "roles:write")
+	custom := testutil.CreateTestRoleExact(t, app.DB, org.ID, "Clearable", false, true, permissions[:2])
+	system := testutil.CreateTestRoleExact(t, app.DB, org.ID, "manager", true, false, permissions[:2])
+	keys := []string{permissions[0].Resource + ":" + permissions[0].Action, permissions[1].Resource + ":" + permissions[1].Action}
+
+	check := func(role *models.CustomRole, super bool, data map[string]any, want []string) {
+		t.Helper()
+		req := testutil.NewJSONRequest(t, data)
+		testutil.SetAuthContext(req, org.ID, operator.ID)
+		req.RequestCtx.SetUserValue("id", role.ID.String())
+		req.RequestCtx.SetUserValue("is_super_admin", super)
+		require.NoError(t, app.UpdateRole(req))
+		require.Equal(t, fasthttp.StatusOK, testutil.GetResponseStatusCode(req))
+
+		var result struct {
+			Data handlers.RoleResponse `json:"data"`
+		}
+		require.NoError(t, json.Unmarshal(testutil.GetResponseBody(req), &result))
+		require.Equal(t, role.IsDefault, result.Data.IsDefault)
+		require.NotNil(t, result.Data.Permissions)
+		require.ElementsMatch(t, want, result.Data.Permissions)
+
+		var saved models.CustomRole
+		require.NoError(t, app.DB.Preload("Permissions").First(&saved, "id = ?", role.ID).Error)
+		var actual []string
+		for _, p := range saved.Permissions {
+			actual = append(actual, p.Resource+":"+p.Action)
+		}
+		require.ElementsMatch(t, want, actual)
+	}
+
+	require.Contains(t, models.SystemRolePermissions(), system.Name)
+	reject := func(role *models.CustomRole, selection []string) {
+		t.Helper()
+		req := testutil.NewJSONRequest(t, map[string]any{"permissions": selection, "description": "Must not save"})
+		testutil.SetAuthContext(req, org.ID, operator.ID)
+		req.RequestCtx.SetUserValue("id", role.ID.String())
+		req.RequestCtx.SetUserValue("is_super_admin", true)
+		require.NoError(t, app.UpdateRole(req))
+		require.Equal(t, fasthttp.StatusBadRequest, testutil.GetResponseStatusCode(req))
+
+		var saved models.CustomRole
+		require.NoError(t, app.DB.Preload("Permissions").First(&saved, "id = ?", role.ID).Error)
+		require.NotEqual(t, "Must not save", saved.Description)
+		var actual []string
+		for _, p := range saved.Permissions {
+			actual = append(actual, p.Resource+":"+p.Action)
+		}
+		require.ElementsMatch(t, keys, actual)
+		require.Equal(t, role.IsDefault, saved.IsDefault)
+	}
+
+	for _, role := range []*models.CustomRole{custom, system} {
+		reject(role, []string{"bad-key"})
+		reject(role, []string{"missing_fixture:unknown"})
+		reject(role, []string{keys[0], "missing_fixture:unknown"})
+		reject(role, []string{keys[0], keys[0]})
+	}
+	reject(system, []string{})
+
+	check(custom, false, map[string]any{"description": "Metadata only"}, keys)
+	check(custom, false, map[string]any{"permissions": nil}, keys)
+	clear := map[string]any{"permissions": []string{}}
+	check(custom, false, clear, []string{})
+	check(custom, false, clear, []string{})
+	check(system, false, clear, keys)
+	check(system, true, map[string]any{"permissions": keys[:1]}, keys[:1])
+}
+
 func TestApp_UpdateRole_SystemRoleOnlyDescription(t *testing.T) {
 	app := newTestApp(t)
 	org := testutil.CreateTestOrganization(t, app.DB)
