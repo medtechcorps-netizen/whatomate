@@ -8,6 +8,8 @@ import ChatExportDialog from './ChatExportDialog.vue'
 import type { ChatExportConversation, ChatExportRequest } from '@/services/chatExport'
 
 const mocks = vi.hoisted(() => ({ capabilities: vi.fn(), preview: vi.fn(), download: vi.fn(), cancel: vi.fn(), marker: vi.fn(), auth: {} as any, organizations: {} as any }))
+const onChannelSync = vi.hoisted(() => vi.fn())
+vi.mock('@/services/websocket', () => ({ wsService: { onChannelSync } }))
 vi.mock('@/services/chatExport', async importOriginal => ({ ...(await importOriginal<typeof import('@/services/chatExport')>()), chatExportsService: mocks }))
 vi.mock('@/stores/auth', () => ({ useAuthStore: () => mocks.auth }))
 vi.mock('@/stores/organizations', () => ({ useOrganizationsStore: () => mocks.organizations }))
@@ -164,19 +166,78 @@ describe('chat export dialog', () => {
     expect(mocks.download).not.toHaveBeenCalled()
   })
 
+  it('rechecks a hidden action on focus at most once per 30 seconds until a missed grant arrives', async () => {
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000)
+    mocks.auth.user.role.permissions = [{ resource: 'chat', action: 'read' }]
+    const denied = { available: false, max_selected: 2000 }
+    mocks.capabilities.mockResolvedValueOnce(denied).mockResolvedValueOnce(denied)
+    wrapper = mount(ChatExportDialog, { props: { filters: {} } })
+    await flushPromises()
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    clock.mockReturnValue(129_999)
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(mocks.capabilities).toHaveBeenCalledTimes(2)
+    expect(wrapper.find('[aria-label="Export chats"]').exists()).toBe(false)
+
+    clock.mockReturnValue(130_000)
+    window.dispatchEvent(new Event('focus'))
+    await flushPromises()
+    expect(wrapper.find('[aria-label="Export chats"]').exists()).toBe(true)
+    clock.mockReturnValue(160_000)
+    window.dispatchEvent(new Event('focus'))
+    expect(mocks.capabilities).toHaveBeenCalledTimes(3)
+    expect(mocks.preview).not.toHaveBeenCalled()
+    expect(mocks.download).not.toHaveBeenCalled()
+  })
+
+  it('retires an open preview on socket reconnect after revocation and leaves a later grant closed', async () => {
+    const unsubscribe = vi.fn()
+    onChannelSync.mockReturnValueOnce(unsubscribe)
+    await open()
+    const sync = onChannelSync.mock.calls[0]![0]
+    const clock = vi.spyOn(Date, 'now').mockReturnValue(100_000)
+    sync({ reason: 'message' })
+    expect(mocks.capabilities).toHaveBeenCalledOnce()
+    mocks.capabilities.mockResolvedValueOnce({ available: false, max_selected: 2000 })
+    sync({ reason: 'reconnected' })
+    window.dispatchEvent(new Event('online'))
+    await flushPromises()
+    expect(wrapper!.find('[aria-label="Export chats"]').exists()).toBe(false)
+    expect(wrapper!.text()).not.toContain('Person 1')
+    expect(mocks.capabilities).toHaveBeenCalledTimes(2)
+
+    clock.mockReturnValue(130_000)
+    window.dispatchEvent(new Event('online'))
+    await flushPromises()
+    expect(wrapper!.find('[aria-label="Export chats"]').exists()).toBe(true)
+    expect(wrapper!.text()).not.toContain('Download ZIP')
+    expect(mocks.preview).toHaveBeenCalledOnce()
+    expect(mocks.download).not.toHaveBeenCalled()
+    wrapper!.unmount()
+    wrapper = undefined
+    expect(unsubscribe).toHaveBeenCalledOnce()
+  })
+
   it('drops a pending capability retry when the workspace changes', async () => {
     mocks.capabilities.mockRejectedValueOnce({ response: { status: 503 } })
     wrapper = mount(ChatExportDialog, { props: { filters: {} } })
     await flushPromises()
+    const stale = deferred<{ available: boolean; max_selected: number }>()
+    mocks.capabilities.mockReturnValueOnce(stale.promise)
+    window.dispatchEvent(new Event('online'))
+    const signal = mocks.capabilities.mock.calls[1]![1] as AbortSignal
     mocks.capabilities.mockResolvedValueOnce({ available: false, max_selected: 2000 })
     localStorage.setItem(SELECTED_ORGANIZATION_STORAGE_KEY, 'org-2')
     mocks.organizations.selectedOrgId = 'org-2'
     await flushPromises()
     expect(mocks.capabilities).toHaveBeenLastCalledWith('org-2', expect.any(AbortSignal), expect.any(Function))
 
-    window.dispatchEvent(new Event('online'))
+    expect(signal.aborted).toBe(true)
+    stale.resolve({ available: true, max_selected: 2000 })
     await flushPromises()
-    expect(mocks.capabilities).toHaveBeenCalledTimes(2)
+    expect(mocks.capabilities).toHaveBeenCalledTimes(3)
     expect(wrapper.find('[aria-label="Export chats"]').exists()).toBe(false)
   })
 
