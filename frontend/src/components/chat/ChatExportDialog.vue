@@ -11,6 +11,7 @@ import { LOGICAL_SESSION_STORAGE_KEY, readLogicalSessionMarker, readWorkspaceIde
 import { AUTH_SESSION_EVENT } from '@/lib/authSessionEvent'
 import { SELECTED_ORGANIZATION_STORAGE_KEY } from '@/lib/browserIdentity'
 import { SESSION_ENDING_EVENT } from '@/lib/sessionActivity'
+import { wsService } from '@/services/websocket'
 import { chatExportsService, chatExportError, exportDateBoundary, legacyExportAccount, type ChatExportConversation, type ChatExportFilters, type ChatExportPreview, type ChatExportRequest } from '@/services/chatExport'
 
 const props = defineProps<{ filters: ChatExportFilters; initialAccount?: string | null }>()
@@ -64,7 +65,8 @@ let observedSession = readLogicalSessionMarker()
 let observedWorkspace = workspaceIdentity()
 let previewController: AbortController | null = null
 let capabilityController: AbortController | null = null
-let retryCapability = false
+let capabilityRecheckAt: number | undefined
+let stopChannelSync: (() => void) | undefined
 let downloadController: AbortController | null = null
 let running: { id: string; owner: ExportOwner; enteredTransport: boolean } | null = null
 let debounce: ReturnType<typeof setTimeout> | undefined
@@ -292,29 +294,40 @@ function discardDialog() {
   error.value = ''; notice.value = ''
 }
 
-async function refreshCapabilities(expectedGeneration: number) {
+async function refreshCapabilities(expectedGeneration: number, recheck = false) {
   if (expectedGeneration !== ownerGeneration) return
   const owner = captureOwner()
   if (!owner) return
   const controller = new AbortController()
-  retryCapability = false
+  capabilityRecheckAt = undefined
   capabilityController = controller
+  // One check per reconnect/focus burst. No polling or automatic preview.
+  const nextCheck = recheck ? Date.now() + 30_000 : 0
   const current = () => !controller.signal.aborted && owns(owner)
   try {
     const result = await chatExportsService.capabilities(owner.organization, controller.signal, current)
     if (!current()) return
-    available.value = result.available
+    const enabled = result.available === true
+    if (!enabled && available.value) retireOwner(false)
+    available.value = enabled
     maxSelected.value = result.max_selected
+    // A successful negative result can change while disconnected, even
+    // when the role in the local session has not changed.
+    capabilityRecheckAt = nextCheck
   } catch (failure) {
     const problem = await chatExportError(failure)
-    if (current()) retryCapability = problem.retryable
+    if (!current()) return
+    if (problem.retryable) capabilityRecheckAt = nextCheck
+    else if (available.value) retireOwner(false)
   } finally {
     if (capabilityController === controller) capabilityController = null
   }
 }
 
-function retryCapabilityAfterReconnect() {
-  if (retryCapability && !capabilityController) void refreshCapabilities(ownerGeneration)
+function retryCapabilityAfterReconnect(event?: Event) {
+  if (capabilityController || capabilityRecheckAt === undefined || Date.now() < capabilityRecheckAt) return
+  if (navigator.onLine === false || (event?.type === 'focus' && available.value)) return
+  void refreshCapabilities(ownerGeneration, true)
 }
 
 function retireOwner(refresh = true) {
@@ -323,7 +336,7 @@ function retireOwner(refresh = true) {
   observedWorkspace = workspaceIdentity()
   capabilityController?.abort()
   capabilityController = null
-  retryCapability = false
+  capabilityRecheckAt = undefined
   for (const url of archiveURLs.keys()) revokeArchiveURL(url)
   available.value = false
   if (open.value) open.value = false
@@ -370,6 +383,9 @@ watch(() => JSON.stringify(props.filters), () => {
 })
 watch([organizationID, () => auth.organizationId, () => auth.user?.id, exportAuthorization], () => retireOwner(), { immediate: true, flush: 'sync' })
 onMounted(() => {
+  stopChannelSync = wsService.onChannelSync?.(payload => {
+    if (payload?.reason === 'reconnected') retryCapabilityAfterReconnect()
+  })
   window.addEventListener('online', retryCapabilityAfterReconnect)
   window.addEventListener('focus', retryCapabilityAfterReconnect)
   window.addEventListener('storage', onStorage)
@@ -378,6 +394,7 @@ onMounted(() => {
 })
 onBeforeUnmount(() => {
   disposed = true
+  stopChannelSync?.()
   window.removeEventListener('online', retryCapabilityAfterReconnect)
   window.removeEventListener('focus', retryCapabilityAfterReconnect)
   window.removeEventListener('storage', onStorage)
