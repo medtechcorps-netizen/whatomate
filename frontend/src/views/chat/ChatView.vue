@@ -649,6 +649,23 @@ const messageMenuScope = computed(() => JSON.stringify([
   selectedAccount.value,
 ]))
 
+// Bulk export stays available on /chat. For a direct chat, wait for this
+// selection to settle before trusting an account name or a fallback default.
+const exportReady = ref(false)
+let exportSelection = 0
+const canOpenChatExport = computed(() => {
+  const id = contactId.value
+  if (!id) return true
+  const account = selectedAccount.value
+  const workspace = organizationsStore.selectedOrgId || authStore.organizationId
+  const filter = contactsStore.transcriptAccountFilter
+  if (!exportReady.value || !account?.trim() || !workspace || contactsStore.currentContact?.id !== id ||
+      contactsStore.isLoadingMessages || contactsStore.messagesOrganizationScope !== workspace ||
+      (filter && filter !== account)) return false
+  return contactsStore.messages.length > 0 &&
+    contactsStore.messages.every(row => row.contact_id === id && row.whatsapp_account === account)
+})
+
 // Scope changes retire only local request feedback, never a provider request.
 // A later completion cannot release a newer attempt or clear a replacement draft.
 watch(
@@ -1204,6 +1221,8 @@ function startMessagesContentResizeObserver(generation: number, contactID: strin
 }
 
 function invalidateContactSelection() {
+  exportReady.value = false
+  exportSelection++
   resetTextSendFeedback()
   contactSelectionGeneration++
   conversationAIStateGeneration++
@@ -1231,6 +1250,8 @@ function isContactSelectionActive(generation: number, id: string) {
 }
 
 async function selectContact(id: string) {
+  exportReady.value = false
+  const request = ++exportSelection
   const selectionGeneration = ++contactSelectionGeneration
   cancelInitialConversationScroll()
   stopMessagesContentResizeObserver()
@@ -1310,6 +1331,8 @@ async function selectContact(id: string) {
       selectedAccount.value = contact.whatsapp_account
     }
 
+    if (request === exportSelection) exportReady.value = true
+
     // Tell WebSocket server which contact we're viewing
     wsService.setCurrentContact(id)
     // Wait for DOM to render messages before scrolling
@@ -1378,10 +1401,14 @@ watch(
 async function switchAccount(accountName: string) {
   if (!contactsStore.currentContact || accountName === selectedAccount.value) return
   const contactID = contactsStore.currentContact.id
+  exportReady.value = false
+  const request = ++exportSelection
+  const selection = contactSelectionGeneration
   selectedAccount.value = accountName
   contactsStore.setAccountFilter(accountName)
   await contactsStore.fetchMessages(contactID, { account: accountName })
-  if (contactsStore.currentContact?.id !== contactID || selectedAccount.value !== accountName) return
+  if (request !== exportSelection || !isContactSelectionActive(selection, contactID) || selectedAccount.value !== accountName) return
+  exportReady.value = true
   await nextTick()
   scrollToBottom(true)
 }
@@ -2573,7 +2600,9 @@ watch(contactId, () => chatAttachments.reset())
             />
           </div>
           <ChatExportDialog
-            :initial-account="selectedAccount"
+            v-if="canOpenChatExport"
+            :key="messageMenuScope"
+            :initial-account="contactId ? selectedAccount : null"
             :filters="{
               search: normalizeContactSearch(contactsStore.searchQuery),
               tags: contactsStore.selectedTags,

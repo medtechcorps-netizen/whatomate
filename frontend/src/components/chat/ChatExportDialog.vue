@@ -356,8 +356,10 @@ watch(open, value => {
     void refresh()
   } else discardDialog()
 }, { flush: 'sync' })
-// Queue input changes before the opening refresh so it clears the reset timer.
-watch([scope, account, from, until, search], () => scheduleRefresh(), { flush: 'sync' })
+// Account changes start a fresh selection, including a return to All accounts.
+// Searching, paging and adjusting dates still preserve staff's prior choices.
+watch(account, clearSelection, { flush: 'sync' })
+watch([scope, from, until, search], () => scheduleRefresh(), { flush: 'sync' })
 watch(() => JSON.stringify(props.filters), () => {
   if (!open.value) return
   selected.value = {}
@@ -420,7 +422,17 @@ onBeforeUnmount(() => {
             <Input v-model="search" :disabled="busy" placeholder="Find a conversation" aria-label="Find conversations to export" />
             <div v-if="selectedKeys.length" class="space-y-2">
               <Button type="button" variant="ghost" size="sm" class="h-7 px-2" :disabled="busy" @click="clearSelection">Clear selection</Button>
-              <div class="flex max-h-20 flex-wrap gap-1 overflow-y-auto"><button v-for="item in selected" :key="item.key" type="button" :disabled="busy" class="flex items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-xs" :aria-label="`Remove ${item.name} from export`" @click="toggle(item)">{{ item.name }}<X class="h-3 w-3" /></button></div>
+              <div class="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
+                <button
+                  v-for="item in selected" :key="item.key" type="button" :disabled="busy"
+                  class="flex max-w-full items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-xs"
+                  :aria-label="`Remove ${item.name}, ${item.account} from export`"
+                  @click="toggle(item)"
+                >
+                  <span class="min-w-0 break-words">{{ item.name }} · {{ item.account }}</span>
+                  <X class="h-3 w-3 shrink-0" />
+                </button>
+              </div>
             </div>
           </div>
           <div class="max-h-60 flex-1 overflow-y-auto p-2" :aria-busy="loading">
