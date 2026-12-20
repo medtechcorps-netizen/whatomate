@@ -240,8 +240,8 @@ describe('chat export dialog', () => {
     await wrapper!.get('input[aria-label="Export Person 42, Clinic"]').setValue(true); await settle()
     await button('Load more conversations').trigger('click'); await flushPromises()
     expect(wrapper!.find('input[aria-label="Export Person 85, Clinic"]').exists()).toBe(true)
-    expect(wrapper!.find('[aria-label="Remove Person 1 from export"]').exists()).toBe(true)
-    expect(wrapper!.find('[aria-label="Remove Person 41 from export"]').exists()).toBe(true)
+    expect(wrapper!.find('[aria-label="Remove Person 1, Clinic from export"]').exists()).toBe(true)
+    expect(wrapper!.find('[aria-label="Remove Person 41, Clinic from export"]').exists()).toBe(true)
     await button('Download ZIP').trigger('click'); await flushPromises()
     expect(mocks.download.mock.calls[0][0]).toEqual(expect.objectContaining({ scope: 'selected', selected: ['inbox:1', 'inbox:41', 'inbox:42'] }))
   })
@@ -300,6 +300,98 @@ describe('chat export dialog', () => {
     expect(mocks.download).not.toHaveBeenCalled()
   })
 
+  const alpha = { name: 'Alpha', key: 'whatsapp:416c706861', channel: 'whatsapp' }
+  const beta = { name: 'Beta', key: 'whatsapp:42657461', channel: 'whatsapp' }
+  function accountPreview(request: ChatExportRequest) {
+    // One contact with the same display name on two WhatsApp accounts.
+    const accounts = [alpha, beta]
+    const rows = accounts.filter(item => !request.account || item.key === request.account)
+      .map(item => ({ ...row(1), key: 'whatsapp:contact-1:' + item.key.slice('whatsapp:'.length), account: item.name }))
+      .filter(item => request.scope !== 'selected' || request.selected?.includes(item.key))
+    return {
+      as_of: '2026-10-26T00:00:00Z', conversations: rows.length, messages: rows.length * 5, rows, accounts,
+      can_download: rows.length > 0, max_messages: 100000, max_bytes: 67108864,
+    }
+  }
+
+  async function chooseFromAccounts() {
+    mocks.preview.mockImplementation(async (request: ChatExportRequest) => accountPreview(request))
+    await open()
+    await wrapper!.get('input[value="selected"]').setValue()
+    await settle()
+    return wrapper!.get('select')
+  }
+
+  it('distinguishes selected accounts with identical contact names and removes only Beta', async () => {
+    await chooseFromAccounts()
+    for (const name of ['Alpha', 'Beta']) {
+      await wrapper!.get(`[aria-label="Export Person 1, ${name}"]`).setValue(true)
+      await settle()
+    }
+    const removeAlpha = '[aria-label="Remove Person 1, Alpha from export"]'
+    const removeBeta = '[aria-label="Remove Person 1, Beta from export"]'
+    expect(wrapper!.get(removeAlpha).text()).toContain('Person 1 · Alpha')
+    expect(wrapper!.get(removeBeta).text()).toContain('Person 1 · Beta')
+    await wrapper!.get(removeBeta).trigger('click')
+    await settle()
+    expect(wrapper!.find(removeBeta).exists()).toBe(false)
+    expect(wrapper!.get(removeAlpha).text()).toContain('Person 1 · Alpha')
+    await button('Download ZIP').trigger('click')
+    await flushPromises()
+    expect(mocks.download).toHaveBeenCalledTimes(1)
+    expect(mocks.download.mock.lastCall![0]).toMatchObject({
+      scope: 'selected', selected: ['whatsapp:contact-1:416c706861'],
+    })
+  })
+
+  it('drops earlier picks when narrowing All accounts and downloads only the new account selection', async () => {
+    const picker = await chooseFromAccounts()
+    await wrapper!.get('[aria-label="Export Person 1, Alpha"]').setValue(true)
+    await settle()
+    expect((button('Download ZIP').element as HTMLButtonElement).disabled).toBe(false)
+    mocks.preview.mockClear()
+    await picker.setValue(beta.key)
+    expect(wrapper!.text()).not.toContain('Clear selection')
+    expect(wrapper!.find('input[type="checkbox"]').exists()).toBe(false)
+    expect((button('Download ZIP').element as HTMLButtonElement).disabled).toBe(true)
+    await settle()
+    expect(mocks.preview).toHaveBeenCalledTimes(1)
+    expect(mocks.preview.mock.lastCall![0]).toMatchObject({ scope: 'filtered', account: beta.key, selected: undefined })
+    expect(wrapper!.find('[aria-label="Export Person 1, Alpha"]').exists()).toBe(false)
+    expect((button('Download ZIP').element as HTMLButtonElement).disabled).toBe(true)
+    await wrapper!.get('[aria-label="Export Person 1, Beta"]').setValue(true)
+    await settle()
+    await button('Download ZIP').trigger('click')
+    await flushPromises()
+    expect(mocks.download).toHaveBeenCalledTimes(1)
+    expect(mocks.download.mock.lastCall![0]).toMatchObject({
+      scope: 'selected', account: beta.key, selected: ['whatsapp:contact-1:42657461'],
+    })
+  })
+
+  it('ignores a late selected count when returning to All accounts', async () => {
+    const picker = await chooseFromAccounts()
+    await picker.setValue(alpha.key)
+    await settle()
+    const pending = deferred<ReturnType<typeof accountPreview>>()
+    mocks.preview.mockReturnValueOnce(pending.promise)
+    await wrapper!.get('[aria-label="Export Person 1, Alpha"]').setValue(true)
+    await settle()
+    const [request, , signal] = mocks.preview.mock.lastCall!
+    expect(request).toMatchObject({ scope: 'selected', account: alpha.key, selected: ['whatsapp:contact-1:416c706861'] })
+    await picker.setValue('')
+    expect(signal.aborted).toBe(true)
+    await settle()
+    pending.resolve(accountPreview(request))
+    await flushPromises()
+    expect(mocks.preview.mock.lastCall![0]).toMatchObject({ scope: 'filtered', account: undefined, selected: undefined })
+    expect(wrapper!.findAll('input[type="checkbox"]')).toHaveLength(2)
+    expect(wrapper!.find('input[type="checkbox"]:checked').exists()).toBe(false)
+    expect(wrapper!.text()).not.toContain('Clear selection')
+    expect((button('Download ZIP').element as HTMLButtonElement).disabled).toBe(true)
+    expect(mocks.download).not.toHaveBeenCalled()
+  })
+
   it('lets staff clear an invalid selection and reselect within the same export filters', async () => {
     const preview = mocks.preview.getMockImplementation()!
     const from = new Date(2026, 9, 26).toISOString()
@@ -321,13 +413,13 @@ describe('chat export dialog', () => {
     expect(wrapper!.get('[role="alert"]').text()).toContain(conflict)
     expect(wrapper!.text()).not.toContain('Retry preview')
     expect((button('Download ZIP').element as HTMLButtonElement).disabled).toBe(true)
-    expect(wrapper!.find('[aria-label="Remove Person 1 from export"]').exists()).toBe(true)
+    expect(wrapper!.find('[aria-label="Remove Person 1, Clinic from export"]').exists()).toBe(true)
     expect(mocks.download).not.toHaveBeenCalled()
 
     mocks.preview.mockClear()
     await button('Clear selection').trigger('click'); await settle()
     expect(wrapper!.find('[role="alert"]').exists()).toBe(false)
-    expect(wrapper!.find('[aria-label="Remove Person 1 from export"]').exists()).toBe(false)
+    expect(wrapper!.find('[aria-label="Remove Person 1, Clinic from export"]').exists()).toBe(false)
     expect((choose.element as HTMLInputElement).checked).toBe(true)
     expect((start.element as HTMLInputElement).value).toBe('2026-10-26')
     expect((button('Download ZIP').element as HTMLButtonElement).disabled).toBe(true)
