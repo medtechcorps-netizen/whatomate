@@ -252,6 +252,12 @@ def non_source_fingerprint(spec: Mapping[str, Any]) -> str:
     return common.sha256_value(strip_image_sources(spec))
 
 
+LIVENESS_DEFAULTS = {"initial_delay_seconds": 5, "period_seconds": 10, "timeout_seconds": 1,
+                     "success_threshold": 1, "failure_threshold": 18}
+POOL_KEYS = {"WHATOMATE_DATABASE__MAX_OPEN_CONNS": "max_open_conns",
+             "WHATOMATE_DATABASE__MAX_IDLE_CONNS": "max_idle_conns"}
+
+
 def validate_target(value: Any) -> dict[str, Any]:
     """release/deployment/ship-target.json: committed public hashes only."""
     target = common.exact_keys(
@@ -263,23 +269,38 @@ def validate_target(value: Any) -> dict[str, Any]:
         },
         "target-invalid:ship-target",
     )
-    if target["schema_version"] != 1:
-        common.fail("target-invalid:ship-target")
+    common.exact_int(target["schema_version"], "target-invalid:ship-target", 2, 2)
     common.exact_string(target["app_name"], "target-invalid:ship-target")
     common.exact_string(target["region"], "target-invalid:ship-target")
     for key in ("app_id_sha256", "default_ingress_sha256", "vpc_id_sha256"):
         common.require_sha256(target[key], "target-invalid:ship-target")
     postgres = common.exact_keys(
-        target["postgres"], {"cluster_name_sha256", "version", "region"}, "target-invalid:ship-target"
+        target["postgres"], {"cluster_name_sha256", "version", "region", "size_slug"}, "target-invalid:ship-target"
     )
     common.require_sha256(postgres["cluster_name_sha256"], "target-invalid:ship-target")
     common.exact_string(postgres["version"], "target-invalid:ship-target")
     common.exact_string(postgres["region"], "target-invalid:ship-target")
+    common.exact_string(postgres["size_slug"], "target-invalid:ship-target")
     services = common.exact_keys(target["services"], EXPECTED_SERVICES, "target-invalid:ship-target")
     for name in sorted(EXPECTED_SERVICES):
-        service = common.exact_keys(services[name], {"http_port", "health_path"}, "target-invalid:ship-target")
+        keys = {"http_port", "health_path"}
+        if name == "omnitech-web":
+            keys.update(("liveness_health_check", "database_pool"))
+        service = common.exact_keys(services[name], keys, "target-invalid:ship-target")
         common.exact_int(service["http_port"], "target-invalid:ship-target", 1, 65535)
         common.exact_string(service["health_path"], "target-invalid:ship-target")
+    web = services["omnitech-web"]
+    code = "target-invalid:ship-target"
+    live = common.exact_keys(web["liveness_health_check"], {"http_path", *LIVENESS_DEFAULTS}, code)
+    common.exact_string(live["http_path"], code)
+    common.exact_int(live["initial_delay_seconds"], code, 0, 3600)
+    common.exact_int(live["period_seconds"], code, 1, 300)
+    common.exact_int(live["timeout_seconds"], code, 1, 120)
+    common.exact_int(live["success_threshold"], code, 1, 1)
+    common.exact_int(live["failure_threshold"], code, 1, 50)
+    pool = common.exact_keys(web["database_pool"], set(POOL_KEYS.values()), code)
+    max_open = common.exact_int(pool["max_open_conns"], code, 1)
+    common.exact_int(pool["max_idle_conns"], code, 1, max_open)
     job = common.exact_keys(target["pre_deploy_job"], {"name", "run_command"}, "target-invalid:ship-target")
     if job["name"] != common.PRE_DEPLOY_JOB:
         common.fail("target-invalid:ship-target")
@@ -296,6 +317,49 @@ def require_vpc(spec: Mapping[str, Any], target: Mapping[str, Any]) -> str:
     if common.sha256_text(vpc["id"]) != target["vpc_id_sha256"]:
         common.fail("vpc-missing-or-differs")
     return vpc["id"]
+
+
+def require_web_capacity(spec: Mapping[str, Any], web: Mapping[str, Any], target: Mapping[str, Any]) -> None:
+    probe = web.get("liveness_health_check")
+    expected = target["liveness_health_check"]
+    if type(probe) is not dict or probe.get("http_path") != expected["http_path"]:
+        common.fail("topology-differs:web-liveness")
+    for name, default in LIVENESS_DEFAULTS.items():
+        value = probe.get(name, default)
+        if type(value) is not int or value != expected[name]:
+            common.fail("topology-differs:web-liveness")
+    port = probe.get("port", web["http_port"])
+    if type(port) is not int or port != web["http_port"]:
+        common.fail("topology-differs:web-liveness")
+
+    # App Platform applies component variables over app variables with the same name.
+    # Koanf lowercases the suffix and converts double underscores to dots after WHATOMATE_.
+    effective = {}
+    for component in (spec, web):
+        variables = component.get("envs")
+        if variables is None:
+            continue
+        if type(variables) is not list:
+            common.fail("topology-differs:web-pool")
+        seen = set()
+        for variable in variables:
+            if type(variable) is not dict or type(variable.get("key")) is not str:
+                common.fail("topology-differs:web-pool")
+            name = variable["key"]
+            if not name.startswith("WHATOMATE_"):
+                continue
+            normalized = name.upper().replace(".", "__")
+            if normalized not in POOL_KEYS:
+                continue
+            scope = variable.get("scope", "RUN_TIME")
+            if name != normalized or name in seen or scope not in ("RUN_TIME", "RUN_AND_BUILD_TIME", "BUILD_TIME"):
+                common.fail("topology-differs:web-pool")
+            seen.add(name)
+            # A component-level entry shadows the app entry even when it is build-only.
+            effective[name] = None if scope == "BUILD_TIME" else variable.get("value")
+    for name, setting in POOL_KEYS.items():
+        if effective.get(name) != str(target["database_pool"][setting]):
+            common.fail("topology-differs:web-pool")
 
 
 def require_topology(spec: Mapping[str, Any], target: Mapping[str, Any]) -> str:
@@ -326,6 +390,7 @@ def require_topology(spec: Mapping[str, Any], target: Mapping[str, Any]) -> str:
         health = component.get("health_check")
         if type(health) is not dict or health.get("http_path") != expected["health_path"]:
             common.fail("topology-differs:health-path")
+    require_web_capacity(spec, services["omnitech-web"], target["services"]["omnitech-web"])
     job = jobs[common.PRE_DEPLOY_JOB]
     if job.get("kind") != "PRE_DEPLOY":
         common.fail("topology-differs:job-kind")

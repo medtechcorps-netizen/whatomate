@@ -170,6 +170,62 @@ class TopologyTests(unittest.TestCase):
         with self.assertRaisesRegex(common.ReleaseError, "^target-invalid"):
             spec_images.validate_target(target)
 
+    def test_web_liveness_uses_effective_provider_settings(self) -> None:
+        spec = support.make_spec()
+        web = spec["services"][0]
+        probe = web["liveness_health_check"]
+        probe.pop("success_threshold")
+        probe.pop("period_seconds")
+        probe["port"] = web["http_port"]
+        self.assertEqual(spec_images.require_topology(spec, self.target), support.CLUSTER_NAME)
+        for name, value in (("http_path", "/health"), ("initial_delay_seconds", 59), ("period_seconds", 11),
+                            ("timeout_seconds", 1), ("failure_threshold", 13), ("success_threshold", True),
+                            ("port", 8081), ("port", "8080")):
+            changed = copy.deepcopy(spec)
+            changed["services"][0]["liveness_health_check"][name] = value
+            with self.subTest(name=name, value=value), self.assertRaisesRegex(common.ReleaseError, "web-liveness"):
+                spec_images.require_topology(changed, self.target)
+
+    def test_web_pool_checks_runtime_component_overrides_and_refuses_aliases(self) -> None:
+        spec = support.make_spec()
+        web = spec["services"][0]
+        open_limit, idle_limit = web["envs"][-2:]
+        spec["envs"].append(dict(open_limit, value="99"))
+        spec["envs"].append(idle_limit)
+        web["envs"].remove(idle_limit)
+        self.assertEqual(spec_images.require_topology(spec, self.target), support.CLUSTER_NAME)
+        for entry in (open_limit, dict(idle_limit, scope="BUILD_TIME"), dict(idle_limit, value="50"),
+                      dict(idle_limit, value=5), dict(idle_limit, key="WHATOMATE_database__max_idle_conns"),
+                      dict(idle_limit, key="WHATOMATE_DATABASE.MAX_IDLE_CONNS")):
+            changed = copy.deepcopy(spec)
+            changed["services"][0]["envs"].append(entry)
+            with self.subTest(entry=entry), self.assertRaisesRegex(common.ReleaseError, "web-pool"):
+                spec_images.require_topology(changed, self.target)
+
+    def test_pool_limits_use_runtime_values_after_component_overrides(self) -> None:
+        spec = support.make_spec()
+        web = spec["services"][0]
+        open_limit, idle_limit = web["envs"][-2:]
+        spec["envs"].append(dict(open_limit, value="99", scope="BUILD_TIME"))
+        open_limit["scope"] = "RUN_AND_BUILD_TIME"
+        web["envs"].remove(idle_limit)
+        spec["envs"].append(dict(idle_limit, scope="RUN_AND_BUILD_TIME"))
+        self.assertEqual(spec_images.require_topology(spec, self.target), support.CLUSTER_NAME)
+        web["envs"].append(dict(idle_limit, scope="BUILD_TIME"))
+        with self.assertRaisesRegex(common.ReleaseError, "web-pool"):
+            spec_images.require_topology(spec, self.target)
+
+    def test_public_capacity_declaration_requires_each_reviewed_field(self) -> None:
+        for path in (("postgres", "size_slug"), ("services", "omnitech-web", "database_pool", "max_idle_conns"),
+                     ("services", "omnitech-web", "liveness_health_check", "timeout_seconds")):
+            target = support.make_target()
+            mapping = target
+            for key in path[:-1]:
+                mapping = mapping[key]
+            del mapping[path[-1]]
+            with self.subTest(field=path[-1]), self.assertRaisesRegex(common.ReleaseError, "target-invalid"):
+                spec_images.validate_target(target)
+
 
 if __name__ == "__main__":
     unittest.main()
