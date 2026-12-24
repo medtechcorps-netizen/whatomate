@@ -385,6 +385,8 @@ export class CannedResponsesPage extends TableSettingsPage {
  * Custom Actions Page
  */
 export class CustomActionsPage extends TableSettingsPage {
+  declare readonly heading: Locator
+
   constructor(page: Page) {
     super(page, { headingText: 'Custom Actions', addButtonText: 'Add Action' })
     // Override heading to use text locator since this page uses CardTitle not h1

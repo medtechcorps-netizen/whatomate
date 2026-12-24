@@ -1,6 +1,6 @@
 import { test, expect, request as playwrightRequest } from '@playwright/test'
 import { TablePage, DialogPage } from '../../pages'
-import { loginAsAdmin, login, createUserFixture, ApiHelper, TEST_USERS } from '../../helpers'
+import { createSettingsUser, findSettingsRow, deleteFilteredRow, saveSettingsDetail, loginAsAdmin, login, createUserFixture, ApiHelper, TEST_USERS } from '../../helpers'
 import {
   createTestScope,
   createUserWithPermissions,
@@ -55,12 +55,10 @@ test.describe('Users Management', () => {
     await dialogPage.fillField('Password', newUser.password)
     await dialogPage.selectOption('Role', 'Agent')
 
-    await dialogPage.submit()
-    await dialogPage.waitForClose()
+    await createSettingsUser(page, dialogPage, tablePage)
 
     // Verify user appears in list
-    await tablePage.search(newUser.email)
-    await tablePage.expectRowExists(newUser.email)
+    await findSettingsRow(page, tablePage, 'users', newUser.email)
   })
 
   test('should show validation error for invalid email', async ({ page }) => {
@@ -87,11 +85,10 @@ test.describe('Users Management', () => {
     await dialogPage.fillField('Name', user.fullName)
     await dialogPage.fillField('Password', user.password)
     await dialogPage.selectOption('Role', 'Agent')
-    await dialogPage.submit()
-    await dialogPage.waitForClose()
+    await createSettingsUser(page, dialogPage, tablePage)
 
     // Open the detail page via the pencil icon
-    await tablePage.search(user.email)
+    await findSettingsRow(page, tablePage, 'users', user.email)
     await tablePage.editRow(user.email)
     await page.waitForURL(/\/settings\/users\/[a-f0-9-]+$/)
     await page.waitForLoadState('networkidle')
@@ -102,19 +99,18 @@ test.describe('Users Management', () => {
       .locator('div.space-y-1\\.5:has(> label:has-text("Full Name")) input')
       .first()
     await nameInput.fill(updatedName)
-    await page.waitForTimeout(300)
 
     // Save button is only visible when there are changes
     const saveBtn = page.getByRole('button', { name: /^Save$/i })
     await expect(saveBtn).toBeVisible({ timeout: 5000 })
-    await saveBtn.click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveBtn)
 
     // Verify updated name via the list view
     await page.goto('/settings/users')
     await page.waitForLoadState('networkidle')
-    await tablePage.search(user.email)
+    await findSettingsRow(page, tablePage, 'users', user.email)
     await tablePage.expectRowExists(updatedName)
+    await expect(await tablePage.getRow(user.email)).toContainText(updatedName)
   })
 
   test('should delete user', async ({ page }) => {
@@ -127,20 +123,10 @@ test.describe('Users Management', () => {
     await dialogPage.fillField('Name', user.fullName)
     await dialogPage.fillField('Password', user.password)
     await dialogPage.selectOption('Role', 'Agent')
-    await dialogPage.submit()
-    await dialogPage.waitForClose()
+    await createSettingsUser(page, dialogPage, tablePage)
 
     // Search for the user
-    await tablePage.search(user.email)
-    await tablePage.expectRowExists(user.email)
-
-    // Delete the user
-    await tablePage.deleteRow(user.email)
-
-    // Verify deletion
-    await tablePage.clearSearch()
-    await tablePage.search(user.email)
-    await tablePage.expectRowNotExists(user.email)
+    await deleteFilteredRow(page, tablePage, 'users', user.email)
   })
 
   test('should cancel user creation', async ({ page }) => {
