@@ -37,8 +37,9 @@ ADD --checksum=sha256:a50f3e68a793f90b05f44a4b5f2f59f3ec7687e39b5d8bbd1da44c8467
 ADD --checksum=sha256:70b188a86d81f30d7510aab30e25d638ed5037dded6691af1533952b71ac61de https://archive.ubuntu.com/ubuntu/pool/main/b/brotli/libbrotli1_1.1.0-2ubuntu0.1_amd64.deb /tmp/libbrotli-security.deb
 
 # Ubuntu 24.04 security updates published after the APT snapshot.
-ADD --checksum=sha256:e6fe66bfd5bbb40043020611458689937464965f928832128bb952deb6c4e37f https://security.ubuntu.com/ubuntu/pool/main/g/glibc/libc6_2.39-0ubuntu8.13_amd64.deb /tmp/libc6-security.deb
-ADD --checksum=sha256:12b06e00f91375635149b5f6a20da4bb85da6f916a57128dbb429653764fb18b https://security.ubuntu.com/ubuntu/pool/main/g/glibc/libc-bin_2.39-0ubuntu8.13_amd64.deb /tmp/libc-bin-security.deb
+# Use the dated archive so the pinned pair survives rotation of the security mirror.
+ADD --checksum=sha256:d8a19cfaa7f524f8027ba84763c984c2ca1667cc73f22c8bf9b9f8160e1019b6 https://snapshot.ubuntu.com/ubuntu/20261225T000000Z/pool/main/g/glibc/libc6_2.39-0ubuntu8.14_amd64.deb /tmp/libc6-security.deb
+ADD --checksum=sha256:0e0338d2f768c6956f36de80d2687a78f383039aed87858460480026529e712b https://snapshot.ubuntu.com/ubuntu/20261225T000000Z/pool/main/g/glibc/libc-bin_2.39-0ubuntu8.14_amd64.deb /tmp/libc-bin-security.deb
 ADD --checksum=sha256:5542bd2ade4f6442c1d35f5d8e24ca15874dc656e7b5c48b181d4c736d32e898 https://security.ubuntu.com/ubuntu/pool/main/d/dbus/libdbus-1-3_1.14.10-4ubuntu4.2_amd64.deb /tmp/libdbus-1-3-security.deb
 ADD --checksum=sha256:6b746d6b5a1181d3b966edcaa7c7fa7cdeda5049153ba6f41cfeedae973616b0 https://security.ubuntu.com/ubuntu/pool/main/s/shadow/login_4.13+dfsg1-4ubuntu3.4_amd64.deb /tmp/login-security.deb
 ADD --checksum=sha256:58a25490f051a4e0d40407d908d619c60c0dfecf23fa6bc1fb8af3c93227a892 https://security.ubuntu.com/ubuntu/pool/main/s/shadow/passwd_4.13+dfsg1-4ubuntu3.4_amd64.deb /tmp/passwd-security.deb
@@ -154,8 +155,8 @@ RUN --mount=type=bind,from=piper-download,source=/tmp/libc6-security.deb,target=
     --mount=type=bind,from=piper-download,source=/tmp/libc-bin-security.deb,target=/tmp/libc-bin-security.deb,ro \
     --mount=type=bind,from=piper-download,source=/tmp/libdbus-1-3-security.deb,target=/tmp/libdbus-1-3-security.deb,ro \
     DEBIAN_FRONTEND=noninteractive dpkg -i /tmp/libc6-security.deb /tmp/libc-bin-security.deb /tmp/libdbus-1-3-security.deb \
-    && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' libc6:amd64)" = '2.39-0ubuntu8.13 amd64 install ok installed' \
-    && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' libc-bin:amd64)" = '2.39-0ubuntu8.13 amd64 install ok installed' \
+    && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' libc6:amd64)" = '2.39-0ubuntu8.14 amd64 install ok installed' \
+    && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' libc-bin:amd64)" = '2.39-0ubuntu8.14 amd64 install ok installed' \
     && test "$(dpkg-query -W -f='${Version} ${Architecture} ${Status}' libdbus-1-3:amd64)" = '1.14.10-4ubuntu4.2 amd64 install ok installed'
 RUN --mount=type=bind,from=piper-download,source=/tmp/login-security.deb,target=/tmp/login-security.deb,ro \
     --mount=type=bind,from=piper-download,source=/tmp/passwd-security.deb,target=/tmp/passwd-security.deb,ro \
