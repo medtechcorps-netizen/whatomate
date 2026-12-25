@@ -23,12 +23,15 @@ export interface Credentials {
   password: string
 }
 
-export async function loginAs(page: Page, creds: Credentials): Promise<void> {
-  await page.goto('/login')
+export async function loginAs(page: Page, creds: Credentials, redirectPath?: `/${string}`): Promise<void> {
+  await page.goto(redirectPath ? `/login?redirect=${encodeURIComponent(redirectPath)}` : '/login')
   await page.locator('input[type="email"], input[name="email"]').fill(creds.email)
   await page.locator('input[type="password"], input[name="password"]').fill(creds.password)
   await page.getByTestId('password-sign-in').click()
-  await page.waitForURL((url) => !url.pathname.includes('/login'), { timeout: 10_000 })
+  await page.waitForURL(
+    url => redirectPath ? url.pathname === redirectPath : !url.pathname.includes('/login'),
+    { timeout: 10_000 },
+  )
 }
 
 export async function loginAsSuperAdmin(page: Page): Promise<void> {
