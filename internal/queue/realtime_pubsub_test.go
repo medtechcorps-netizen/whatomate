@@ -24,6 +24,9 @@ func TestPublisherPublishRealtimeValidatesTenantAndSchema(t *testing.T) {
 	}), "kind")
 	zeroUserID := uuid.Nil
 	require.ErrorContains(t, publisher.PublishRealtime(context.Background(), &queue.RealtimeEvent{
+		OrganizationID: uuid.New(), Kind: queue.RealtimeEventPermissionsChanged,
+	}), "individual user")
+	require.ErrorContains(t, publisher.PublishRealtime(context.Background(), &queue.RealtimeEvent{
 		OrganizationID: uuid.New(),
 		UserID:         &zeroUserID,
 		Kind:           queue.RealtimeEventConversationChanged,
@@ -114,5 +117,15 @@ func TestRealtimeSubscriberDiscardsMalformedAndFansOutTenantHints(t *testing.T) 
 	case unexpected := <-received:
 		t.Fatalf("malformed event reached subscriber: %#v", unexpected)
 	case <-time.After(100 * time.Millisecond):
+	}
+
+	permission := &queue.RealtimeEvent{OrganizationID: want.OrganizationID, UserID: &userID,
+		SourceID: "web", Kind: queue.RealtimeEventPermissionsChanged}
+	require.NoError(t, queue.NewPublisher(rdb, testutil.NopLogger()).PublishRealtime(ctx, permission))
+	select {
+	case got := <-received:
+		require.Equal(t, *permission, got)
+	case <-time.After(2 * time.Second):
+		t.Fatal("timed out waiting for the targeted permission update")
 	}
 }

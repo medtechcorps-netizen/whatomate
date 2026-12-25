@@ -298,6 +298,77 @@ describe('session refresh interceptor', { timeout: 20_000 }, () => {
     })
   })
 
+  describe.each(['capabilities', 'preview', 'download'] as const)('chat transcript export %s through Axios', action => {
+    const workspaceKey = 'selected_organization_id'
+    const originalWorkspace = 'export-workspace'
+    const newWorkspace = 'different-workspace'
+    const sessionMarker = 'chat-export-session'
+    const urls = {
+      capabilities: '/chat-exports/capabilities',
+      preview: '/chat-exports/preview',
+      download: '/chat-exports/download',
+    }
+
+    beforeEach(() => {
+      localStorage.setItem(workspaceKey, originalWorkspace)
+      localStorage.setItem('whm_session_id', sessionMarker)
+      postSpy.mockRejectedValue(new Error('Unexpected session refresh'))
+    })
+
+    async function exportRequest(signal: AbortSignal) {
+      const { chatExportsService } = await import('./chatExport')
+      const isCurrent = () => localStorage.getItem(workspaceKey) === originalWorkspace
+      if (action === 'capabilities') return chatExportsService.capabilities(originalWorkspace, signal, isCurrent)
+      if (action === 'preview') return chatExportsService.preview({ scope: 'all' }, originalWorkspace, signal, isCurrent)
+      return chatExportsService.download({ scope: 'all', request_id: 'synthetic-request' }, originalWorkspace, signal, vi.fn(), isCurrent)
+    }
+
+    it('refuses entry to transport after the workspace changes in the request chain', async () => {
+      const transport = vi.fn(async (config: InternalAxiosRequestConfig) => ok(config))
+      const { api } = await loadTab(transport)
+      const { signal } = new AbortController()
+      const changeWorkspace = vi.fn(async (config: InternalAxiosRequestConfig) => {
+        localStorage.setItem(workspaceKey, newWorkspace)
+        return config
+      })
+      api.interceptors.request.use(changeWorkspace)
+
+      await expect(exportRequest(signal)).rejects.toMatchObject({ code: AxiosError.ERR_CANCELED })
+
+      expect(changeWorkspace).toHaveBeenCalledTimes(1)
+      expect(signal.aborted).toBe(false)
+      expect(transport).not.toHaveBeenCalled()
+      expect(postSpy).not.toHaveBeenCalled()
+    })
+
+    it('blocks a replay after a successful same-session refresh changes the workspace', async () => {
+      const transport = vi.fn(async (config: InternalAxiosRequestConfig) => ok(config))
+        .mockImplementationOnce(async config => { throw httpError(401, config) })
+      const { api } = await loadTab(transport)
+      const { signal } = new AbortController()
+      const observeChain = vi.fn((config: InternalAxiosRequestConfig) => config)
+      api.interceptors.request.use(observeChain)
+      postSpy.mockImplementation(async () => {
+        localStorage.setItem(workspaceKey, newWorkspace)
+        return refreshOk()
+      })
+
+      await expect(exportRequest(signal)).rejects.toMatchObject({ code: AxiosError.ERR_CANCELED })
+
+      expect(postSpy).toHaveBeenCalledTimes(1)
+      expect(postSpy.mock.calls[0]?.[0]).toMatch(/\/api\/auth\/refresh$/)
+      expect(sessionEvents).toContain('refreshed')
+      expect(localStorage.getItem('whm_session_id')).toBe(sessionMarker)
+      expect(observeChain).toHaveBeenCalledTimes(2)
+      expect(signal.aborted).toBe(false)
+      expect(transport).toHaveBeenCalledTimes(1)
+      const [original] = transport.mock.calls[0]!
+      expect(original.url).toBe(urls[action])
+      expect(original.headers.get('X-Organization-ID')).toBe(originalWorkspace)
+      expect(original.signal).toBe(signal)
+    })
+  })
+
   it('refreshes once when two tabs hit 401 together (Web Locks queue)', async () => {
     const locks = installWebLocks()
     let rotated = false

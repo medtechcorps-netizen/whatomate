@@ -10,7 +10,7 @@ import (
 func TestSeedDiagnosticPermissionProjectionIsClosedAndBounded(t *testing.T) {
 	pairs, err := seedDiagnosticExpectedPermissions(models.DefaultPermissions())
 	require.NoError(t, err)
-	require.Len(t, pairs, 141)
+	require.Len(t, pairs, 142)
 	for i, p := range pairs {
 		require.False(t, p.DeletedConflict)
 		if i > 0 {
@@ -27,7 +27,7 @@ func TestSeedDiagnosticPermissionProjectionIsClosedAndBounded(t *testing.T) {
 		{{Resource: "private@example.invalid", Action: "read"}},
 		{{Resource: "users\nprivate", Action: "read"}},
 		{{Resource: "users", Action: ""}},
-		make([]models.Permission, 142),
+		make([]models.Permission, 143),
 	} {
 		result, err := seedDiagnosticExpectedPermissions(invalid)
 		require.Error(t, err)

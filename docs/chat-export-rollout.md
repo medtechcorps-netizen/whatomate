@@ -10,32 +10,23 @@ to the user's default workspace after a switch or membership revocation.
 
 ## Permission gate
 
-This source change deliberately does not add a row to `DefaultPermissions`,
-change system-role grants, call a seed writer, or edit catalog hashes. The
-capability is unavailable even to a superadministrator until the exact
-`chat:export` vocabulary row exists. After the controlled vocabulary rollout,
-ordinary role grants use the existing role editor; access is not admin-only.
+The compiled permission catalog includes `chat:export`. A workspace role
+receives this permission only through an explicit grant. System-role creation
+and repair preserve this rule. An existing explicit grant survives repair.
 
-The root-owned follow-up must review the single `chat:export` vocabulary
-addition, source seed/golden differences, the appropriate versioned data step,
-and rollback compatibility under the current Stage2 policy. Do not use runtime
-bootstrap, a manual production insert, or `contacts:export` as a substitute.
-There is no automatic manager/agent grant. Source preparation is not delivery:
-an authorized non-admin must pass the complete export workflow after rollout.
+On an existing installation, the hosted export endpoints require the active
+`chat:export` database row. Installing that row enables otherwise eligible
+superadministrators through the existing permission check. Use the reviewed
+single-key data rollout for an existing database. It must preserve role grants
+and existing permission identities and stop on a soft-deleted conflict.
+After the rollout, an authorized workspace owner can grant the permission
+to the intended role with the existing role editor. Verify the complete
+export with that role before closing acceptance.
 
-The proposed future `DefaultPermissions()` entry is
-`{Resource: ResourceChat, Action: ActionExport, Description: "Export chat conversations"}`
-beside the existing chat read/write entries. This proposal does not authorize
-running `SeedPermissionsAndRoles`: that writer reconciles the entire compiled
-permission vocabulary, so this feature needs its narrowly reviewed data
-operation. The operation must add only the approved vocabulary and preserve
-existing grants, with any intended role grant handled explicitly afterward.
-
-This patch adds no table, column, index or migration, so it proposes no change
-to `DirectTenantTables`. Its four HTTP routes own read-only admission directly;
-they must remain outside the ordinary `Tenant` wrapper. Root still needs to run
-the required closure/classifier and route-ownership checks on the exact commit.
-No generated registry, migration contract or catalog hash is asserted here.
+The four HTTP routes enforce their own read-only tenant admission. The
+compiled permission changes the generated seed manifest and the source used
+to derive migration and data-step registries. Qualify those registries and
+rollback compatibility before delivering the new catalog.
 
 ## Reader and operational contract
 
@@ -71,10 +62,14 @@ messages.jsonl and readable UTF-8 conversation transcripts; attachment binaries,
 object paths, signed URLs, raw metadata and provider credentials are excluded.
 Delivery labels retain pending/failed/uncertain states and never assert a send
 succeeded because an outgoing row exists.
-Nullable legacy ingestion timestamps remain absent in JSONL with an explicit
-ordering-fallback label; a provider timestamp is never invented as recorded
-server ingestion time. Legacy bridge rows must agree on organization, contact,
-channel, immutable source account ID, external ID and current account name.
+The v1 JSONL field `provider_timestamp` contains the stored message creation
+time. Its `provider_timestamp_source` is `message_created_at`. Native WhatsApp
+messages can acquire this timestamp when ReReply saves them. The transcript
+displays the stored creation time and includes a separate `Saved by ReReply`
+line when the database recorded `ingested_at`. Older rows with no ingestion
+time retain their ordering-fallback label in JSONL. Legacy bridge rows must
+agree on organization, contact, channel, immutable source account ID, external
+ID and current account name.
 
 ## Required acceptance
 
