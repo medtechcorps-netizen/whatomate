@@ -6,7 +6,7 @@ import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { useAuthStore } from '@/stores/auth'
-import { normalizeContactSearch } from '@/stores/contacts'
+import { normalizeContactSearch, useContactsStore } from '@/stores/contacts'
 import { useOrganizationsStore } from '@/stores/organizations'
 import { LOGICAL_SESSION_STORAGE_KEY, readLogicalSessionMarker, readWorkspaceIdentity } from '@/composables/useChatAttachments'
 import { AUTH_SESSION_EVENT } from '@/lib/authSessionEvent'
@@ -39,7 +39,7 @@ const until = ref('')
 const search = ref('')
 const rows = ref<ChatExportConversation[]>([])
 const accounts = ref<ChatExportPreview['accounts']>([])
-type Selection = Pick<ChatExportConversation, 'key'> & Partial<Pick<ChatExportConversation, 'name' | 'account'>>
+type Selection = Pick<ChatExportConversation, 'key' | 'contact_id'> & Partial<Pick<ChatExportConversation, 'name' | 'account'>>
 const selected = ref<Record<string, Selection>>({})
 const checkingSelectionAccess = ref(false)
 const hiddenSearch = ref(false)
@@ -68,11 +68,12 @@ const workspaceIdentity = () => readWorkspaceIdentity(auth.organizationId, auth.
 let observedSession = readLogicalSessionMarker()
 let observedWorkspace = workspaceIdentity()
 let previewController: AbortController | null = null
+let pendingChanges: Set<string> | null = null
 let capabilityController: AbortController | null = null
 let capabilityRecheckAt: number | undefined
 let stopChannelSync: (() => void) | undefined
 let downloadController: AbortController | null = null
-let running: { id: string; owner: ExportOwner; enteredTransport: boolean } | null = null
+let running: { id: string; owner: ExportOwner; enteredTransport: boolean; contacts: ReadonlySet<string> | null } | null = null
 let debounce: ReturnType<typeof setTimeout> | undefined
 const archiveURLs = new Map<string, ReturnType<typeof setTimeout>>()
 const selectedKeys = computed(() => Object.keys(selected.value))
@@ -124,6 +125,47 @@ function requireFreshPreview() {
   retryPart.value = 'first'
 }
 
+function concealSelection() {
+  requireFreshPreview()
+  selected.value = Object.fromEntries(Object.values(selected.value).map(({ key, contact_id }) => [key, { key, contact_id }]))
+  hiddenSearch.value = !!search.value
+}
+
+function invalidatePreview(keepSelectedDownload = false) {
+  // Do not interrupt a mandatory eligibility check with an ordinary retry.
+  if (checkingSelectionAccess.value) { retireOwner(); return }
+  if (debounce) clearTimeout(debounce)
+  debounce = undefined
+  previewController?.abort()
+  previewController = null
+  pendingChanges = null
+  loading.value = false
+  if (!keepSelectedDownload) void cancelDownload(true)
+  for (const url of archiveURLs.keys()) revokeArchiveURL(url)
+  concealSelection()
+  notice.value = ''
+  error.value = 'Conversation access may have changed. Check the preview again before your next download.'
+}
+
+// The socket schedules the contact list refresh before the next read.
+// Retire an affected archive immediately, including picks on other pages.
+useContactsStore().$onAction(({ name, args }) => {
+  if (name !== 'scheduleContactsRefresh' || !open.value) return
+  const [id, kind] = args
+  if (!id || (kind !== 'assignment' && kind !== 'transfer')) return
+  // Filtered and all-chat ZIPs use a new server snapshot that may include
+  // chats outside even a complete preview. Only explicit picks are fixed.
+  if (running && (!running.contacts || running.contacts.has(id))) {
+    invalidatePreview()
+  } else if (rows.value.some(row => row.contact_id === id) || Object.values(selected.value).some(row => row.contact_id === id)) {
+    invalidatePreview(!!running)
+  } else if (pendingChanges) {
+    // The first response may not have named this contact yet.
+    pendingChanges.add(id)
+    if (pendingChanges.size > 2000) invalidatePreview()
+  }
+})
+
 async function refresh(part: PreviewPart = 'first') {
   if (!open.value || busy.value) return
   if (debounce) clearTimeout(debounce)
@@ -133,6 +175,9 @@ async function refresh(part: PreviewPart = 'first') {
   const epoch = ++generation
   previewController?.abort()
   const controller = new AbortController(); previewController = controller
+  const changed = new Set<string>()
+  pendingChanges = changed
+  const affected = (row: ChatExportConversation) => changed.has(row.contact_id)
   const current = () => epoch === generation && !controller.signal.aborted && open.value && owns(owner)
   retryPart.value = undefined
   let pendingPart = part
@@ -144,6 +189,7 @@ async function refresh(part: PreviewPart = 'first') {
       if (part === 'more') candidate.after = next.value
       const result = await chatExportsService.preview(candidate, owner.organization, controller.signal, current)
       if (!current()) return
+      if (result.rows.some(affected)) { invalidatePreview(); return }
       rows.value = part === 'more' ? [...rows.value, ...result.rows] : result.rows
       next.value = result.next
       accounts.value = result.accounts
@@ -155,6 +201,7 @@ async function refresh(part: PreviewPart = 'first') {
     pendingPart = 'selection'
     const selectedPreview = selectedKeys.value.length ? await chatExportsService.preview(request(), owner.organization, controller.signal, current) : null
     if (!current()) return
+    if (selectedPreview?.rows.some(affected)) { invalidatePreview(); return }
     // Only a new authorized result can name a pick after a conflict. The
     // selected preview may have more pages, so keep other picks anonymous.
     for (const row of selectedPreview?.rows ?? []) {
@@ -172,6 +219,7 @@ async function refresh(part: PreviewPart = 'first') {
   } finally {
     if (previewController === controller) {
       previewController = null
+      pendingChanges = null
       loading.value = false
     }
   }
@@ -245,10 +293,8 @@ async function showExportError(failure: unknown, current: () => boolean, owner: 
     // A date mismatch and lost visibility produce the same response. This
     // API cannot confirm the old masking or assignment policy. Keep only
     // ordered keys for an explicit retry, never cached names or accounts.
-    requireFreshPreview()
+    concealSelection()
     const keys = selectedKeys.value
-    selected.value = Object.fromEntries(keys.map(key => [key, { key }]))
-    hiddenSearch.value = !!search.value
     if (running) running.enteredTransport = false // A refused ZIP needs no cancellation.
     checkingSelectionAccess.value = true
     let eligible = false
@@ -292,7 +338,9 @@ async function download() {
   const epoch = ++generation
   const controller = new AbortController()
   downloadController = controller
-  const transfer = { id: crypto.randomUUID(), owner, enteredTransport: false }
+  // Parent filters can clear the picker while this request is outstanding.
+  const contacts = scope.value === 'selected' ? new Set(Object.values(selected.value).map(row => row.contact_id)) : null
+  const transfer = { id: crypto.randomUUID(), owner, enteredTransport: false, contacts }
   running = transfer
   const current = () => running === transfer && epoch === generation && !controller.signal.aborted && open.value && owns(owner)
   const enterTransport = () => {
@@ -329,6 +377,7 @@ function discardDialog() {
   hiddenSearch.value = false
   previewController?.abort()
   previewController = null
+  pendingChanges = null
   if (debounce) clearTimeout(debounce)
   debounce = undefined
   void cancelDownload(true)
@@ -429,7 +478,10 @@ watch(() => JSON.stringify(props.filters), () => {
 watch([organizationID, () => auth.organizationId, () => auth.user?.id, exportAuthorization], () => retireOwner(), { immediate: true, flush: 'sync' })
 onMounted(() => {
   stopChannelSync = wsService.onChannelSync?.(payload => {
-    if (payload?.reason === 'reconnected') retryCapabilityAfterReconnect()
+    if (payload?.reason !== 'reconnected') return
+    // A workspace capability cannot identify missed assignment events.
+    if (open.value) invalidatePreview()
+    retryCapabilityAfterReconnect()
   })
   window.addEventListener('online', retryCapabilityAfterReconnect)
   window.addEventListener('focus', retryCapabilityAfterReconnect)

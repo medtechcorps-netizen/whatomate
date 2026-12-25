@@ -1,5 +1,7 @@
 /** @vitest-environment happy-dom */
 import { reactive } from 'vue'
+import { createPinia, setActivePinia } from 'pinia'
+import { useContactsStore } from '@/stores/contacts'
 import { flushPromises, mount, type VueWrapper } from '@vue/test-utils'
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest'
 import { SELECTED_ORGANIZATION_STORAGE_KEY } from '@/lib/browserIdentity'
@@ -50,6 +52,7 @@ function deferred<T>() { let resolve!: (value: T) => void; const promise = new P
 
 beforeEach(() => {
   vi.resetAllMocks()
+  setActivePinia(createPinia())
   localStorage.removeItem(SELECTED_ORGANIZATION_STORAGE_KEY)
   localStorage.removeItem('user')
   mocks.auth = reactive({ user: { id: 'user-1', role: { id: 'exporter', permissions: [
@@ -384,6 +387,224 @@ describe('chat export dialog', () => {
     await settle()
     return wrapper!.get('select')
   }
+
+  function hint(id: string, kind = 'assignment') {
+    // Drive the actual store action used by WebSocketService. Cancel only
+    // its later list fetch so this test never asks for real contacts.
+    const contacts = useContactsStore()
+    contacts.scheduleContactsRefresh(id, kind)
+    contacts.resetForIdentityChange()
+  }
+
+  it('hides both account labels on reassignment until a fresh preview names the retained keys', async () => {
+    await chooseFromAccounts()
+    await wrapper!.get('[aria-label="Find conversations to export"]').setValue('Previous')
+    await settle()
+    for (const name of ['Beta', 'Alpha']) {
+      await wrapper!.get('[aria-label="Export Person 1, ' + name + '"]').setValue(true)
+    }
+    await settle()
+    const picked = mocks.preview.mock.lastCall![0]
+    expect(picked.selected).toEqual(['whatsapp:contact-1:42657461', 'whatsapp:contact-1:416c706861'])
+    const count = mocks.preview.mock.calls.length
+    hint('contact-1')
+    await flushPromises()
+    expect(wrapper!.html()).not.toMatch(/Person 1|Alpha|Beta|Previous|whatsapp:|contact-1/)
+    expect(wrapper!.find('[aria-label="Find conversations to export"]').exists()).toBe(false)
+    expect(wrapper!.get('[aria-label="Remove selected chat 2 from export"]').text()).toBe('Selected chat 2')
+    expect(button('Download ZIP').attributes('disabled')).toBeDefined()
+    expect(mocks.preview).toHaveBeenCalledTimes(count)
+    mocks.preview.mockImplementation(async (request: ChatExportRequest) => {
+      const current = accountPreview(request)
+      return { ...current, rows: current.rows.map(chat => ({ ...chat, name: 'Confirmed' })) }
+    })
+    await button('Retry preview').trigger('click')
+    await flushPromises()
+    expect(mocks.preview.mock.lastCall![0]).toEqual(picked)
+    expect(wrapper!.find('[aria-label="Remove Confirmed, Beta from export"]').exists()).toBe(true)
+    expect(button('Download ZIP').attributes('disabled')).toBeUndefined()
+  })
+
+  it('retires an unselected preview on a matching transfer without starting a new request', async () => {
+    await open()
+    hint('contact-3', 'transfer')
+    await flushPromises()
+    expect(wrapper!.text()).not.toContain('Person 3')
+    expect(wrapper!.get('[role="alert"]').text()).toContain('Check the preview again')
+    expect(button('Download ZIP').attributes('disabled')).toBeDefined()
+    expect(mocks.preview).toHaveBeenCalledOnce()
+  })
+
+  it('ignores a late archive when a displayed contact is reassigned during download', async () => {
+    await open()
+    const delayed = deferred<Blob>()
+    downloadAfter(delayed.promise)
+    await button('Download ZIP').trigger('click')
+    await flushPromises()
+    expect(mocks.download).toHaveBeenCalledOnce()
+    hint('contact-1')
+    delayed.resolve(zip())
+    await flushPromises()
+    expect(objectURL).not.toHaveBeenCalled()
+    expect(mocks.cancel).toHaveBeenCalledTimes(1)
+    expect(mocks.cancel).toHaveBeenCalledWith(mocks.download.mock.calls[0]![0].request_id, 'org-1')
+    expect(wrapper!.text()).not.toContain('Person 1')
+    expect(button('Download ZIP').attributes('disabled')).toBeDefined()
+  })
+
+  it('discards an in-flight first page containing a reassigned contact', async () => {
+    const first = deferred<ReturnType<typeof accountPreview>>()
+    mocks.preview.mockReturnValueOnce(first.promise)
+    await open()
+    hint('contact-1')
+    first.resolve(accountPreview({ scope: 'filtered' }))
+    await flushPromises()
+    expect(wrapper!.text()).not.toContain('Person 1')
+    expect(button('Download ZIP').attributes('disabled')).toBeDefined()
+    expect(button('Retry preview')).toBeDefined()
+  })
+
+  it('keeps an unrelated pending page and ignores ordinary contact updates', async () => {
+    const first = deferred<ReturnType<typeof accountPreview>>()
+    mocks.preview.mockReturnValueOnce(first.promise)
+    await open()
+    hint('contact-80')
+    hint('contact-1', 'read_state')
+    first.resolve(accountPreview({ scope: 'filtered' }))
+    await flushPromises()
+    expect(wrapper!.text()).toContain('Person 1')
+    hint('contact-1', 'read_state')
+    hint('contact-80', 'transfer')
+    await flushPromises()
+    expect(button('Download ZIP').attributes('disabled')).toBeUndefined()
+    expect(mocks.preview).toHaveBeenCalledOnce()
+    expect(mocks.cancel).not.toHaveBeenCalled()
+  })
+
+  it('rechecks an off-page pick on reassignment while a different search is displayed', async () => {
+    await open()
+    await wrapper!.get('input[value="selected"]').setValue()
+    await settle()
+    await wrapper!.get('[aria-label="Export Person 1, Clinic"]').setValue(true)
+    await settle()
+    mocks.preview.mockImplementation(async (req: ChatExportRequest) => ({
+      ...accountPreview(req), rows: req.scope === 'selected' ? [row(1)] : [row(2)],
+    }))
+    await wrapper!.get('[aria-label="Find conversations to export"]').setValue('Other')
+    await settle()
+    expect(wrapper!.find('[aria-label="Remove Person 1, Clinic from export"]').exists()).toBe(true)
+    expect(wrapper!.find('[aria-label="Export Person 1, Clinic"]').exists()).toBe(false)
+    hint('contact-1')
+    await flushPromises()
+    expect(wrapper!.text()).not.toContain('Person 1')
+    expect(button('Download ZIP').attributes('disabled')).toBeDefined()
+  })
+
+  it('discards visible labels on socket recovery even when the workspace remains eligible', async () => {
+    await open()
+    const sync = onChannelSync.mock.calls[0]![0]
+    sync({ reason: 'reconnected' })
+    await flushPromises()
+    expect(wrapper!.text()).not.toContain('Person 1')
+    expect(button('Download ZIP').attributes('disabled')).toBeDefined()
+    expect(mocks.preview).toHaveBeenCalledOnce()
+    await button('Retry preview').trigger('click')
+    await flushPromises()
+    expect(wrapper!.text()).toContain('Person 1')
+    expect(button('Download ZIP').attributes('disabled')).toBeUndefined()
+  })
+
+  it('keeps a filtered ZIP on ordinary contact activity', async () => {
+    await open()
+    const delayed = deferred<Blob>()
+    downloadAfter(delayed.promise)
+    await button('Download ZIP').trigger('click')
+    hint('contact-1', 'read_state')
+    delayed.resolve(zip())
+    await flushPromises()
+    expect(mocks.cancel).not.toHaveBeenCalled()
+    expect(objectURL).toHaveBeenCalledOnce()
+  })
+
+  it('stops an all-chats ZIP when membership may have changed after a complete preview', async () => {
+    mocks.preview.mockImplementation(async (req: ChatExportRequest) => accountPreview(req))
+    await open()
+    await wrapper!.get('input[value="all"]').setValue()
+    await settle()
+    const delayed = deferred<Blob>()
+    downloadAfter(delayed.promise)
+    await button('Download ZIP').trigger('click')
+    expect(mocks.download.mock.calls[0]![0].scope).toBe('all')
+    hint('contact-99')
+    delayed.resolve(zip())
+    await flushPromises()
+    expect(objectURL).not.toHaveBeenCalled()
+    expect(mocks.cancel).toHaveBeenCalledOnce()
+  })
+
+  it('conceals a moved candidate without cancelling the ZIP of another explicit pick', async () => {
+    await open()
+    await wrapper!.get('input[value="selected"]').setValue()
+    await settle()
+    await wrapper!.get('[aria-label="Export Person 1, Clinic"]').setValue(true)
+    await settle()
+    const delayed = deferred<Blob>()
+    downloadAfter(delayed.promise)
+    await button('Download ZIP').trigger('click')
+    hint('contact-2', 'transfer')
+    delayed.resolve(zip())
+    await flushPromises()
+    expect(mocks.cancel).not.toHaveBeenCalled()
+    expect(objectURL).toHaveBeenCalledOnce()
+    expect(wrapper!.text()).not.toContain('Person 2')
+    expect(button('Download ZIP').attributes('disabled')).toBeDefined()
+  })
+
+  it('stops a filtered ZIP for a reassignment on an unseen page', async () => {
+    await open()
+    expect(button('Load more conversations')).toBeDefined()
+    const delayed = deferred<Blob>()
+    downloadAfter(delayed.promise)
+    await button('Download ZIP').trigger('click')
+    hint('contact-80')
+    delayed.resolve(zip())
+    await flushPromises()
+    expect(objectURL).not.toHaveBeenCalled()
+    expect(mocks.cancel).toHaveBeenCalledOnce()
+  })
+
+  it('checks the original selected ZIP after a parent filter change clears the picker', async () => {
+    await open()
+    await wrapper!.get('input[value="selected"]').setValue()
+    await settle()
+    await wrapper!.get('[aria-label="Export Person 1, Clinic"]').setValue(true)
+    await settle()
+    const delayed = deferred<Blob>()
+    downloadAfter(delayed.promise)
+    await button('Download ZIP').trigger('click')
+    await wrapper!.setProps({ filters: { search: 'New filter' } })
+    hint('contact-1', 'transfer')
+    delayed.resolve(zip())
+    await flushPromises()
+    expect(objectURL).not.toHaveBeenCalled()
+    expect(mocks.cancel).toHaveBeenCalledOnce()
+  })
+
+  it('keeps a selected ZIP when an unseen contact outside the selection moves', async () => {
+    await open()
+    await wrapper!.get('input[value="selected"]').setValue()
+    await settle()
+    await wrapper!.get('[aria-label="Export Person 1, Clinic"]').setValue(true)
+    await settle()
+    const delayed = deferred<Blob>()
+    downloadAfter(delayed.promise)
+    await button('Download ZIP').trigger('click')
+    hint('contact-80', 'transfer')
+    delayed.resolve(zip())
+    await flushPromises()
+    expect(mocks.cancel).not.toHaveBeenCalled()
+    expect(objectURL).toHaveBeenCalledOnce()
+  })
 
   it('distinguishes selected accounts with identical contact names and removes only Beta', async () => {
     await chooseFromAccounts()

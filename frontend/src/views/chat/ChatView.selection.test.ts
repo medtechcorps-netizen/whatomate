@@ -126,6 +126,7 @@ vi.mock('@/stores/contacts', async () => {
   const { reactive, ref } = await import('vue')
   const quoteContextCurrent = ref(false)
   const store = reactive({
+    $onAction: vi.fn(),
     get quoteContextCurrent() { return quoteContextCurrent.value },
     set quoteContextCurrent(value: boolean) { quoteContextCurrent.value = value },
     contacts: [] as Array<Record<string, unknown>>,
