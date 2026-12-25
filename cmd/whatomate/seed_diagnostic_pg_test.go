@@ -84,7 +84,7 @@ func TestSeedDiagnosticPGPermissionDiffAndNoWrites(t *testing.T) {
 	before := seedDiagnosticFixtureRows(t, f)
 	result := readSeedDiagnosticFixture(t, cfg)
 	require.Equal(t, "clear", result.Permissions.State)
-	require.Equal(t, 141, result.Permissions.ExpectedCount)
+	require.Equal(t, 142, result.Permissions.ExpectedCount)
 	require.Empty(t, result.Permissions.Missing)
 	require.Equal(t, "clear", result.Reseller.State)
 	require.Equal(t, before, seedDiagnosticFixtureRows(t, f))
@@ -106,7 +106,7 @@ INSERT INTO public.permissions(resource,action,deleted_at) VALUES('users','delet
 	planPGOK(t, err, "prepare generated complete missing permission set")
 	result = readSeedDiagnosticFixture(t, cfg)
 	require.Equal(t, "drift", result.Permissions.State)
-	require.Len(t, result.Permissions.Missing, 141)
+	require.Len(t, result.Permissions.Missing, 142)
 }
 
 func TestSeedDiagnosticPGResellerCountsMatchCanonicalPredicates(t *testing.T) {
