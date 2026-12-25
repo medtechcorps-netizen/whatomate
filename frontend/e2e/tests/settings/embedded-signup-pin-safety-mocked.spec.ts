@@ -36,7 +36,10 @@ interface EmbeddedSignupMockOptions {
   exchangeWarning?: string;
   exchangeDelayMs?: number;
   exchangeErrorMessage?: string;
-  exchangeXHRTimeoutMs?: number;
+  timeoutExchange?: {
+    release: Promise<void>;
+    refreshedAccounts: Array<Record<string, unknown>>;
+  };
   metaLoginMode?: MetaLoginMode;
   exposeMultipleOrganizations?: boolean;
 }
@@ -70,9 +73,10 @@ async function installEmbeddedSignupMocks(
   };
 
   await page.addInitScript(
-    ({ user, exchangeXHRTimeoutMs }) => {
+    ({ user, observeExchange }) => {
       const observedWindow = window as typeof window & {
         __observedXHRTimeouts?: number[];
+        __signupExchangeXHR?: XMLHttpRequest;
       };
       observedWindow.__observedXHRTimeouts = [];
       const timeoutDescriptor = Object.getOwnPropertyDescriptor(
@@ -86,12 +90,11 @@ async function installEmbeddedSignupMocks(
           get: timeoutDescriptor.get,
           set(value: number) {
             observedWindow.__observedXHRTimeouts?.push(value);
-            timeoutDescriptor.set?.call(
-              this,
-              value === 90_000 && exchangeXHRTimeoutMs !== undefined
-                ? exchangeXHRTimeoutMs
-                : value,
-            );
+            // Keep the production timeout until Playwright has the POST.
+            timeoutDescriptor.set?.call(this, value);
+            if (observeExchange && value === 90_000) {
+              observedWindow.__signupExchangeXHR = this as XMLHttpRequest;
+            }
           },
         });
       }
@@ -105,7 +108,7 @@ async function installEmbeddedSignupMocks(
         "b9999999-9999-4999-8999-999999999999",
       );
     },
-    { user: accountWriter, exchangeXHRTimeoutMs: options.exchangeXHRTimeoutMs },
+    { user: accountWriter, observeExchange: !!options.timeoutExchange },
   );
 
   await page.route("https://connect.facebook.net/**", (route) => {
@@ -254,9 +257,11 @@ async function installEmbeddedSignupMocks(
     capture.accountOrganizationIds.push(
       route.request().headers()["x-organization-id"],
     );
-    return route.fulfill({
-      json: { data: { accounts: options.accounts ?? [] } },
-    });
+    const accounts =
+      options.timeoutExchange && capture.exchangeRequests > 0
+        ? options.timeoutExchange.refreshedAccounts
+        : (options.accounts ?? []);
+    return route.fulfill({ json: { data: { accounts } } });
   });
   await page.route(
     /\/api\/accounts\/[^/?]+\/coexistence-sync(?:\?.*)?$/,
@@ -295,7 +300,9 @@ async function installEmbeddedSignupMocks(
       capture.exchangeOrganizationIds.push(
         route.request().headers()["x-organization-id"],
       );
-      if (options.exchangeDelayMs) {
+      if (options.timeoutExchange) {
+        await options.timeoutExchange.release;
+      } else if (options.exchangeDelayMs) {
         await new Promise((resolve) =>
           setTimeout(resolve, options.exchangeDelayMs),
         );
@@ -325,7 +332,7 @@ async function installEmbeddedSignupMocks(
         });
       } catch (error) {
         // A deliberate browser timeout can abort the intercepted response.
-        if (options.exchangeXHRTimeoutMs === undefined) throw error;
+        if (!options.timeoutExchange) throw error;
       } finally {
         capture.exchangeRoutesSettled += 1;
       }
@@ -907,30 +914,75 @@ test("waits for delayed signup settlement without replaying the exchange", async
 test("a client timeout refreshes durable accounts and warns against replay", async ({
   page,
 }) => {
+  let releaseExchange!: () => void;
+  const release = new Promise<void>((resolve) => {
+    releaseExchange = resolve;
+  });
   const capture = await installEmbeddedSignupMocks(page, {
-    exchangeDelayMs: 300,
-    // Exercise the browser's actual XHR timeout without waiting 90 seconds.
-    exchangeXHRTimeoutMs: 25,
-    accounts: [
-      {
-        id: "b4444444-4444-4444-8444-444444444444",
-        name: "Pending connection for reconciliation",
-        status: "pending_registration",
-        phone_id: "1000000000000003",
-        // The accounts API always returns created_at, and the row renders it.
-        created_at: "2026-09-04T01:00:00Z",
-      },
-    ],
+    timeoutExchange: {
+      release,
+      refreshedAccounts: [
+        {
+          id: "b4444444-4444-4444-8444-444444444444",
+          name: "Pending connection for reconciliation",
+          status: "pending_registration",
+          phone_id: "1000000000000003",
+          // The accounts API always returns created_at, and the row renders it.
+          created_at: "2026-09-04T01:00:00Z",
+        },
+      ],
+    },
   });
   await page.goto("/settings/accounts");
   await expect.poll(() => capture.accountOrganizationIds.length).toBe(1);
-  await startDirectCloudSignup(page);
-  await expect(
-    page
-      .locator("[data-sonner-toast]")
-      .filter({ hasText: "Connection result could not be confirmed." }),
-  ).toBeVisible();
-  await expect.poll(() => capture.accountOrganizationIds.length).toBe(2);
+  const pending = page.getByText("Pending connection for reconciliation", {
+    exact: true,
+  });
+  await expect(pending).toHaveCount(0);
+  try {
+    await startDirectCloudSignup(page);
+    await expect.poll(() => capture.exchangeRequests).toBe(1);
+    expect(capture.exchangeOrganizationIds).toEqual([organizationId]);
+    expect(capture.exchangeBodies[0]?.signup_mode).toBe("classic");
+
+    // The mock has recorded the exchange and is holding its success response.
+    // Shorten the real XHR deadline now, even on a busy Chromium worker.
+    const timedOut = await page.evaluate(() => {
+      const observed = window as typeof window & {
+        __signupExchangeXHR?: XMLHttpRequest;
+      };
+      const xhr = observed.__signupExchangeXHR;
+      delete observed.__signupExchangeXHR;
+      if (
+        !xhr ||
+        xhr.readyState !== XMLHttpRequest.OPENED ||
+        xhr.timeout !== 90_000
+      ) {
+        throw new Error("Expected the pending 90-second signup exchange");
+      }
+      return new Promise<boolean>((resolve) => {
+        xhr.addEventListener(
+          "timeout",
+          (event) => resolve(event.isTrusted && xhr.status === 0),
+          { once: true },
+        );
+        xhr.addEventListener("loadend", () => resolve(false), { once: true });
+        xhr.timeout = 25;
+      });
+    });
+    expect(timedOut).toBe(true);
+    await expect(
+      page
+        .locator("[data-sonner-toast]")
+        .filter({ hasText: "Connection result could not be confirmed." }),
+    ).toBeVisible();
+    await expect.poll(() => capture.accountOrganizationIds.length).toBe(2);
+    await expect(pending).toBeVisible();
+    expect(capture.exchangeRoutesSettled).toBe(0);
+  } finally {
+    // Release the original late success even if an assertion fails.
+    releaseExchange();
+  }
   await expect.poll(() => capture.exchangeRoutesSettled).toBe(1);
   expect(capture.exchangeRequests).toBe(1);
   expect(capture.accountOrganizationIds).toEqual([
@@ -942,9 +994,7 @@ test("a client timeout refreshes durable accounts and warns against replay", asy
       .locator("[data-sonner-toast]")
       .filter({ hasText: "WhatsApp account connected successfully!" }),
   ).toHaveCount(0);
-  await expect(
-    page.getByText("Pending connection for reconciliation", { exact: true }),
-  ).toBeVisible();
+  await expect(pending).toBeVisible();
 });
 
 test("pins config, account, and token exchange requests to the launch workspace", async ({

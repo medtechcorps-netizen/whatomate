@@ -1,6 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test'
 import { TablePage } from '../../pages'
-import { loginAsAdmin } from '../../helpers'
+import { findSettingsRow, deleteFilteredRow, saveSettingsDetail, loginAsAdmin } from '../../helpers'
 import { createTestScope } from '../../framework'
 
 const scope = createTestScope('roles')
@@ -25,7 +25,8 @@ async function gotoCreateRole(page: Page) {
 }
 
 async function openRoleDetail(tablePage: TablePage, page: Page, rowText: string) {
-  await tablePage.search(rowText)
+  if (rowText === 'admin') await tablePage.search(rowText)
+  else await findSettingsRow(page, tablePage, 'roles', rowText)
   // Click the exact-name link to avoid colliding with rows whose names share the prefix
   // (e.g. "admin" vs "admin_fe9fb00b" left over from earlier runs).
   await page.locator('tbody tr .font-medium').getByText(rowText, { exact: true }).first().click()
@@ -88,14 +89,12 @@ test.describe('Roles Management', () => {
       await permissionCheckbox.click()
     }
 
-    await saveButton(page).click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveButton(page))
 
     // Verify role appears in list
     await page.goto('/settings/roles')
     await page.waitForLoadState('networkidle')
-    await tablePage.search(roleName)
-    await tablePage.expectRowExists(roleName)
+    await findSettingsRow(page, tablePage, 'roles', roleName)
   })
 
   test('should require role name', async ({ page }) => {
@@ -129,8 +128,7 @@ test.describe('Roles Management', () => {
     await gotoCreateRole(page)
     await nameInput(page).fill(originalName)
     await descriptionInput(page).fill('Original description')
-    await saveButton(page).click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveButton(page))
 
     // Navigate back to list and open edit for the new role
     await page.goto('/settings/roles')
@@ -140,15 +138,12 @@ test.describe('Roles Management', () => {
     const updatedName = scope.name('updated')
     await nameInput(page).fill(updatedName)
     await descriptionInput(page).fill('Updated description')
-    await page.waitForTimeout(300)
-    await saveButton(page).click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveButton(page))
 
     // Verify update appears in the list
     await page.goto('/settings/roles')
     await page.waitForLoadState('networkidle')
-    await tablePage.search(updatedName)
-    await tablePage.expectRowExists(updatedName)
+    await findSettingsRow(page, tablePage, 'roles', updatedName)
   })
 
   test('should delete custom role', async ({ page }) => {
@@ -156,20 +151,12 @@ test.describe('Roles Management', () => {
     const roleName = scope.name('delete')
     await gotoCreateRole(page)
     await nameInput(page).fill(roleName)
-    await saveButton(page).click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveButton(page))
 
     // Navigate back and delete from the list
     await page.goto('/settings/roles')
     await page.waitForLoadState('networkidle')
-    await tablePage.search(roleName)
-    await tablePage.expectRowExists(roleName)
-    await tablePage.deleteRow(roleName)
-
-    // Verify deletion
-    await tablePage.clearSearch()
-    await tablePage.search(roleName)
-    await tablePage.expectRowNotExists(roleName)
+    await deleteFilteredRow(page, tablePage, 'roles', roleName)
   })
 
   test('should not allow deleting system roles', async ({ page }) => {
@@ -189,14 +176,12 @@ test.describe('Roles Management', () => {
     const roleName = scope.name('confirm-delete')
     await gotoCreateRole(page)
     await nameInput(page).fill(roleName)
-    await saveButton(page).click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveButton(page))
 
     // Search for the role in the list
     await page.goto('/settings/roles')
     await page.waitForLoadState('networkidle')
-    await tablePage.search(roleName)
-    await tablePage.expectRowExists(roleName)
+    await findSettingsRow(page, tablePage, 'roles', roleName)
 
     // Click delete and verify confirmation dialog appears
     const deleteButton = page.locator(`tr:has-text("${roleName}") button:has(svg.text-destructive)`)
@@ -222,13 +207,12 @@ test.describe('Roles Management', () => {
     const defaultSwitch = page.locator('button[role="switch"]').first()
     await defaultSwitch.click()
 
-    await saveButton(page).click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveButton(page))
 
     // Verify the role shows default badge in the list
     await page.goto('/settings/roles')
     await page.waitForLoadState('networkidle')
-    await tablePage.search(roleName)
+    await findSettingsRow(page, tablePage, 'roles', roleName)
     const defaultBadge = page.locator(`tr:has-text("${roleName}") .rounded-full`).filter({ hasText: 'Default' })
     await expect(defaultBadge).toBeVisible()
   })

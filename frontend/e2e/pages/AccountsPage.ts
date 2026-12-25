@@ -7,6 +7,7 @@ import { BasePage } from './BasePage'
 export class AccountsPage extends BasePage {
   readonly heading: Locator
   readonly addButton: Locator
+  readonly dialog: Locator
   readonly alertDialog: Locator
   readonly tableBody: Locator
 

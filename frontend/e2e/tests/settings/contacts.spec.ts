@@ -1,5 +1,5 @@
 import { test, expect } from '@playwright/test'
-import { loginAsAdmin } from '../../helpers'
+import { saveSettingsDetail, loginAsAdmin } from '../../helpers'
 import { ContactsPage } from '../../pages'
 import { createTestScope } from '../../framework'
 import * as path from 'path'
@@ -79,17 +79,16 @@ test.describe('Contacts Management', () => {
     // Update profile name on the detail page
     const nameInput = page.locator('div.space-y-1\\.5:has(> label:has-text("Profile Name")) input').first()
     await nameInput.fill(newName)
-    await page.waitForTimeout(300)
 
     // Save
     const saveBtn = page.getByRole('button', { name: /^Save$/i })
     await expect(saveBtn).toBeVisible({ timeout: 5000 })
-    await saveBtn.click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveBtn)
 
     // Verify in list
     await page.goto('/settings/contacts')
     await page.waitForLoadState('networkidle')
+    await contactsPage.search(newName)
     await contactsPage.expectContactExists(newName)
   })
 

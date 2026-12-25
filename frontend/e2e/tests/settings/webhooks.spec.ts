@@ -1,6 +1,6 @@
 import { test, expect, type Page, type Locator } from '@playwright/test'
 import { TablePage } from '../../pages'
-import { loginAsAdmin, createWebhookFixture } from '../../helpers'
+import { saveSettingsDetail, loginAsAdmin, createWebhookFixture } from '../../helpers'
 import { createTestScope } from '../../framework'
 
 const scope = createTestScope('webhooks')
@@ -105,9 +105,7 @@ test.describe('Webhooks Management', () => {
 
     const updatedName = webhook.name + ' Updated'
     await nameInput(page).fill(updatedName)
-    await page.waitForTimeout(300)
-    await saveButton(page).click()
-    await page.waitForLoadState('networkidle')
+    await saveSettingsDetail(page, saveButton(page))
 
     // Verify in list
     await page.goto('/settings/webhooks')

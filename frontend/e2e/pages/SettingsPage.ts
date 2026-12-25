@@ -385,10 +385,11 @@ export class CannedResponsesPage extends TableSettingsPage {
  * Custom Actions Page
  */
 export class CustomActionsPage extends TableSettingsPage {
+  // This page uses a CardTitle instead of h1.
+  override readonly heading = this.page.locator('text=Custom Actions').first()
+
   constructor(page: Page) {
     super(page, { headingText: 'Custom Actions', addButtonText: 'Add Action' })
-    // Override heading to use text locator since this page uses CardTitle not h1
-    this.heading = page.locator('text=Custom Actions').first()
   }
 
   async goto() {
