@@ -1,6 +1,7 @@
 package handlers
 
 import (
+	"bytes"
 	"context"
 	"database/sql"
 	"encoding/hex"
@@ -14,6 +15,7 @@ import (
 	"strings"
 	"sync"
 	"time"
+	"unicode/utf8"
 
 	"github.com/google/uuid"
 	"github.com/jackc/pgx/v5/pgconn"
@@ -3816,6 +3818,42 @@ var (
 // runtime seeding or a contacts:export/admin-only fallback here.
 const chatExportPermission = "chat:export"
 
+// Detect a malformed export attempt for rejection only. Never normalize a
+// misspelling into a grant or conflate it with contacts:export.
+func roleRequestsChatExport(keys []string) bool {
+	for _, key := range keys {
+		if key == chatExportPermission {
+			return true
+		}
+		compact := strings.ToLower(strings.Join(strings.Fields(key), ""))
+		if suffix, ok := strings.CutPrefix(compact, "chat"); ok &&
+			strings.HasPrefix(strings.TrimLeft(suffix, ":/._-"), "export") {
+			return true
+		}
+	}
+	return false
+}
+
+// A grant can only reference exact, distinct, active catalog rows. Share
+// locks prevent retirement between lookup and role replacement in the
+// hosted tenant transaction. Never insert a missing vocabulary entry here.
+func chatExportGrantSelection(query *gorm.DB, keys []string) (map[string]bool, *gorm.DB) {
+	required := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		resource, action, ok := strings.Cut(key, ":")
+		if !ok || resource == "" || action == "" || strings.Contains(action, ":") ||
+			strings.Join(strings.Fields(key), "") != key || required[key] ||
+			(key != chatExportPermission && roleRequestsChatExport([]string{key})) {
+			return nil, nil
+		}
+		required[key] = true
+	}
+	if !required[chatExportPermission] {
+		return nil, nil
+	}
+	return required, query.Clauses(clause.Locking{Strength: "SHARE"})
+}
+
 type chatExportRequest struct {
 	Scope     string     `json:"scope"`
 	Selected  []string   `json:"selected,omitempty"`
@@ -3882,9 +3920,14 @@ func chatExportValidAccount(key string) bool {
 		id, err := uuid.Parse(strings.TrimPrefix(key, "channel:"))
 		return err == nil && id != uuid.Nil
 	}
-	if strings.HasPrefix(key, "whatsapp:") {
-		b, err := hex.DecodeString(strings.TrimPrefix(key, "whatsapp:"))
-		return err == nil && len(b) > 0 && len(b) <= 100
+	if encoded, ok := strings.CutPrefix(key, "whatsapp:"); ok {
+		// Both account columns are varchar(100). Hex carries the original UTF-8 bytes.
+		const maxChars = 100
+		if len(encoded) == 0 || len(encoded) > 2*utf8.UTFMax*maxChars {
+			return false
+		}
+		name, err := hex.DecodeString(encoded)
+		return err == nil && utf8.Valid(name) && bytes.IndexByte(name, 0) < 0 && utf8.RuneCount(name) <= maxChars
 	}
 	return false
 }
@@ -3925,7 +3968,10 @@ func (a *App) chatExportAccess(orgID, userID uuid.UUID) (chatExportAccess, error
 	// request-specific scoped App has Redis=nil; no permission cache is written.
 	permissions, err := a.getUserPermissionsCached(userID, orgID)
 	if err != nil {
-		return result, errChatExportDenied
+		if organizationAccessDenied(err) {
+			return result, errChatExportDenied
+		}
+		return result, err
 	}
 	has := func(key string) bool {
 		if permissions.IsSuperAdmin {
@@ -4071,7 +4117,13 @@ func (a *App) chatExportPreview(orgID, userID uuid.UUID, req chatExportRequest, 
 		Bytes         int64
 		Largest       int64
 	}
-	err := a.chatExportQuery(orgID, userID, req, access).Select("COUNT(*) AS messages, COUNT(DISTINCT " + chatExportGroupSQL + ") AS conversations, COALESCE(SUM(COALESCE(octet_length(m.content),0) + 1024),0) AS bytes, COALESCE(MAX(octet_length(m.content)),0) AS largest").Scan(&count).Error
+	sizes := a.chatExportQuery(orgID, userID, req, access).Select(chatExportGroupSQL + " AS group_key, " +
+		"COALESCE(octet_length(" + chatExportContentSQL + "),0) AS content_bytes, " +
+		"COALESCE(octet_length((" + chatExportActionLabelsSQL + ")::text),0) AS label_bytes, " +
+		"COALESCE(octet_length((" + chatExportReactionEmojisSQL + ")::text),0) AS reaction_bytes")
+	err := a.DB.Table("(?) AS export_sizes", sizes).Select("COUNT(*) AS messages, COUNT(DISTINCT group_key) AS conversations, " +
+		"COALESCE(SUM(content_bytes::bigint + label_bytes + reaction_bytes + 1024),0) AS bytes, " +
+		"COALESCE(MAX(GREATEST(content_bytes,label_bytes,reaction_bytes)),0) AS largest").Scan(&count).Error
 	if err != nil {
 		return result, err
 	}
@@ -4142,13 +4194,16 @@ func (a *App) chatExportActor(r *fastglue.Request) (uuid.UUID, uuid.UUID, error)
 	defer cancel()
 	root := a.rootApp()
 	if root == nil || root.DB == nil {
-		return uuid.Nil, uuid.Nil, errChatExportDenied
+		return uuid.Nil, uuid.Nil, gorm.ErrInvalidDB
 	}
 	scoped := root.scopedApp(root.DB.WithContext(ctx), uuid.Nil)
 	scoped.Redis = nil
 	orgID, err := scoped.getExplicitOrgID(r)
 	if err != nil {
-		return uuid.Nil, uuid.Nil, errChatExportDenied
+		if organizationAccessDenied(err) || errors.Is(err, errExplicitOrganizationRequired) || errors.Is(err, errExplicitOrganizationInvalid) {
+			return uuid.Nil, uuid.Nil, errChatExportDenied
+		}
+		return uuid.Nil, uuid.Nil, err
 	}
 	var userID uuid.UUID
 	switch value := r.RequestCtx.UserValue("user_id").(type) {
@@ -4163,11 +4218,18 @@ func (a *App) chatExportActor(r *fastglue.Request) (uuid.UUID, uuid.UUID, error)
 		return uuid.Nil, uuid.Nil, errChatExportDenied
 	}
 	var user models.User
-	if scoped.DB.Select("id", "is_super_admin").Where("id = ? AND is_active = ?", userID, true).First(&user).Error != nil {
-		return uuid.Nil, uuid.Nil, errChatExportDenied
+	if err := scoped.DB.Select("id", "is_super_admin").Where("id = ? AND is_active = ?", userID, true).First(&user).Error; err != nil {
+		if errors.Is(err, gorm.ErrRecordNotFound) {
+			return uuid.Nil, uuid.Nil, errChatExportDenied
+		}
+		return uuid.Nil, uuid.Nil, err
 	}
 	if !user.IsSuperAdmin {
-		if _, ok := access.OrganizationMembership(scoped.DB, userID, orgID); !ok {
+		_, active, err := access.OrganizationMembershipChecked(scoped.DB, userID, orgID)
+		if err != nil {
+			return uuid.Nil, uuid.Nil, err
+		}
+		if !active {
 			return uuid.Nil, uuid.Nil, errChatExportDenied
 		}
 	}
@@ -4239,7 +4301,7 @@ func parseChatExportRequest(r *fastglue.Request) (chatExportRequest, error) {
 func (a *App) GetChatExportCapabilities(r *fastglue.Request) error {
 	orgID, userID, err := a.chatExportActor(r)
 	if err != nil {
-		return chatExportError(r, errChatExportDenied)
+		return chatExportError(r, err)
 	}
 	ctx, cancel := context.WithTimeout(requestContext(r), 5*time.Second)
 	defer cancel()
@@ -4255,7 +4317,7 @@ func (a *App) GetChatExportCapabilities(r *fastglue.Request) error {
 func (a *App) PreviewChatExport(r *fastglue.Request) error {
 	orgID, userID, err := a.chatExportActor(r)
 	if err != nil {
-		return chatExportError(r, errChatExportDenied)
+		return chatExportError(r, err)
 	}
 	req, err := parseChatExportRequest(r)
 	if err != nil {
@@ -4296,7 +4358,7 @@ func chatExportOwnerKey(orgID, userID uuid.UUID) string {
 func (a *App) CancelChatExport(r *fastglue.Request) error {
 	orgID, userID, err := a.chatExportActor(r)
 	if err != nil {
-		return chatExportError(r, errChatExportDenied)
+		return chatExportError(r, err)
 	}
 	id, err := parsePathUUID(r, "id", "export")
 	if err != nil {
@@ -4347,7 +4409,7 @@ func (d *chatExportDownload) Close() error {
 func (a *App) DownloadChatExport(r *fastglue.Request) error {
 	orgID, userID, err := a.chatExportActor(r)
 	if err != nil {
-		return chatExportError(r, errChatExportDenied)
+		return chatExportError(r, err)
 	}
 	req, err := parseChatExportRequest(r)
 	if err != nil {

@@ -196,11 +196,11 @@ PUT /api/roles/{id}
 ```
 
 <Aside type="note">
-  Requires `roles:update` permission.
+  Requires `roles:write` permission.
 </Aside>
 
 <Aside type="caution">
-  System roles (admin, manager, agent) cannot be modified.
+  Only platform administrators can change permissions on a system role. Keep at least one permission because setup restores defaults to empty system roles.
 </Aside>
 
 ### Request Body
@@ -209,7 +209,7 @@ PUT /api/roles/{id}
 {
   "name": "Senior Support Agent",
   "description": "Can view, respond to chats, and access analytics",
-  "permissions": ["contacts:read", "messages:read", "messages:create", "analytics:read"]
+  "permissions": ["contacts:read", "chat:read", "chat:write", "analytics:read"]
 }
 ```
 
@@ -217,8 +217,10 @@ PUT /api/roles/{id}
 |-------|------|-------------|
 | `name` | string | Role name |
 | `description` | string | Role description |
-| `permissions` | array | Array of permission keys |
-| `is_default` | boolean | Set as default role for new users |
+| `permissions` | array | Full list of permission keys. Use an empty array to clear a custom role. Omit this field or send `null` to keep the current permissions. |
+| `is_default` | boolean | Set as default role for new users. Omit to keep the existing setting. |
+
+If any selected permission is unavailable or duplicated, reload the permission list before trying again. ReReply leaves the previous selection in place.
 
 ### Response
 
