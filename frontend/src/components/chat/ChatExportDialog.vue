@@ -1,6 +1,7 @@
 <script setup lang="ts">
 import { computed, onBeforeUnmount, onMounted, ref, watch } from 'vue'
 import { Download, Loader2, X, FileArchive, CheckCircle2, AlertCircle } from 'lucide-vue-next'
+import { toast } from 'vue-sonner'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
@@ -38,7 +39,10 @@ const until = ref('')
 const search = ref('')
 const rows = ref<ChatExportConversation[]>([])
 const accounts = ref<ChatExportPreview['accounts']>([])
-const selected = ref<Record<string, ChatExportConversation>>({})
+type Selection = Pick<ChatExportConversation, 'key'> & Partial<Pick<ChatExportConversation, 'name' | 'account'>>
+const selected = ref<Record<string, Selection>>({})
+const checkingSelectionAccess = ref(false)
+const hiddenSearch = ref(false)
 const next = ref<string | undefined>()
 const summary = ref<ChatExportPreview | null>(null)
 const loading = ref(false)
@@ -150,11 +154,17 @@ async function refresh(part: PreviewPart = 'first') {
     }
     pendingPart = 'selection'
     const selectedPreview = selectedKeys.value.length ? await chatExportsService.preview(request(), owner.organization, controller.signal, current) : null
-    if (current()) summary.value = selectedPreview
+    if (!current()) return
+    // Only a new authorized result can name a pick after a conflict. The
+    // selected preview may have more pages, so keep other picks anonymous.
+    for (const row of selectedPreview?.rows ?? []) {
+      if (selected.value[row.key]) selected.value[row.key] = row
+    }
+    summary.value = selectedPreview
   } catch (failure) {
     if (!current()) return
     summary.value = null
-    const problem = await showExportError(failure, current)
+    const problem = await showExportError(failure, current, owner, controller.signal)
     if (!current()) return
     if (problem?.scopeChanged && pendingPart !== 'selection') requireFreshPreview()
     else if (problem?.retryable) retryPart.value = pendingPart
@@ -172,6 +182,7 @@ function scheduleRefresh(part: 'first' | 'selection' = 'first') {
   retryPart.value = undefined
   summary.value = null
   if (!open.value || busy.value) return
+  checkingSelectionAccess.value = false
   // Invalidate the previous filter/page as soon as its inputs change.
   generation++
   previewController?.abort()
@@ -179,7 +190,7 @@ function scheduleRefresh(part: 'first' | 'selection' = 'first') {
   debounce = setTimeout(() => { void refresh(rows.value.length ? part : 'first') }, 200)
 }
 
-function toggle(row: ChatExportConversation) {
+function toggle(row: Selection) {
   const copy = { ...selected.value }
   if (copy[row.key]) delete copy[row.key]
   else {
@@ -220,7 +231,7 @@ async function cancelDownload(silent = false) {
   }
 }
 
-async function showExportError(failure: unknown, current: () => boolean) {
+async function showExportError(failure: unknown, current: () => boolean, owner: ExportOwner, signal: AbortSignal) {
   if (!current()) return
   const problem = await chatExportError(failure)
   if (!current()) return
@@ -229,6 +240,38 @@ async function showExportError(failure: unknown, current: () => boolean) {
     running = null
     retireOwner()
     return
+  }
+  if (problem.scopeChanged && selectedKeys.value.length) {
+    // A date mismatch and lost visibility produce the same response. This
+    // API cannot confirm the old masking or assignment policy. Keep only
+    // ordered keys for an explicit retry, never cached names or accounts.
+    requireFreshPreview()
+    const keys = selectedKeys.value
+    selected.value = Object.fromEntries(keys.map(key => [key, { key }]))
+    hiddenSearch.value = !!search.value
+    if (running) running.enteredTransport = false // A refused ZIP needs no cancellation.
+    checkingSelectionAccess.value = true
+    let eligible = false
+    try {
+      const access = await chatExportsService.capabilities(owner.organization, signal, current)
+      eligible = access.available === true && typeof access.native_inbox === 'boolean' &&
+        (access.native_inbox || !keys.some(key => key.startsWith('inbox:'))) &&
+        access.max_selected >= keys.length
+    } catch {
+      // Do not keep a selection when the workspace check is unavailable.
+    }
+    if (!current()) return
+    checkingSelectionAccess.value = false
+    if (!eligible) {
+      running = null
+      retireOwner()
+      toast.warning('Export access changed or could not be verified. Reopen the export to check a new preview.')
+      return
+    }
+    error.value = scope.value === 'selected'
+      ? 'Access or matching messages changed. Recheck your selection or clear it to choose again.'
+      : 'Access or matching messages changed. Recheck the preview or choose conversations individually.'
+    return problem
   }
   error.value = problem.message
   return problem
@@ -270,7 +313,7 @@ async function download() {
     anchor.click()
     notice.value = 'Your complete archive is ready. Review the transcripts before adding them to AI Context.'
   } catch (failure) {
-    const problem = await showExportError(failure, current)
+    const problem = await showExportError(failure, current, owner, controller.signal)
     if (problem?.scopeChanged && current()) requireFreshPreview()
   } finally {
     if (running === transfer) {
@@ -282,6 +325,8 @@ async function download() {
 }
 
 function discardDialog() {
+  checkingSelectionAccess.value = false
+  hiddenSearch.value = false
   previewController?.abort()
   previewController = null
   if (debounce) clearTimeout(debounce)
@@ -325,7 +370,7 @@ async function refreshCapabilities(expectedGeneration: number, recheck = false) 
 }
 
 function retryCapabilityAfterReconnect(event?: Event) {
-  if (capabilityController || capabilityRecheckAt === undefined || Date.now() < capabilityRecheckAt) return
+  if (checkingSelectionAccess.value || capabilityController || capabilityRecheckAt === undefined || Date.now() < capabilityRecheckAt) return
   if (navigator.onLine === false || (event?.type === 'focus' && available.value)) return
   void refreshCapabilities(ownerGeneration, true)
 }
@@ -415,7 +460,10 @@ onBeforeUnmount(() => {
         <DialogTitle class="text-xl">Export chats</DialogTitle>
         <DialogDescription>Readable transcripts and structured messages, ready to review for AI Context. Exporting does not mark chats as read or change your AI settings.</DialogDescription>
       </DialogHeader>
-      <div class="grid gap-5 sm:grid-cols-[220px_1fr]">
+      <p v-if="checkingSelectionAccess" role="status" class="flex items-center gap-2 py-4 text-sm">
+        <Loader2 aria-hidden="true" class="h-4 w-4 animate-spin" />Checking export access…
+      </p>
+      <div v-else class="grid gap-5 sm:grid-cols-[220px_1fr]">
         <div class="space-y-4">
           <fieldset :disabled="busy" class="space-y-2">
             <legend class="mb-2 text-sm font-medium">Conversations</legend>
@@ -424,7 +472,11 @@ onBeforeUnmount(() => {
               <span><span class="block text-sm font-medium">{{ option.title }}</span><span class="mt-1 block text-xs text-muted-foreground">{{ option.note }}</span></span>
             </label>
           </fieldset>
-          <label class="block space-y-1 text-sm"><span>Account</span><select v-model="account" :disabled="busy" class="h-9 w-full rounded-md border border-input bg-background px-2"><option value="">All accounts</option><option v-for="item in accounts" :key="item.key" :value="item.key">{{ item.name }} · {{ item.channel }}</option></select></label>
+          <div v-if="account && !accounts.some(item => item.key === account)" class="space-y-1 text-sm">
+            <p>Account filter retained. Recheck to confirm the account.</p>
+            <Button type="button" variant="outline" size="sm" :disabled="busy" @click="account = ''">Clear account filter and selection</Button>
+          </div>
+          <label v-else class="block space-y-1 text-sm"><span>Account</span><select v-model="account" :disabled="busy" class="h-9 w-full rounded-md border border-input bg-background px-2"><option value="">All accounts</option><option v-for="item in accounts" :key="item.key" :value="item.key">{{ item.name }} · {{ item.channel }}</option></select></label>
           <label class="block space-y-1 text-sm"><span>From</span><Input v-model="from" type="date" :disabled="busy" aria-label="Export start date" /></label>
           <label class="block space-y-1 text-sm"><span>Through</span><Input v-model="until" type="date" :disabled="busy" aria-label="Export end date" /></label>
           <p class="text-xs leading-relaxed text-muted-foreground">Dates use your local time zone. Leave dates empty for all available history. Very large exports may need a smaller date range.</p>
@@ -436,17 +488,22 @@ onBeforeUnmount(() => {
             <p v-if="summary" class="mt-2 text-xs text-muted-foreground">Count checked {{ new Date(summary.as_of).toLocaleTimeString() }}. Download uses a fresh snapshot; new arrivals after it starts are excluded.</p>
           </div>
           <div v-if="scope === 'selected'" class="space-y-2 border-b border-border p-3">
-            <Input v-model="search" :disabled="busy" placeholder="Find a conversation" aria-label="Find conversations to export" />
+            <div v-if="hiddenSearch && search" class="space-y-1 text-sm">
+              <p>Your previous search still applies to the picker.</p>
+              <Button type="button" variant="outline" size="sm" :disabled="busy" @click="hiddenSearch = false; search = ''">Clear search</Button>
+            </div>
+            <Input v-else v-model="search" :disabled="busy" placeholder="Find a conversation" aria-label="Find conversations to export" />
             <div v-if="selectedKeys.length" class="space-y-2">
               <Button type="button" variant="ghost" size="sm" class="h-7 px-2" :disabled="busy" @click="clearSelection">Clear selection</Button>
               <div class="flex max-h-20 flex-wrap gap-1 overflow-y-auto">
                 <button
-                  v-for="item in selected" :key="item.key" type="button" :disabled="busy"
+                  v-for="(item, index) in Object.values(selected)" :key="item.key" type="button" :disabled="busy"
                   class="flex max-w-full items-center gap-1 rounded-full border border-emerald-500/30 bg-emerald-500/10 px-2 py-1 text-xs"
-                  :aria-label="`Remove ${item.name}, ${item.account} from export`"
+                  :aria-label="item.name === undefined ? `Remove selected chat ${index + 1} from export` : `Remove ${item.name}, ${item.account} from export`"
                   @click="toggle(item)"
                 >
-                  <span class="min-w-0 break-words">{{ item.name }} · {{ item.account }}</span>
+                  <span v-if="item.name === undefined">Selected chat {{ index + 1 }}</span>
+                  <span v-else class="min-w-0 break-words">{{ item.name }} · {{ item.account }}</span>
                   <X class="h-3 w-3 shrink-0" />
                 </button>
               </div>
@@ -465,9 +522,12 @@ onBeforeUnmount(() => {
         </div>
       </div>
       <div v-if="error || summary?.limit_reason" role="alert" class="flex gap-2 rounded-lg bg-destructive/10 p-3 text-sm text-destructive"><AlertCircle class="mt-0.5 h-4 w-4 shrink-0" />{{ error || summary?.limit_reason }}</div>
-      <Button v-if="retryPart && !busy" variant="outline" @click="refresh(retryPart)">{{ error ? 'Retry preview' : 'Recheck conversations' }}</Button>
+      <Button v-if="retryPart && !busy && !checkingSelectionAccess" variant="outline" @click="refresh(retryPart)">{{ error ? 'Retry preview' : 'Recheck conversations' }}</Button>
       <div v-if="notice" role="status" class="flex gap-2 rounded-lg bg-emerald-500/10 p-3 text-sm"><CheckCircle2 class="mt-0.5 h-4 w-4 shrink-0 text-emerald-500" />{{ notice }}</div>
-      <DialogFooter class="items-center gap-2">
+      <DialogFooter v-if="checkingSelectionAccess">
+        <Button variant="outline" @click="open = false">Close</Button>
+      </DialogFooter>
+      <DialogFooter v-else class="items-center gap-2">
         <p v-if="busy" role="status" class="mr-auto flex items-center gap-2 text-sm text-muted-foreground"><Loader2 class="h-4 w-4 animate-spin" />{{ received ? 'Downloading complete archive…' : 'Preparing your complete archive…' }}</p>
         <Button v-if="busy" variant="outline" @click="cancelDownload()">Cancel export</Button>
         <template v-else><Button variant="outline" @click="open = false">Close</Button><Button :disabled="!canDownload" @click="download"><Download class="mr-2 h-4 w-4" />Download ZIP</Button></template>
