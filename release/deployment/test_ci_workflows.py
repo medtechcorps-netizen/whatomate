@@ -19,8 +19,8 @@ negative cases that break the property and must make the checker fail:
    in a job its aggregator needs;
 8. each CI aggregator runs even when a job fails, needs every other job of its
    workflow and fails unless each one succeeded;
-9. the frontend audit keeps only the dated, dev-only braces exception and
-   fails closed on everything else;
+9. the frontend audit rejects every high or critical finding, including
+   transitive and development dependencies, and fails closed on audit errors;
 10. every job of a CI workflow other than its aggregator runs unconditionally;
 11. lint runs the pinned golangci-lint, build builds every package, and
     security runs govulncheck, rejects ambient Trivy suppression files right
@@ -55,7 +55,6 @@ parse is cross-checked.
 from __future__ import annotations
 
 import atexit
-import datetime as dt
 import functools
 import json
 import os
@@ -138,9 +137,6 @@ SCANNED_IMAGES = {
 }
 TRIVY_SCAN = {"format": "table", "exit-code": "1", "vuln-type": "os,library", "severity": "CRITICAL,HIGH",
               "trivyignores": "release/deployment/ship.trivyignore"}
-# #213: GHSA-vfj7-8cjw-p6xm, reviewed to 2026-12-31. A renewal or a new
-# exception is a reviewed edit of this line.
-BRACES_EXCEPTION = ("braces", "stack-exhaustion denial of service", "2026-12-31")
 
 
 class WorkflowYaml(MiniYaml):
@@ -615,14 +611,14 @@ def assert_frontend_audit_policy(sources: dict[str, str]) -> None:
     run = audit_run(sources)
     if "|| audit_rc=$?" not in run or "|| true" in run:
         raise AssertionError("the frontend audit's exit status is not captured fail-closed")
-    if re.findall(r"(?m)^ALLOWED = (.*)$", heredoc(run, "AUDIT")) != ['{("%s", "%s", "%s")}' % BRACES_EXCEPTION]:
-        raise AssertionError("the audit exceptions differ from the reviewed braces exception")
-    if dt.date.fromisoformat(BRACES_EXCEPTION[2]) < dt.date.today():
-        raise AssertionError(f"the braces exception lapsed on {BRACES_EXCEPTION[2]}; review it")
-    if run_audit_policy(run, braces_report(), 1, braces_lock(True)) != 0:
-        raise AssertionError("the dev-only braces advisory is no longer allowed")
-    if run_audit_policy(run, braces_report(), 1, braces_lock(False)) == 0:
-        raise AssertionError("a braces advisory that reaches production is allowed")
+    command = 'npm audit --audit-level=high --json > "$RUNNER_TEMP/frontend-audit.json" || audit_rc=$?'
+    if command not in run.splitlines():
+        raise AssertionError("the frontend audit must include development dependencies at the high threshold")
+    if run_audit_policy(run, braces_report(), 1, braces_lock(True)) == 0:
+        raise AssertionError("the former dev-only braces exception still permits a high finding")
+    transitive = audit_report(tool={"severity": "critical", "via": ["dependency"]})
+    if run_audit_policy(run, transitive, 1, AUDIT_LOCK) == 0:
+        raise AssertionError("a transitive critical finding passed the frontend audit")
 
 
 # The schema guard job: a 10-minute job of exactly two steps, a full-history
@@ -1033,7 +1029,7 @@ CHECKS: tuple[tuple[str, Callable[[dict[str, str]], None]], ...] = (
     ("workflow-lint", assert_workflow_lint),
     ("release-tests", assert_release_tests),
     ("aggregators", assert_aggregators),
-    ("braces-audit", assert_frontend_audit_policy),
+    ("frontend-audit", assert_frontend_audit_policy),
     ("unconditional-jobs", assert_unconditional_jobs),
     ("frontend-source-validation", assert_frontend_source_validation),
     ("lint-build-and-scans", assert_lint_build_and_scans),
@@ -1369,11 +1365,12 @@ NEGATIVE_CASES: dict[str, tuple[str, Callable[[], dict[str, str]]]] = {
     "tolerate a failed job": ("aggregators", lambda: replaced(
         "test.yml", "  build:\n    name: build\n    runs-on: ubuntu-24.04\n",
         "  build:\n    name: build\n    runs-on: ubuntu-24.04\n    continue-on-error: true\n")),
-    # 9. The braces exception.
-    "expire the braces date": ("braces-audit", lambda: replaced("test.yml", '"2026-12-31")}', '"2000-01-01")}')),
-    "add a second audit exception": ("braces-audit", lambda: replaced(
-        "test.yml", '"2026-12-31")}', '"2026-12-31"), ("esbuild", "request forgery", "2026-12-31")}')),
-    "tolerate a failed npm audit": ("braces-audit", lambda: replaced(
+    # 9. The frontend audit.
+    "omit dev dependencies from the audit": ("frontend-audit", lambda: replaced(
+        "test.yml", "npm audit --audit-level=high --json", "npm audit --omit=dev --audit-level=high --json")),
+    "ignore the former braces finding": ("frontend-audit", lambda: replaced(
+        "test.yml", "if high_or_critical:", 'if high_or_critical and "braces" not in high_or_critical:')),
+    "tolerate a failed npm audit": ("frontend-audit", lambda: replaced(
         "test.yml", "|| audit_rc=$?", "|| true")),
     # 10. Unconditional jobs.
     "run security only on push": ("unconditional-jobs", lambda: replaced(
@@ -1758,7 +1755,7 @@ class SchemaGuardScriptTests(unittest.TestCase):
 
 
 class FrontendAuditPolicyTests(unittest.TestCase):
-    """#213's dated braces exception, ported from the retired suite."""
+    """Exercise the checked-in frontend audit with npm's result and exit status."""
 
     def test_frontend_audit_policy_fails_closed(self) -> None:
         gate = audit_run(SOURCES)
@@ -1780,6 +1777,9 @@ class FrontendAuditPolicyTests(unittest.TestCase):
             "npm crashed": (audit_report(), 2, 1),
             "exit 1 without findings": (audit_report(), 1, 1),
             "exit 0 with a high finding": (audit_report(**{"runtime-lib": advisory("runtime-lib", "high")}), 0, 1),
+            "indirect high": (audit_report(tool={"severity": "high", "via": ["dependency"]}), 1, 1),
+            "critical without advisory details": (audit_report(tool={"severity": "critical", "via": []}), 1, 1),
+            "unspecified severity": (audit_report(tool={"via": []}), 0, 1),
             "not json": ("npm ERR! network", 1, 1),
             "not an object": ([], 0, 1),
         }
@@ -1788,25 +1788,12 @@ class FrontendAuditPolicyTests(unittest.TestCase):
                 returned = run_audit_policy(gate, body, rc, AUDIT_LOCK)
                 self.assertEqual(returned != 0, expected == 1, returned)
 
-    def test_braces_exception_is_exact_dated_and_dev_only(self) -> None:
+    def test_former_braces_exception_cannot_suppress_a_finding(self) -> None:
         gate = audit_run(SOURCES)
-        self.assertRegex(gate, r'(?m)^ALLOWED = \{\("braces", "stack-exhaustion denial of service", "2026-12-31"\)\}$')
-        expired = gate.replace('"2026-12-31")}', '"2000-01-01")}', 1)
-        without = re.sub(r"(?m)^ALLOWED = .*$", "ALLOWED = set()", gate, count=1)
-        self.assertNotEqual(expired, gate)
-        self.assertNotEqual(without, gate)
-        cases = {
-            "braces dev-only": (gate, braces_report(), braces_lock(True), 0),
-            "braces critical dev-only": (gate, braces_report(severity="critical"), braces_lock(True), 0),
-            "braces reaching production": (gate, braces_report(), braces_lock(False), 1),
-            "braces other advisory": (gate, braces_report(title="braces prototype pollution"), braces_lock(True), 1),
-            "braces after review date": (expired, braces_report(), braces_lock(True), 1),
-            "no exception": (without, braces_report(), braces_lock(True), 1),
-        }
-        for name, (run, body, lock, expected) in cases.items():
-            with self.subTest(case=name):
-                returned = run_audit_policy(run, body, 1, lock)
-                self.assertEqual(returned != 0, expected == 1, returned)
+        for dev in (True, False):
+            for severity in ("high", "critical"):
+                with self.subTest(dev=dev, severity=severity):
+                    self.assertNotEqual(run_audit_policy(gate, braces_report(severity=severity), 1, braces_lock(dev)), 0)
 
 
 class StagingPlacementTests(unittest.TestCase):
