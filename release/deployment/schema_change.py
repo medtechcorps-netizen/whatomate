@@ -16,7 +16,7 @@ import json
 import re
 import sys
 from pathlib import Path
-from typing import Any, Iterable, NamedTuple
+from typing import Any, Callable, Iterable, NamedTuple
 
 sys.path.insert(0, str(Path(__file__).resolve().parent))
 import release_record
@@ -2831,12 +2831,12 @@ _CI_CAMPAIGN_PATCHED_SOURCES = (
 )
 
 
-def _ci_inventory_source_digest(repo: _Repository, revision: str) -> str:
+def _ci_inventory_source_digest(repo: _Repository, revision: str, *, extra_files: tuple[str, ...] = ()) -> str:
     # Include the other-platform fallback and module graph as well as all
     # production Go files. The raw Git records bind path, mode and blob OID.
     extra = {path.encode() for path in (
         *_CI_H1_ACTIVE, DORMANT, REGISTRY, MIGRATION_PATH, "go.mod", "go.sum", "internal/dbcatalog/registry/closure_caps.json",
-        "internal/dbcatalog/registry/migration_path_test.go",
+        "internal/dbcatalog/registry/migration_path_test.go", *extra_files,
     )}
     raw = _git(repo.root, ["ls-tree", "-r", "-z", revision, "--", "cmd", "internal", "pkg", "go.mod", "go.sum"])
     _valid(0 < len(raw) <= MAX_ARTIFACT_BYTES and raw.endswith(b"\x00"))
@@ -2908,6 +2908,10 @@ def _ci_reviewed_inventory_transition(repo: _Repository, base: str, head: str,
                                 (repo.blob(base, REGISTRY), repo.blob(base, MIGRATION_PATH)),
                                 (repo.blob(head, REGISTRY), repo.blob(head, MIGRATION_PATH)))
 
+    _ci_inventory_history(repo, base, head, state)
+
+
+def _ci_inventory_history(repo: _Repository, base: str, head: str, state: Callable[[str], int]) -> None:
     # A synthetic PR merge can conceal edits that were reverted on the topic
     # branch. Inspect both ancestries, allowing only one introduction of the
     # complete reviewed inventory. A later clean merge of that change is not a second one.
@@ -2931,6 +2935,130 @@ def _ci_reviewed_inventory_transition(repo: _Repository, base: str, head: str,
         introductions += current - inherited
         seen[revision] = current
     _valid(revision == head and seen[head] == 1 and introductions == 1)
+
+
+# Only this directional source pair may introduce the explicit Chat Export key.
+# Include the coordinator and reviewedRevision implementation in addition to
+# the ordinary physical source, active schema, caps and generated documents.
+_CI_CHAT_EXPORT_GENERATOR = "internal/dbcatalog/registry/registry_test.go"
+_CI_CHAT_EXPORT_ROLES = "internal/models/roles.go"
+_CI_CHAT_EXPORT_STATES = (
+    "af0a2e50e457abcb42dd9f9700b8c5ccf15bb23bc4d47aaae3b5e14a3f91d2ed",
+    "524660bbccdc5683d8bbb3b8b745aecdc65f4b8c858222d6afd4d37a4afd20e3",
+)
+_CI_CHAT_EXPORT_MIGRATION = (
+    "29dacddb78abc1531a23f6b82be64f7b1609442c1dd751901e11ea5f8e0421be",
+    "990133ff8e3afc1e0f5cadde820d59db88f730e01ff0f3dfd14434f4e73b8142",
+)
+_CI_CHAT_EXPORT_BOOTSTRAP = {
+    "CreateDefaultAdmin": ("61138620f200cf28278be07f1fbe2ecada8599e6753e2d59324a80d19c820335",
+                           "4ed81849a047b32713afbd59654efb59ee754ba993694b0fceb7e9e6e8b1d191"),
+    _CI_H1_BASELINE_ID: ("693ed08a8191fcd6316d0e7fa6930ecc9c2cf57126d039e9d3da55be11b96905",
+                         "b28fd4fd623fdd90f49bfc387e8b0be824c971ddb8b0d7a2bc4f7f64b20bb810"),
+}
+_CI_CHAT_EXPORT_REVISIONS = {
+    "SeedPermissionsAndRoles": 2,
+    _CI_SEED_NAME + "/seedSystemRolesForOrg": 2,
+    _CI_SEED_NAME + "/FixSystemRolePermissions": 2,
+    _CI_SEED_NAME: 3,
+    _CI_SEED_CHILD: 3,
+}
+
+
+def _ci_chat_export_changed(repo: _Repository, base: str, head: str) -> bool:
+    # Reserve partial introductions too, even when the old migration manifest
+    # would otherwise take the clean legacy path. Other transitions stay local
+    # to their existing policies.
+    changed = {path for _, path in changed_paths(repo.root, base, head)}
+
+    def touches(values: tuple, reviewed: tuple[str, str]) -> bool:
+        # A later ordinary refresh *from* this fingerprint is not a reversal.
+        return values[0] != values[1] and (values[1] == reviewed[1] or values == reviewed[::-1])
+
+    if _CI_CHAT_EXPORT_ROLES in changed:
+        marker = rb'Resource\s*:\s*ResourceChat,\s*Action\s*:\s*ActionExport\b|"chat:export"'
+        if len({bool(re.search(marker, repo.blob(rev, _CI_CHAT_EXPORT_ROLES) or b"")) for rev in (base, head)}) == 2:
+            return True
+    if SEEDS in changed:
+        def exported(rev: str) -> tuple[bool, bool]:
+            doc = repo.document(rev, SEEDS, _seeds, optional=True) or {}
+            permissions = doc.get("permissions", [])
+            found = isinstance(permissions, list) and any(
+                isinstance(p, dict) and (p.get("resource"), p.get("action")) == ("chat", "export") for p in permissions)
+            return found, b'"chat:export"' in (repo.blob(rev, SEEDS) or b"")
+
+        if exported(base) != exported(head):
+            return True
+    if MIGRATION_PATH in changed:
+        manifests = (repo.document(rev, MIGRATION_PATH, lambda doc: _valid(type(doc) is dict), optional=True)
+                     for rev in (base, head))
+        hashes = tuple((doc or {}).get("closure_sha256") for doc in manifests)
+        if touches(hashes, _CI_CHAT_EXPORT_MIGRATION):
+            return True
+    if _CI_CHAT_EXPORT_GENERATOR in changed:
+        hashes = tuple(hashlib.sha256(repo.blob(rev, _CI_CHAT_EXPORT_GENERATOR) or b"").hexdigest() for rev in (base, head))
+        if touches(hashes, ("8da9c1d3e143b96590ad4bdca0086a01403e6b7a03696feffebfed1e65e27ef3",
+                            "7965cbd2fbc59f752e444089f5d66ae448d3f06f2221c9d6c0af71ecb5816e52")):
+            return True
+    if REGISTRY in changed:
+        rows = [{row["id"]: row for row in repo.document(rev, REGISTRY, _registry, optional=True) or []}
+                for rev in (base, head)]
+        for name, pair in _CI_CHAT_EXPORT_BOOTSTRAP.items():
+            if touches(tuple(d.get(name, {}).get("closure_sha256") for d in rows), pair):
+                return True
+        return any({d.get(name, {}).get("rev") for d in rows} == {rev, rev + 1}
+                   for name, rev in _CI_CHAT_EXPORT_REVISIONS.items())
+    return False
+
+
+def _ci_chat_export_delta(repo: _Repository, base: str, head: str) -> None:
+    old, new = (repo.document(rev, SEEDS, _seeds) for rev in (base, head))
+    permissions = old["permissions"]
+    entry = {"resource": "chat", "action": "export", "description": "Export chat conversations"}
+    _valid(type(old["system_role_permissions"]) is dict and len(permissions) == 141
+           and permissions[43]["resource"] == "chat" and permissions[43]["action"] == "write"
+           and not any((p["resource"], p["action"]) == ("chat", "export") for p in permissions)
+           and all("chat:export" not in grants for grants in old["system_role_permissions"].values())
+           and new == {**old, "permissions": [*permissions[:44], entry, *permissions[44:]]})
+
+    left, right = (repo.document(rev, REGISTRY, _registry) for rev in (base, head))
+    _valid(len(left) == len(right) == 21 and [row["id"] for row in left] == [row["id"] for row in right])
+    bootstrap = set(_CI_CHAT_EXPORT_BOOTSTRAP)
+    _valid({a["id"] for a, b in zip(left, right) if a != b} == bootstrap | set(_CI_CHAT_EXPORT_REVISIONS))
+    for a, b in zip(left, right):
+        if a == b:
+            continue
+        version = _CI_CHAT_EXPORT_REVISIONS.get(a["id"])
+        _valid(a["rev"] == (version or 1) and a["closure_sha256"] != b["closure_sha256"]
+               and b == {**a, "rev": version + 1 if version else 1, "closure_sha256": b["closure_sha256"]})
+    for rows in (left, right):
+        indexed = {row["id"]: row for row in rows}
+        _valid(indexed[_CI_SEED_CHILD]["parent"] == _CI_SEED_NAME
+               and indexed[_CI_SEED_CHILD]["closure_sha256"] == indexed[_CI_SEED_NAME]["closure_sha256"])
+    previous, current = (repo.document(rev, MIGRATION_PATH, lambda _: None) for rev in (base, head))
+    _valid(previous["version"] == 1 and previous["roots"] == MIGRATION_ROOTS
+           and previous["closure_sha256"] == _CI_CHAT_EXPORT_MIGRATION[0]
+           and current == {**previous, "closure_sha256": _CI_CHAT_EXPORT_MIGRATION[1]})
+
+
+def _ci_chat_export_transition(repo: _Repository, base: str, head: str, legacy: Classification) -> None:
+    _valid(legacy.kind == "data" and legacy.dormant is True and legacy.reasons == ("migration-path-changed:closure",))
+    changes = changed_paths(repo.root, base, head)
+    _valid(len(changes) <= 10000 and all(_changed_path(path) for _, path in changes)
+           and not any(path == _V2_PENDING.rstrip("/") or path.startswith(_V2_PENDING) for _, path in changes))
+
+    def state(revision: str) -> int:
+        digest = _ci_inventory_source_digest(repo, revision, extra_files=(_CI_SEED_BINDINGS, _CI_CHAT_EXPORT_GENERATOR))
+        _valid(digest in _CI_CHAT_EXPORT_STATES)
+        return _CI_CHAT_EXPORT_STATES.index(digest)
+
+    _valid(state(base) == 0 and state(head) == 1)
+    _ci_inventory_history(repo, base, head, state)
+    _ci_chat_export_delta(repo, base, head)
+    policy = _classify_v2(repo, base, head, legacy)
+    _valid(not policy.reasons and policy.kind == "data" and policy.dormant is True
+           and policy.requirements == ("compat-required", "generated-migration-closure-ci")
+           and policy.migration_changes == ("generated migration closure changed",))
 
 
 def _ci_generated_closure_hash_refresh(repo: _Repository, base: str, head: str,
@@ -3075,6 +3203,13 @@ def check_ci_source(repo_dir: Path, base: str, head: str) -> tuple[str, ...]:
             return ()
     except (_Invalid, UnicodeError, TypeError, ValueError, KeyError, RecursionError):
         return tuple(sorted(set(legacy.reasons) | {_PR18_OBSERVER_REASON}))
+    try:
+        # Leave unrelated classifier refusals and named policy diagnostics intact.
+        if legacy.reasons in ((), ("migration-path-changed:closure",)) and _ci_chat_export_changed(repo, base, head):
+            _ci_chat_export_transition(repo, base, head, legacy)
+            return ()
+    except (_Invalid, UnicodeError, TypeError, ValueError, KeyError, RecursionError):
+        return tuple(sorted(set(legacy.reasons) | {"chat-export-seed-incomplete"}))
     # Reserve the introduction of the Quote writer. A stale or missing
     # generated pair must not take the ordinary unchanged-registry path.
     try:
