@@ -13,6 +13,7 @@ import (
 	channelapi "github.com/shridarpatil/whatomate/internal/channel"
 	appcrypto "github.com/shridarpatil/whatomate/internal/crypto"
 	"github.com/shridarpatil/whatomate/internal/models"
+	"github.com/shridarpatil/whatomate/internal/queue"
 	"github.com/shridarpatil/whatomate/internal/websocket"
 	"github.com/shridarpatil/whatomate/internal/whatsappaccount"
 	"gorm.io/gorm"
@@ -682,7 +683,11 @@ func (a *App) getUserPermissionsCached(userID uuid.UUID, orgIDs ...uuid.UUID) (*
 		return nil, err
 	}
 	if orgID != uuid.Nil && !user.IsSuperAdmin {
-		if _, ok := access.OrganizationMembership(a.DB, userID, orgID); !ok {
+		_, active, err := access.OrganizationMembershipChecked(a.DB, userID, orgID)
+		if err != nil {
+			return nil, err
+		}
+		if !active {
 			return nil, gorm.ErrRecordNotFound
 		}
 	}
@@ -705,6 +710,9 @@ func (a *App) getUserPermissionsCached(userID uuid.UUID, orgIDs ...uuid.UUID) (*
 		// Look up role from user_organizations for this specific org
 		var userOrg models.UserOrganization
 		err := a.DB.Where("user_id = ? AND organization_id = ?", userID, orgID).First(&userOrg).Error
+		if err != nil && !errors.Is(err, gorm.ErrRecordNotFound) {
+			return nil, err
+		}
 		if err == nil && userOrg.RoleID != nil {
 			roleID = userOrg.RoleID
 		} else if user.IsSuperAdmin {
@@ -873,6 +881,11 @@ func (a *App) GetRolePermissionsCached(roleID uuid.UUID) ([]string, error) {
 
 // InvalidateUserPermissionsCache invalidates the permissions cache for a user
 func (a *App) InvalidateUserPermissionsCache(userID uuid.UUID) {
+	a.clearUserPermissionKeys(userID)
+	a.notifyUserPermissionsChanged(userID)
+}
+
+func (a *App) clearUserPermissionKeys(userID uuid.UUID) {
 	if a.Redis != nil {
 		ctx := context.Background()
 		// Delete the base key (no org suffix)
@@ -882,47 +895,44 @@ func (a *App) InvalidateUserPermissionsCache(userID uuid.UUID) {
 		pattern := fmt.Sprintf("%s%s:*", userPermissionsCachePrefix, userID.String())
 		a.deleteKeysByPattern(ctx, pattern)
 	}
-
-	// Notify user via WebSocket to refresh their permissions
-	a.notifyUserPermissionsChanged(userID)
 }
 
-// InvalidateRolePermissionsCache invalidates the permissions cache for a role and all users with that role
-func (a *App) InvalidateRolePermissionsCache(roleID uuid.UUID) {
-	if a.Redis != nil {
-		ctx := context.Background()
-		roleCacheKey := fmt.Sprintf("%s%s", rolePermissionsCachePrefix, roleID.String())
-		a.Redis.Del(ctx, roleCacheKey)
+// Read recipients in the role's tenant transaction. Only publish the change
+// after it commits, to sockets in the workspace where the role was edited.
+func (a *App) InvalidateRolePermissionsCache(orgID, roleID uuid.UUID) {
+	var recipients []struct {
+		ID     uuid.UUID
+		Notify bool
 	}
-
-	// Collect all user IDs that have this role (deduplicated)
-	userIDs := make(map[uuid.UUID]bool)
-
-	// Users with this role as their default role
-	var users []models.User
-	if err := a.DB.Select("id").Where("role_id = ?", roleID).Find(&users).Error; err != nil {
+	err := a.DB.Raw(`
+		SELECT id, NOT EXISTS (
+			SELECT 1 FROM user_organizations AS membership
+			WHERE membership.user_id = users.id AND membership.organization_id = users.organization_id
+				AND membership.deleted_at IS NULL AND membership.role_id IS DISTINCT FROM users.role_id
+		) AS notify FROM users
+		WHERE organization_id = ? AND role_id = ? AND deleted_at IS NULL
+		UNION
+		SELECT user_id, true AS notify FROM user_organizations
+		WHERE organization_id = ? AND role_id = ? AND deleted_at IS NULL`,
+		orgID, roleID, orgID, roleID).Scan(&recipients).Error
+	if err != nil {
 		a.Log.Error("Failed to find users for role permission cache invalidation", "error", err, "role_id", roleID)
 	}
-	for _, u := range users {
-		userIDs[u.ID] = true
-	}
-
-	// Users with this role via org-specific assignment (user_organizations)
-	var orgUserIDs []uuid.UUID
-	if err := a.DB.Table("user_organizations").
-		Select("user_id").
-		Where("role_id = ? AND deleted_at IS NULL", roleID).
-		Pluck("user_id", &orgUserIDs).Error; err != nil {
-		a.Log.Error("Failed to find org users for role permission cache invalidation", "error", err, "role_id", roleID)
-	}
-	for _, uid := range orgUserIDs {
-		userIDs[uid] = true
-	}
-
-	// Invalidate cache for all affected users (both base and org-specific keys)
-	for uid := range userIDs {
-		a.InvalidateUserPermissionsCache(uid)
-	}
+	root := a.rootApp()
+	a.afterTenantCommit(func() {
+		if root.Redis != nil {
+			root.Redis.Del(context.Background(), rolePermissionsCachePrefix+roleID.String())
+		}
+		for _, recipient := range recipients {
+			root.clearUserPermissionKeys(recipient.ID)
+			if !recipient.Notify {
+				continue // Their base-role cache changed, but their workspace role did not.
+			}
+			root.publishRealtimeEvent(queue.RealtimeEvent{
+				Kind: queue.RealtimeEventPermissionsChanged, OrganizationID: orgID, UserID: &recipient.ID,
+			}, nil)
+		}
+	})
 }
 
 // InvalidateOrgPermissionsCache invalidates all permission caches for an organization
@@ -935,7 +945,7 @@ func (a *App) InvalidateOrgPermissionsCache(orgID uuid.UUID) {
 	}
 
 	for _, role := range roles {
-		a.InvalidateRolePermissionsCache(role.ID)
+		a.InvalidateRolePermissionsCache(orgID, role.ID)
 	}
 }
 
@@ -952,7 +962,14 @@ func (a *App) notifyUserPermissionsChanged(userID uuid.UUID) {
 		return
 	}
 
-	a.WSHub.BroadcastToUser(user.OrganizationID, userID, websocket.WSMessage{
+	a.notifyWorkspacePermissionsChanged(user.OrganizationID, userID)
+}
+
+func (a *App) notifyWorkspacePermissionsChanged(orgID, userID uuid.UUID) {
+	if a.WSHub == nil || orgID == uuid.Nil || userID == uuid.Nil {
+		return
+	}
+	a.WSHub.BroadcastToUser(orgID, userID, websocket.WSMessage{
 		Type:    websocket.TypePermissionsUpdated,
 		Payload: map[string]string{"message": "Your permissions have been updated"},
 	})
