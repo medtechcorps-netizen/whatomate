@@ -42,6 +42,7 @@ const mocks = vi.hoisted(() => ({
   fetchNotes: vi.fn(),
   clearNotes: vi.fn(),
   listAccounts: vi.fn(),
+  exports: { capabilities: vi.fn(), preview: vi.fn(), download: vi.fn(), cancel: vi.fn() },
   getReplyContextMedia: vi.fn(),
   getSessionData: vi.fn(),
   markRead: vi.fn(),
@@ -263,6 +264,11 @@ vi.mock('@/services/api', () => ({
   getRequestHeaders: vi.fn(() => ({})),
 }))
 
+vi.mock('@/services/chatExport', async importOriginal => ({
+  ...(await importOriginal<typeof import('@/services/chatExport')>()),
+  chatExportsService: mocks.exports,
+}))
+
 vi.mock('vue-sonner', () => ({
   toast: { error: vi.fn(), success: mocks.toastSuccess, info: vi.fn(), warning: mocks.toastWarning },
 }))
@@ -444,6 +450,253 @@ describe('ChatView conversation selection', () => {
     const message = transcript.get('[data-testid="chat-message"]')
     expect(message.attributes('data-message-id')).toBe('message-selector-1')
     expect(message.attributes('data-message-direction')).toBe('incoming')
+  })
+
+  describe('Chat Export account selection', () => {
+    const trigger = '[aria-label="Export chats"]'
+    const picker = '[data-testid="export-panel"] select'
+    const accounts = [
+      { name: 'Alpha', key: 'whatsapp:416c706861', channel: 'whatsapp' },
+      { name: 'Beta', key: 'whatsapp:42657461', channel: 'whatsapp' },
+    ]
+    const preview = {
+      as_of: '2026-12-01T00:00:00Z', accounts, conversations: 1, messages: 1, can_download: true,
+      rows: [{ key: 'example', contact_id: 'first', name: 'Example', account: 'Alpha', channel: 'whatsapp', messages: 1 }],
+    }
+    function transcript(id: string, account: string) {
+      mocks.contactsStore!.messages = [{
+        id: id + '-message', contact_id: id, whatsapp_account: account,
+        direction: 'incoming', message_type: 'text', content: { body: 'Example' },
+        created_at: '2026-12-01T00:00:00Z', status: 'received',
+      }]
+    }
+    beforeEach(() => {
+      mocks.listAccounts.mockResolvedValue({ data: { data: { accounts } } })
+      mocks.contactsStore!.messagesOrganizationScope = 'organization-1'
+      mocks.fetchMessages.mockImplementation(async (id: string) => transcript(id, 'Alpha'))
+      mocks.exports.capabilities.mockResolvedValue({ available: true, max_selected: 2000 })
+      mocks.exports.preview.mockImplementation(async request => ({
+        ...preview, rows: [{ ...preview.rows[0], account: request.account === accounts[1]!.key ? 'Beta' : 'Alpha' }],
+      }))
+      mocks.exports.cancel.mockResolvedValue({ cancelled: true })
+    })
+    async function chat() {
+      wrapper = mountChatView({
+        ChatExportDialog: false,
+        Dialog: { props: ['open'], template: '<div v-if="open"><slot /></div>' },
+        DialogContent: { template: '<section data-testid="export-panel"><slot /></section>' },
+        DialogFooter: { template: '<footer><slot /></footer>' },
+      })
+      await flushPromises()
+      return wrapper
+    }
+
+    it('waits for the active account before offering export on a deep link', async () => {
+      const list = deferred()
+      const messages = deferred()
+      mocks.fetchContacts.mockReturnValueOnce(list.promise)
+      mocks.fetchMessages.mockImplementationOnce(async () => {
+        await messages.promise
+        transcript('first', 'Beta')
+      })
+      const view = await chat()
+      expect(view.find(trigger).exists()).toBe(false)
+      list.resolve()
+      await flushPromises()
+      expect(mocks.fetchMessages).toHaveBeenCalledWith('first')
+      expect(view.find(trigger).exists()).toBe(false)
+      expect(mocks.exports.preview).not.toHaveBeenCalled()
+      messages.resolve()
+      await flushPromises()
+      await view.get(trigger).trigger('click')
+      await flushPromises()
+      expect((view.get(picker).element as HTMLSelectElement).value).toBe('whatsapp:42657461')
+      expect(mocks.exports.preview).toHaveBeenCalledTimes(1)
+      expect(mocks.exports.preview.mock.calls[0]![0]).toMatchObject({ scope: 'filtered', account: 'whatsapp:42657461' })
+    })
+
+    function addBetaMessage() {
+      const messages = mocks.contactsStore!.messages
+      messages.push({ ...messages[0], id: 'later-beta', whatsapp_account: 'Beta', created_at: '2026-12-01T00:01:00Z' })
+    }
+
+    function mixedTranscript() {
+      mocks.contactsStore!.contacts[0].whatsapp_account = 'Alpha'
+      mocks.fetchMessages.mockImplementationOnce(async (id: string) => {
+        transcript(id, 'Alpha')
+        addBetaMessage()
+      })
+    }
+
+    it('does not guess the default export account for a mixed transcript after account lookup fails', async () => {
+      mocks.listAccounts.mockRejectedValueOnce(new Error('Account lookup unavailable'))
+      mixedTranscript()
+      const view = await chat()
+      expect(mocks.contactsStore!.messages).toHaveLength(2)
+      expect((view.vm as any).selectedAccount).toBe('Alpha')
+      expect(view.find(trigger).exists()).toBe(false)
+      expect(mocks.exports.preview).not.toHaveBeenCalled()
+    })
+
+    it('retires an open preview when another account appears without account tabs', async () => {
+      mocks.listAccounts.mockResolvedValueOnce({ data: { data: { accounts: [accounts[0]] } } })
+      const pending = deferredValue<typeof preview>()
+      mocks.exports.preview.mockReturnValueOnce(pending.promise)
+      const view = await chat()
+      await view.get(trigger).trigger('click')
+      const signal = mocks.exports.preview.mock.calls[0]![2] as AbortSignal
+      expect(signal.aborted).toBe(false)
+      addBetaMessage()
+      await flushPromises()
+      expect(signal.aborted).toBe(true)
+      pending.resolve(preview)
+      await flushPromises()
+      expect(view.find(trigger).exists()).toBe(false)
+      expect(view.find(picker).exists()).toBe(false)
+      expect(mocks.exports.download).not.toHaveBeenCalled()
+    })
+
+    it('keeps the sole visible transcript account when account lookup fails', async () => {
+      mocks.listAccounts.mockRejectedValueOnce(new Error('Account lookup unavailable'))
+      mocks.contactsStore!.contacts[0].whatsapp_account = 'Alpha'
+      mocks.fetchMessages.mockImplementationOnce(async (id: string) => transcript(id, 'Beta'))
+      const view = await chat()
+      await view.get(trigger).trigger('click')
+      await flushPromises()
+      expect((view.get(picker).element as HTMLSelectElement).value).toBe('whatsapp:42657461')
+      expect(mocks.exports.preview).toHaveBeenCalledTimes(1)
+      expect(mocks.exports.preview.mock.lastCall![0]).toMatchObject({ scope: 'filtered', account: 'whatsapp:42657461' })
+    })
+
+    it('exports the visible account tab after a mixed transcript is filtered', async () => {
+      mixedTranscript()
+      const view = await chat()
+      expect(mocks.contactsStore!.messages).toHaveLength(1)
+      expect(mocks.contactsStore!.messages[0].whatsapp_account).toBe('Beta')
+      await view.get(trigger).trigger('click')
+      await flushPromises()
+      expect(mocks.exports.preview.mock.lastCall![0].account).toBe('whatsapp:42657461')
+      await view.findAll('button').find(button => button.text() === 'Alpha')!.trigger('click')
+      await flushPromises()
+      await view.get(trigger).trigger('click')
+      await flushPromises()
+      expect(mocks.exports.preview).toHaveBeenCalledTimes(2)
+      expect(mocks.exports.preview.mock.lastCall![0].account).toBe('whatsapp:416c706861')
+    })
+
+    it('does not export from a fallback account after a failed transcript load', async () => {
+      // The store catches a failed initial request and returns with an empty transcript.
+      mocks.fetchMessages.mockResolvedValueOnce(undefined)
+      const view = await chat()
+      expect((view.vm as any).selectedAccount).toBe('Alpha')
+      expect(view.find(trigger).exists()).toBe(false)
+      expect(mocks.exports.preview).not.toHaveBeenCalled()
+    })
+
+    it('retires an open export preview when the next contact cannot be resolved', async () => {
+      const pending = deferredValue<typeof preview>()
+      mocks.exports.preview.mockReturnValueOnce(pending.promise)
+      const view = await chat()
+      await view.get(trigger).trigger('click')
+      const signal = mocks.exports.preview.mock.calls[0]![2] as AbortSignal
+      mocks.fetchContact.mockResolvedValueOnce(null)
+      mocks.route!.params.contactId = 'missing'
+      await flushPromises()
+      expect(signal.aborted).toBe(true)
+      pending.resolve(preview)
+      await flushPromises()
+      expect(view.find(trigger).exists()).toBe(false)
+      expect(view.find(picker).exists()).toBe(false)
+      expect(mocks.exports.download).not.toHaveBeenCalled()
+    })
+
+    it('cancels the old ZIP and starts a new scoped preview after switching Chat accounts', async () => {
+      const transfer = deferredValue<Blob>()
+      mocks.exports.download.mockImplementationOnce((_request, _org, _signal, _progress, enter) => {
+        enter()
+        return transfer.promise
+      })
+      const view = await chat()
+      await view.get(trigger).trigger('click')
+      await flushPromises()
+      await view.findAll('button').find(button => button.text() === 'Download ZIP')!.trigger('click')
+      const [request, , signal] = mocks.exports.download.mock.calls[0]!
+      expect(request).toMatchObject({ scope: 'filtered', account: 'whatsapp:416c706861' })
+      const messages = deferred()
+      mocks.fetchMessages.mockImplementationOnce(async () => {
+        await messages.promise
+        transcript('first', 'Beta')
+      })
+      await view.findAll('button').find(button => button.text() === 'Beta')!.trigger('click')
+      expect(signal.aborted).toBe(true)
+      expect(mocks.exports.cancel).toHaveBeenCalledWith(request.request_id, 'organization-1')
+      expect(view.find(trigger).exists()).toBe(false)
+      messages.resolve()
+      transfer.resolve(new Blob(['late synthetic archive']))
+      await flushPromises()
+      expect(view.find(picker).exists()).toBe(false)
+      await view.get(trigger).trigger('click')
+      await flushPromises()
+      expect(mocks.exports.preview.mock.lastCall![0]).toMatchObject({ scope: 'filtered', account: 'whatsapp:42657461' })
+      expect(mocks.exports.download).toHaveBeenCalledTimes(1)
+    })
+
+    it('keeps explicit All accounts and returns to unscoped bulk export on the chat list', async () => {
+      const view = await chat()
+      await view.get(trigger).trigger('click')
+      await flushPromises()
+      expect((view.get(picker).element as HTMLSelectElement).value).toBe('whatsapp:416c706861')
+      await view.get(picker).setValue('')
+      await vi.advanceTimersByTimeAsync(210)
+      expect(mocks.exports.preview).toHaveBeenCalledTimes(2)
+      expect(mocks.exports.preview.mock.lastCall![0].account).toBeUndefined()
+      mocks.route!.params.contactId = undefined
+      await flushPromises()
+      expect(view.find(picker).exists()).toBe(false)
+      await view.get(trigger).trigger('click')
+      await flushPromises()
+      expect((view.get(picker).element as HTMLSelectElement).value).toBe('')
+      expect(mocks.exports.preview.mock.lastCall![0].account).toBeUndefined()
+    })
+
+    it('hides direct export on a mismatched workspace or account filter', async () => {
+      const view = await chat()
+      expect(view.find(trigger).exists()).toBe(true)
+      mocks.contactsStore!.messagesOrganizationScope = 'another-workspace'
+      await flushPromises()
+      expect(view.find(trigger).exists()).toBe(false)
+      mocks.contactsStore!.transcriptAccountFilter = 'Beta'
+      mocks.contactsStore!.messagesOrganizationScope = 'organization-1'
+      await flushPromises()
+      expect(view.find(trigger).exists()).toBe(false)
+      mocks.contactsStore!.transcriptAccountFilter = null
+      await flushPromises()
+      expect(view.find(trigger).exists()).toBe(true)
+      expect(mocks.exports.preview).not.toHaveBeenCalled()
+    })
+
+    it('ignores an older account request while the same tab is loading again', async () => {
+      const view = await chat()
+      const first = deferred()
+      const second = deferred()
+      const latest = deferred()
+      mocks.fetchMessages.mockImplementationOnce(() => first.promise)
+        .mockImplementationOnce(() => second.promise)
+        .mockImplementationOnce(() => latest.promise)
+      const choose = (name: string) => view.findAll('button').find(button => button.text() === name)!.trigger('click')
+      await choose('Beta')
+      await choose('Alpha')
+      await choose('Beta')
+      transcript('first', 'Beta')
+      first.resolve()
+      second.resolve()
+      await flushPromises()
+      expect(view.find(trigger).exists()).toBe(false)
+      latest.resolve()
+      await flushPromises()
+      expect(view.find(trigger).exists()).toBe(true)
+      expect(mocks.exports.preview).not.toHaveBeenCalled()
+    })
   })
 
   it('shows the authorized original photo caption and scopes its preview to the reply', async () => {

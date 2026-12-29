@@ -160,10 +160,9 @@ func (a *App) CreateRole(r *fastglue.Request) error {
 	}
 
 	// Get permissions from database
-	permissions, err := a.getPermissionsByKeys(req.Permissions)
+	permissions, err := a.roleWritePermissions(r, req.Permissions, "Failed to create role")
 	if err != nil {
-		a.Log.Error("Failed to fetch permissions", "error", err)
-		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to create role", nil, "")
+		return nil
 	}
 
 	role := models.CustomRole{
@@ -228,8 +227,10 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 
 	oldSnap := roleAuditSnapshot(&role)
 
-	// System roles can only have their description updated
-	var req RoleRequest
+	// A missing or null permissions field leaves the grants alone. An explicit empty
+	// array clears a custom role. Only Replace may write this association, so a
+	// metadata save cannot reinsert stale grants from the initial read.
+	req := RoleRequest{IsDefault: role.IsDefault}
 	if err := a.decodeRequest(r, &req); err != nil {
 		return nil
 	}
@@ -238,17 +239,27 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 		// Check if user is super admin
 		isSuperAdmin, _ := r.RequestCtx.UserValue("is_super_admin").(bool)
 
+		if !isSuperAdmin && roleRequestsChatExport(req.Permissions) {
+			return r.SendErrorEnvelope(fasthttp.StatusForbidden, "Only a platform administrator can grant chat export on a system role", nil, "")
+		}
+
 		// Only allow description updates for non-super admins
 		if req.Description != "" {
 			role.Description = req.Description
 		}
 
 		// Super admins can update permissions for system roles
-		if isSuperAdmin && len(req.Permissions) > 0 {
-			permissions, err := a.getPermissionsByKeys(req.Permissions)
+		if isSuperAdmin && req.Permissions != nil {
+			permissions, err := a.roleWritePermissions(r, req.Permissions, "Failed to update role")
 			if err != nil {
-				a.Log.Error("Failed to fetch permissions", "error", err)
-				return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update role", nil, "")
+				return nil
+			}
+			if !completeRoleSelection(req.Permissions, permissions) {
+				return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Check the selected permissions and remove unavailable or duplicate entries.", nil, "")
+			}
+			// Database setup restores the default grants on an empty system role.
+			if len(permissions) == 0 {
+				return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Keep at least one permission on a system role.", nil, "")
 			}
 			if err := a.DB.Model(&role).Association("Permissions").Replace(permissions); err != nil {
 				a.Log.Error("Failed to update role permissions", "error", err)
@@ -257,13 +268,13 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 			role.Permissions = permissions
 		}
 
-		if err := a.DB.Save(&role).Error; err != nil {
+		if err := a.DB.Omit("Permissions").Save(&role).Error; err != nil {
 			a.Log.Error("Failed to update role", "error", err)
 			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update role", nil, "")
 		}
 
 		// Invalidate permissions cache for all users with this role
-		a.InvalidateRolePermissionsCache(role.ID)
+		a.InvalidateRolePermissionsCache(orgID, role.ID)
 
 		a.logAudit(orgID, userID,
 			"role", role.ID, models.AuditActionUpdated, oldSnap, roleAuditSnapshot(&role))
@@ -286,14 +297,16 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 		role.Description = req.Description
 	}
 
-	// Update permissions if provided
-	if len(req.Permissions) > 0 {
-		permissions, err := a.getPermissionsByKeys(req.Permissions)
+	// Replace the complete selection, including an intentional empty selection.
+	if req.Permissions != nil {
+		permissions, err := a.roleWritePermissions(r, req.Permissions, "Failed to update role")
 		if err != nil {
-			a.Log.Error("Failed to fetch permissions", "error", err)
-			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update role", nil, "")
+			return nil
 		}
 		// Replace associations
+		if !completeRoleSelection(req.Permissions, permissions) {
+			return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Check the selected permissions and remove unavailable or duplicate entries.", nil, "")
+		}
 		if err := a.DB.Model(&role).Association("Permissions").Replace(permissions); err != nil {
 			a.Log.Error("Failed to update role permissions", "error", err)
 			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update role", nil, "")
@@ -308,7 +321,7 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 			tx.Model(&models.CustomRole{}).
 				Where("organization_id = ? AND is_default = ? AND id != ?", orgID, true, role.ID).
 				Update("is_default", false)
-			return tx.Save(&role).Error
+			return tx.Omit("Permissions").Save(&role).Error
 		}); err != nil {
 			a.Log.Error("Failed to update role", "error", err)
 			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update role", nil, "")
@@ -317,14 +330,14 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 		if !req.IsDefault && role.IsDefault {
 			role.IsDefault = false
 		}
-		if err := a.DB.Save(&role).Error; err != nil {
+		if err := a.DB.Omit("Permissions").Save(&role).Error; err != nil {
 			a.Log.Error("Failed to update role", "error", err)
 			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update role", nil, "")
 		}
 	}
 
 	// Invalidate permissions cache for all users with this role
-	a.InvalidateRolePermissionsCache(role.ID)
+	a.InvalidateRolePermissionsCache(orgID, role.ID)
 
 	a.logAudit(orgID, userID,
 		"role", role.ID, models.AuditActionUpdated, oldSnap, roleAuditSnapshot(&role))
@@ -427,8 +440,62 @@ func roleToResponse(role models.CustomRole, userCount int64) RoleResponse {
 	}
 }
 
-// Helper function to get permissions by their keys
-func (a *App) getPermissionsByKeys(keys []string) ([]models.Permission, error) {
+// Resolve the entire selection before either Create or Replace. The ordinary
+// role editor still uses its historical lookup for requests without export.
+func (a *App) roleWritePermissions(r *fastglue.Request, keys []string, failure string) ([]models.Permission, error) {
+	matches := a.DB.Model(&models.Permission{})
+	var required map[string]bool
+	if roleRequestsChatExport(keys) {
+		required, matches = chatExportGrantSelection(matches, keys)
+		if required == nil {
+			_ = r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Check the selected permission keys and remove duplicates", nil, "")
+			return nil, errEnvelopeSent
+		}
+	}
+	permissions, err := getPermissionsByKeys(matches, keys)
+	if err != nil {
+		a.Log.Error("Failed to fetch permissions", "error", err)
+		_ = r.SendErrorEnvelope(fasthttp.StatusInternalServerError, failure, nil, "")
+		return nil, errEnvelopeSent
+	}
+	if required != nil {
+		for _, p := range permissions {
+			key := p.Resource + ":" + p.Action
+			if p.ID == uuid.Nil || p.DeletedAt.Valid || !required[key] {
+				_ = r.SendErrorEnvelope(fasthttp.StatusConflict, "The permission list changed. Reload the role before saving.", nil, "")
+				return nil, errEnvelopeSent
+			}
+			delete(required, key)
+		}
+		if len(required) != 0 {
+			_ = r.SendErrorEnvelope(fasthttp.StatusConflict, "A selected permission is unavailable. Reload the role before saving.", nil, "")
+			return nil, errEnvelopeSent
+		}
+	}
+	return permissions, nil
+}
+
+// A partial lookup must never silently revoke permissions that failed to
+// resolve. An intentionally empty list is valid for a custom role.
+func completeRoleSelection(keys []string, permissions []models.Permission) bool {
+	if len(keys) != len(permissions) {
+		return false
+	}
+	want := make(map[string]bool, len(keys))
+	for _, key := range keys {
+		want[key] = true
+	}
+	for _, p := range permissions {
+		key := p.Resource + ":" + p.Action
+		if !want[key] {
+			return false
+		}
+		delete(want, key)
+	}
+	return len(want) == 0
+}
+
+func getPermissionsByKeys(query *gorm.DB, keys []string) ([]models.Permission, error) {
 	if len(keys) == 0 {
 		return []models.Permission{}, nil
 	}
@@ -449,7 +516,6 @@ func (a *App) getPermissionsByKeys(keys []string) ([]models.Permission, error) {
 	}
 
 	var permissions []models.Permission
-	query := a.DB.Model(&models.Permission{})
 
 	// Build OR conditions for each permission
 	for i, cond := range conditions {

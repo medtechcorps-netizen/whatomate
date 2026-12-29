@@ -11,6 +11,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 	"unicode"
@@ -806,26 +807,38 @@ type chatExportPart struct {
 	AttachmentPresent bool   `json:"attachment_present,omitempty"`
 }
 
+func (p chatExportPart) isAttachment() bool {
+	switch models.MessageType(p.Type) {
+	case models.MessageTypeImage, models.MessageTypeVideo, models.MessageTypeAudio, models.MessageTypeDocument, "sticker":
+		return true
+	}
+	return p.AttachmentPresent || p.Filename != ""
+}
+
 type chatExportMessage struct {
-	ID                     uuid.UUID        `json:"id"`
-	ContactID              uuid.UUID        `json:"contact_id"`
-	Conversation           string           `json:"conversation"`
-	Account                string           `json:"account"`
-	Channel                string           `json:"channel"`
-	ProviderMessageID      string           `json:"provider_message_id,omitempty"`
-	ProviderConversationID string           `json:"provider_conversation_id,omitempty"`
-	Direction              string           `json:"direction"`
-	Type                   string           `json:"type"`
-	ProviderTimestamp      time.Time        `json:"provider_timestamp"`
-	IngestedAt             *time.Time       `json:"ingested_at,omitempty"`
-	IngestionTimeSource    string           `json:"ingestion_time_source"`
-	Text                   string           `json:"text,omitempty"`
-	Template               string           `json:"template,omitempty"`
-	ReplyToID              *uuid.UUID       `json:"reply_to_id,omitempty"`
-	StoredStatus           string           `json:"stored_status"`
-	Delivery               string           `json:"delivery"`
-	Forwarded              bool             `json:"forwarded"`
-	Attachments            []chatExportPart `json:"parts,omitempty"`
+	ID                      uuid.UUID        `json:"id"`
+	ContactID               uuid.UUID        `json:"contact_id"`
+	Conversation            string           `json:"conversation"`
+	Account                 string           `json:"account"`
+	Channel                 string           `json:"channel"`
+	ProviderMessageID       string           `json:"provider_message_id,omitempty"`
+	ProviderConversationID  string           `json:"provider_conversation_id,omitempty"`
+	Direction               string           `json:"direction"`
+	Type                    string           `json:"type"`
+	ProviderTimestamp       time.Time        `json:"provider_timestamp"`
+	ProviderTimestampSource string           `json:"provider_timestamp_source"`
+	IngestedAt              *time.Time       `json:"ingested_at,omitempty"`
+	IngestionTimeSource     string           `json:"ingestion_time_source"`
+	Text                    string           `json:"text,omitempty"`
+	Template                string           `json:"template,omitempty"`
+	IsReply                 bool             `json:"is_reply,omitempty"`
+	ReplyToID               *uuid.UUID       `json:"reply_to_id,omitempty"`
+	StoredStatus            string           `json:"stored_status"`
+	Delivery                string           `json:"delivery"`
+	Forwarded               bool             `json:"forwarded"`
+	ActionLabels            []string         `json:"action_labels,omitempty"`
+	Reactions               []string         `json:"reactions,omitempty"`
+	Attachments             []chatExportPart `json:"parts,omitempty"`
 }
 
 type chatExportRow struct {
@@ -845,26 +858,63 @@ type chatExportRow struct {
 	IngestedAt          *time.Time
 	Content             string
 	TemplateName        string
+	ActionLabels        models.StringArray `gorm:"type:jsonb"`
+	ReactionEmojis      models.StringArray `gorm:"type:jsonb"`
+	IsReply             bool
 	ReplyToMessageID    *uuid.UUID
 	Status              string
 	Forwarded           bool
 	ForwardPhase        string
-	AIPhase             string
+	AIPhase             string `gorm:"column:ai_phase"`
+	MissingReceipt      bool
 	AttachmentPresent   bool
 	MediaFilename       string
 	MediaMimeType       string
 	InboxConversationID *uuid.UUID
 }
 
+// Read only the public action labels displayed in Inbox. Button IDs, URLs,
+// phone destinations and provider payloads must stay out of the archive.
+const chatExportActionLabelsSQL = `CASE WHEN m.message_type IN ('interactive','template','flow') THEN (
+ SELECT jsonb_agg(picked.label ORDER BY choice.position)
+ FROM jsonb_array_elements(CASE
+   WHEN m.message_type = 'flow' OR (m.message_type = 'interactive' AND m.interactive_data->>'type' = 'cta_url')
+     THEN jsonb_build_array(jsonb_build_object('title',m.interactive_data->'button_text'))
+   WHEN m.message_type = 'interactive' AND m.interactive_data->>'type' = 'voice_call'
+     THEN jsonb_build_array(jsonb_build_object('title',m.interactive_data->'display_text'))
+   WHEN jsonb_typeof(m.interactive_data->'buttons') = 'array' THEN m.interactive_data->'buttons'
+   WHEN jsonb_typeof(m.interactive_data->'rows') = 'array' THEN m.interactive_data->'rows'
+   ELSE '[]'::jsonb END) WITH ORDINALITY AS choice(item,position)
+ CROSS JOIN LATERAL (
+   SELECT field.label FROM (VALUES
+     (1,choice.item#>'{reply,title}'),(2,choice.item->'title'),(3,choice.item->'text')
+   ) AS field(priority,label)
+   WHERE jsonb_typeof(field.label) = 'string' AND field.label <> '""'::jsonb
+   ORDER BY field.priority LIMIT 1
+ ) AS picked
+) END`
+
+const chatExportContentSQL = `CASE WHEN m.message_type IN ('interactive','flow') AND COALESCE(m.content,'') = ''
+ AND jsonb_typeof(m.interactive_data->'body') = 'string' THEN m.interactive_data->>'body' ELSE m.content END`
+
+// Chat shows one badge per current reaction. Exclude reactor identities and event history.
+const chatExportReactionEmojisSQL = `CASE WHEN jsonb_typeof(m.metadata->'reactions') = 'array' THEN (
+ SELECT jsonb_agg(reaction.item->'emoji' ORDER BY reaction.position)
+ FROM jsonb_array_elements(m.metadata->'reactions') WITH ORDINALITY AS reaction(item,position)
+ WHERE jsonb_typeof(reaction.item->'emoji') = 'string' AND reaction.item->>'emoji' <> ''
+) END`
+
 const chatExportRowSelect = `m.id, m.contact_id, ` + chatExportGroupSQL + ` AS group_key, ` + chatExportAccountSQL + ` AS account_key,
  CASE WHEN ` + chatExportLegacySQL + ` THEN m.whats_app_account ELSE ca.name END AS account_name,
  c.profile_name AS contact_name, CASE WHEN ` + chatExportLegacySQL + ` THEN 'whatsapp' ELSE ic.channel END AS channel,
  m.whats_app_message_id AS whats_app_message_id, m.conversation_id, m.inbox_conversation_id,
  m.direction, m.message_type, m.created_at, m.ingested_at, COALESCE(m.ingested_at,m.created_at) AS effective_ingested_at,
- m.content, m.template_name, m.reply_to_message_id, m.status,
- (m.metadata ? 'forwarded_from') AS forwarded,
+ ` + chatExportContentSQL + ` AS content, ` + chatExportActionLabelsSQL + ` AS action_labels, m.template_name, COALESCE(m.is_reply,false) AS is_reply, m.reply_to_message_id, m.status,
+ ` + chatExportReactionEmojisSQL + ` AS reaction_emojis,
+ jsonb_exists(m.metadata,'forwarded_from') AS forwarded,
  m.metadata->>'forward_dispatch' AS forward_phase,
  m.metadata->>'automatic_ai_dispatch_state' AS ai_phase,
+ (COALESCE(m.whats_app_message_id,'') = '' AND COALESCE(m.error_message,'') = ?) AS missing_receipt,
  (COALESCE(m.media_url,'') <> '') AS attachment_present, m.media_filename, m.media_mime_type`
 
 func chatExportDisplayName(name string, mask bool) string {
@@ -885,12 +935,16 @@ func chatExportDelivery(row chatExportRow) string {
 	case "read", "delivered", "sent":
 		return row.Status
 	case "failed":
-		return "failed"
-	}
-	if row.ForwardPhase == "provider" || row.AIPhase == "uncertain" {
+		// Settlement also records failed when the provider outcome is unknown.
+		if row.AIPhase != automaticAIDispatchStateUncertain && !row.MissingReceipt {
+			return "failed"
+		}
 		return "unconfirmed: may have been sent"
 	}
-	if row.ForwardPhase == "queued" {
+	if row.ForwardPhase == forwardDispatchProvider || row.AIPhase == automaticAIDispatchStateUncertain || row.AIPhase == automaticAIDispatchStateDispatching {
+		return "unconfirmed: may have been sent"
+	}
+	if row.ForwardPhase == forwardDispatchQueued {
 		return "queued: delivery not confirmed"
 	}
 	return "pending: delivery not confirmed"
@@ -900,17 +954,23 @@ func chatExportRecord(row chatExportRow, parts []models.MessagePart) chatExportM
 	record := chatExportMessage{
 		ID: row.ID, ContactID: row.ContactID, Conversation: row.GroupKey, Account: row.AccountKey, Channel: row.Channel,
 		ProviderMessageID: row.WhatsAppMessageID, ProviderConversationID: row.ConversationID,
-		Direction: row.Direction, Type: row.MessageType, ProviderTimestamp: row.CreatedAt.UTC(), IngestionTimeSource: "unavailable_provider_time_used_for_ordering",
-		Text: row.Content, Template: row.TemplateName, ReplyToID: row.ReplyToMessageID, StoredStatus: row.Status,
-		Delivery: chatExportDelivery(row), Forwarded: row.Forwarded,
+		Direction: row.Direction, Type: row.MessageType,
+		ProviderTimestamp: row.CreatedAt.UTC(), ProviderTimestampSource: "message_created_at",
+		IngestionTimeSource: "unavailable_provider_time_used_for_ordering",
+		Text:                row.Content, Template: row.TemplateName, IsReply: row.IsReply || row.ReplyToMessageID != nil,
+		ReplyToID: row.ReplyToMessageID, StoredStatus: row.Status, ActionLabels: row.ActionLabels,
+		Reactions: row.ReactionEmojis, Delivery: chatExportDelivery(row), Forwarded: row.Forwarded,
 	}
 	if row.IngestedAt != nil {
 		at := row.IngestedAt.UTC()
 		record.IngestedAt = &at
 		record.IngestionTimeSource = "stored"
 	}
-	if len(parts) == 0 && (row.AttachmentPresent || row.MediaFilename != "" || row.MediaMimeType != "") {
-		record.Attachments = append(record.Attachments, chatExportPart{Type: row.MessageType, Filename: row.MediaFilename, MimeType: row.MediaMimeType, AttachmentPresent: row.AttachmentPresent})
+	if len(parts) == 0 {
+		legacy := chatExportPart{Type: row.MessageType, Filename: row.MediaFilename, MimeType: row.MediaMimeType, AttachmentPresent: row.AttachmentPresent}
+		if legacy.isAttachment() || legacy.MimeType != "" {
+			record.Attachments = append(record.Attachments, legacy)
+		}
 	}
 	for _, part := range parts {
 		record.Attachments = append(record.Attachments, chatExportPart{Type: string(part.Type), Text: part.Text, Caption: part.Caption, Status: string(part.Status), Filename: part.Filename, MimeType: part.MimeType, SizeBytes: part.SizeBytes, AttachmentPresent: part.MediaURL != "" || part.StorageKey != "" || part.ProviderMediaRef != ""})
@@ -977,6 +1037,37 @@ func (a *chatExportArchive) cleanup() {
 	}
 }
 
+// chatExportLiteral shows control characters without letting them alter the transcript layout.
+func chatExportLiteral(value string) string {
+	var literal strings.Builder
+	literal.Grow(len(value))
+	for _, r := range value {
+		// Unicode join controls shape words and emoji without starting a new line.
+		if strconv.IsGraphic(r) || r == '\u200c' || r == '\u200d' {
+			literal.WriteRune(r)
+			continue
+		}
+		quoted := strconv.QuoteRune(r)
+		literal.WriteString(quoted[1 : len(quoted)-1])
+	}
+	return literal.String()
+}
+
+// writeChatExportBody keeps each line of message text distinct from generated record headers.
+func writeChatExportBody(text *strings.Builder, value string, maxBytes int64) error {
+	const prefix = "  | "
+	for line := range strings.SplitSeq(strings.ReplaceAll(value, "\r\n", "\n"), "\n") {
+		literal := chatExportLiteral(line)
+		if int64(text.Len()+len(prefix)+len(literal)+1) > maxBytes {
+			return errChatExportTooLarge
+		}
+		text.WriteString(prefix)
+		text.WriteString(literal)
+		text.WriteByte('\n')
+	}
+	return nil
+}
+
 func (a *chatExportArchive) add(row chatExportRow, parts []models.MessagePart, mask bool) error {
 	if len(a.IDs) >= chatExportMaxMessages {
 		return errChatExportTooLarge
@@ -986,40 +1077,76 @@ func (a *chatExportArchive) add(row chatExportRow, parts []models.MessagePart, m
 	if err != nil {
 		return err
 	}
+	maxTextBytes := chatExportMaxBytes - a.Bytes - int64(len(encoded)+1)
 	var text strings.Builder
-	fmt.Fprintf(&text, "[%s] %s · %s\nMessage: %s\n", record.ProviderTimestamp.Format(time.RFC3339Nano), strings.ToUpper(record.Direction), record.Delivery, record.ID)
+	newConversation := row.GroupKey != a.CurrentGroup
+	if newConversation {
+		fmt.Fprintf(&text, "Contact name: %q\nAccount: %q (%q)\nConversation: %s\nContact: %s\nMessage times use the stored creation time.\n\n", chatExportDisplayName(row.ContactName, mask), row.AccountName, row.Channel, row.GroupKey, row.ContactID)
+	}
+	fmt.Fprintf(&text, "[%s] %s · %s\nMessage: %s\n", record.ProviderTimestamp.Format(time.RFC3339Nano), chatExportLiteral(strings.ToUpper(record.Direction)), record.Delivery, record.ID)
+	if record.IngestedAt != nil {
+		fmt.Fprintf(&text, "Saved by ReReply: %s\n", record.IngestedAt.Format(time.RFC3339Nano))
+	}
 	if record.ReplyToID != nil {
 		fmt.Fprintf(&text, "Reply to: %s\n", *record.ReplyToID)
+	} else if record.IsReply {
+		text.WriteString("Reply target unavailable\n")
 	}
 	if record.Forwarded {
 		text.WriteString("Forwarded message\n")
 	}
 	if record.Template != "" {
-		fmt.Fprintf(&text, "Template: %s\n", record.Template)
+		fmt.Fprintf(&text, "Template: %q\n", record.Template)
 	}
 	if record.Text != "" {
-		text.WriteString(record.Text)
-		text.WriteByte('\n')
+		if err := writeChatExportBody(&text, record.Text, maxTextBytes); err != nil {
+			return err
+		}
 	}
-	for _, part := range record.Attachments {
-		if part.Text != "" && part.Text != record.Text {
-			text.WriteString(part.Text)
-			text.WriteByte('\n')
+	for _, label := range record.ActionLabels {
+		fmt.Fprintf(&text, "Action: %q\n", label)
+		if int64(text.Len()) > maxTextBytes {
+			return errChatExportTooLarge
 		}
-		if part.Caption != "" && part.Caption != record.Text && part.Caption != part.Text {
-			text.WriteString(part.Caption)
-			text.WriteByte('\n')
+	}
+	for _, reaction := range record.Reactions {
+		fmt.Fprintf(&text, "Reaction: %s\n", chatExportLiteral(reaction))
+		if int64(text.Len()) > maxTextBytes {
+			return errChatExportTooLarge
 		}
-		if part.AttachmentPresent || part.Filename != "" {
-			fmt.Fprintf(&text, "[Attachment: %s; %s; %s; %d bytes; binary not included]\n", part.Type, part.Filename, part.MimeType, part.SizeBytes)
+	}
+	// The normal writer copies the first part's text or caption into Content.
+	// Later parts may deliberately repeat the same text.
+	for index, part := range record.Attachments {
+		if part.Text != "" && (index != 0 || part.Text != record.Text) {
+			if err := writeChatExportBody(&text, part.Text, maxTextBytes); err != nil {
+				return err
+			}
+		}
+		if part.Caption != "" && part.Caption != part.Text && (index != 0 || part.Caption != record.Text) {
+			if err := writeChatExportBody(&text, part.Caption, maxTextBytes); err != nil {
+				return err
+			}
+		}
+		if part.isAttachment() {
+			fmt.Fprintf(&text, "[Attachment: %q; %q; %q", part.Type, part.Filename, part.MimeType)
+			if part.SizeBytes > 0 {
+				fmt.Fprintf(&text, "; %d bytes", part.SizeBytes)
+			}
+			if part.Status != "" {
+				fmt.Fprintf(&text, "; status: %q", part.Status)
+			}
+			if !part.AttachmentPresent {
+				text.WriteString("; no stored media reference")
+			}
+			text.WriteString("; binary not included]\n")
 		}
 	}
 	text.WriteByte('\n')
-	a.Bytes += int64(len(encoded) + 1 + text.Len())
-	if a.Bytes > chatExportMaxBytes {
+	if int64(text.Len()) > maxTextBytes {
 		return errChatExportTooLarge
 	}
-	if row.GroupKey != a.CurrentGroup {
+	if newConversation {
 		a.CurrentGroup = row.GroupKey
 		a.Manifest.Conversations++
 		// Names never become paths. A server-owned ordinal and immutable contact
@@ -1030,10 +1157,6 @@ func (a *chatExportArchive) add(row chatExportRow, parts []models.MessagePart, m
 			return err
 		}
 		a.Manifest.Files = append(a.Manifest.Files, path)
-		_, err = fmt.Fprintf(a.Transcript, "%s\nAccount: %s (%s)\nConversation: %s\nContact: %s\n\n", chatExportDisplayName(row.ContactName, mask), row.AccountName, row.Channel, row.GroupKey, row.ContactID)
-		if err != nil {
-			return err
-		}
 	}
 	if _, err = a.JSONL.Write(append(encoded, '\n')); err != nil {
 		return err
@@ -1041,6 +1164,7 @@ func (a *chatExportArchive) add(row chatExportRow, parts []models.MessagePart, m
 	if _, err = io.WriteString(a.Transcript, text.String()); err != nil {
 		return err
 	}
+	a.Bytes += int64(len(encoded) + 1 + text.Len())
 	a.IDs = append(a.IDs, row.ID)
 	return nil
 }
@@ -1094,7 +1218,7 @@ func (a *App) buildChatExport(ctx context.Context, orgID, userID uuid.UUID, req 
 		if err := ctx.Err(); err != nil {
 			return err
 		}
-		q := a.chatExportQuery(orgID, userID, req, access).Select(chatExportRowSelect)
+		q := a.chatExportQuery(orgID, userID, req, access).Select(chatExportRowSelect, errOutgoingProviderReceiptMissing.Error())
 		if cursor != nil {
 			q = q.Where("("+chatExportGroupSQL+", COALESCE(m.ingested_at,m.created_at), m.id) > (?, ?, ?)", cursor.GroupKey, cursor.EffectiveIngestedAt, cursor.ID)
 		}

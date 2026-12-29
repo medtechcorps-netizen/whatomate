@@ -2,6 +2,7 @@ package handlers_test
 
 import (
 	"context"
+	"encoding/json"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -22,6 +23,7 @@ import (
 	"golang.org/x/crypto/bcrypt"
 	"gorm.io/driver/postgres"
 	"gorm.io/gorm"
+	"gorm.io/gorm/clause"
 )
 
 // Open a separate GORM handle over the fixture pool: callbacks are private to
@@ -343,4 +345,104 @@ func TestAuthorityResellerFailureInSSOExchangeIsUnavailable(t *testing.T) {
 	assert.Zero(t, laneALiveRefreshKeysFor(t, app.Redis, attempt.user.ID))
 	// Existing SSO grant/binding spending precedes the lookup and is preserved.
 	laneAAssertBindingSpent(t, req, attempt, "/api/auth/refresh")
+}
+
+func TestChatExportActorPreservesLookupFailuresForAllRoutes(t *testing.T) {
+	app, user, reseller := authorityResellerFixture(t)
+	healthy := app.DB
+	routes := []struct {
+		name      string
+		run       func(*fastglue.Request) error
+		recovered int
+	}{
+		{"capabilities", app.GetChatExportCapabilities, fasthttp.StatusOK},
+		{"preview", app.PreviewChatExport, fasthttp.StatusBadRequest},
+		{"cancel", app.CancelChatExport, fasthttp.StatusBadRequest},
+		{"download", app.DownloadChatExport, fasthttp.StatusBadRequest},
+	}
+	request := func(run func(*fastglue.Request) error) *fastglue.Request {
+		// Empty selection and job ID stop authenticated requests before export work.
+		r := testutil.NewJSONRequest(t, map[string]any{})
+		testutil.SetAuthContext(r, user.OrganizationID, user.ID)
+		testutil.SetHeader(r, "X-Organization-ID", user.OrganizationID.String())
+		require.NoError(t, run(r))
+		return r
+	}
+	for _, tc := range []struct {
+		name   string
+		match  func(*gorm.DB) bool
+		fault  error
+		status int
+		code   string
+	}{
+		{"live_workspace", func(tx *gorm.DB) bool {
+			_, org := tx.Statement.Dest.(*models.Organization)
+			return org && len(tx.Statement.Selects) == 1 && tx.Statement.Selects[0] == "id"
+		}, &pgconn.PgError{Code: "08006", Message: "authority-query-secret"}, 503, "chat_export_failed"},
+		{"actor", func(tx *gorm.DB) bool { return tx.Statement.Table == "users" }, &pgconn.PgError{Code: "57014", Message: "authority-query-secret"}, 503, "chat_export_failed"},
+		{"membership_deadline", func(tx *gorm.DB) bool { return tx.Statement.Table == "reseller_members" }, context.DeadlineExceeded, 408, "chat_export_timeout"},
+		{"membership_cancelled", func(tx *gorm.DB) bool { return tx.Statement.Table == "reseller_members" }, context.Canceled, 408, "chat_export_cancelled"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			faulty, hits := authorityFaultDB(t, healthy, tc.match, tc.fault)
+			app.DB = faulty
+			for _, route := range routes {
+				resp := request(route.run)
+				require.Equal(t, tc.status, testutil.GetResponseStatusCode(resp), route.name)
+				require.Equal(t, tc.code, laneERefusal(t, resp).ErrorType, route.name)
+				require.Empty(t, resp.RequestCtx.Response.Header.Peek("Content-Disposition"))
+				require.Empty(t, resp.RequestCtx.Response.Header.Peek("Set-Cookie"))
+				require.NotContains(t, string(testutil.GetResponseBody(resp)), "authority-query-secret")
+			}
+			require.EqualValues(t, len(routes), hits.Load())
+		})
+	}
+	app.DB = healthy
+	for _, route := range routes {
+		resp := request(route.run)
+		require.Equal(t, route.recovered, testutil.GetResponseStatusCode(resp), route.name)
+	}
+	require.NoError(t, healthy.Model(reseller).Update("status", models.ResellerStatusSuspended).Error)
+	for _, route := range routes {
+		resp := request(route.run)
+		require.Equal(t, fasthttp.StatusForbidden, testutil.GetResponseStatusCode(resp), route.name)
+		require.Equal(t, "chat_export_denied", laneERefusal(t, resp).ErrorType)
+	}
+}
+
+func TestChatExportFreshPermissionOutageDoesNotReportDisabled(t *testing.T) {
+	app, user, _ := authorityResellerFixture(t)
+	healthy := app.DB
+	export := models.Permission{Resource: models.ResourceChat, Action: models.ActionExport}
+	require.NoError(t, healthy.Clauses(clause.OnConflict{DoNothing: true}).Create(&export).Error)
+	request := func() *fastglue.Request {
+		r := testutil.NewGETRequest(t)
+		testutil.SetAuthContext(r, user.OrganizationID, user.ID)
+		testutil.SetHeader(r, "X-Organization-ID", user.OrganizationID.String())
+		require.NoError(t, app.GetChatExportCapabilities(r))
+		return r
+	}
+	var reads atomic.Int32
+	faulty, hits := authorityFaultDB(t, healthy, func(tx *gorm.DB) bool {
+		// Actor admission succeeds. Only the fresh permission snapshot fails.
+		return tx.Statement.Table == "reseller_members" && reads.Add(1) == 2
+	}, &pgconn.PgError{Code: "08006", Message: "authority-query-secret"})
+	app.DB = faulty
+	outage := request()
+	require.Equal(t, fasthttp.StatusServiceUnavailable, testutil.GetResponseStatusCode(outage))
+	require.Equal(t, "chat_export_failed", laneERefusal(t, outage).ErrorType)
+	require.NotContains(t, string(testutil.GetResponseBody(outage)), "authority-query-secret")
+	require.NotContains(t, string(testutil.GetResponseBody(outage)), "native_inbox")
+	require.EqualValues(t, 1, hits.Load())
+	app.DB = healthy
+	recovered := request()
+	require.Equal(t, fasthttp.StatusOK, testutil.GetResponseStatusCode(recovered))
+	var response struct {
+		Data struct {
+			Available *bool `json:"available"`
+		} `json:"data"`
+	}
+	require.NoError(t, json.Unmarshal(testutil.GetResponseBody(recovered), &response))
+	require.NotNil(t, response.Data.Available)
+	require.False(t, *response.Data.Available)
 }

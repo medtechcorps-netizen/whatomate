@@ -585,7 +585,7 @@ type SeedDiagnosticReseller struct {
 }
 
 const SeedDiagnosticApplication = "rereply-seed-diagnostic"
-const seedDiagnosticPermissionLimit = 141
+const seedDiagnosticPermissionLimit = 142
 
 // ObserveSeedDiagnostic requires a native database owner and complete visibility
 // even when that managed owner has BYPASSRLS, CREATEROLE or REPLICATION. This is a
@@ -707,7 +707,7 @@ func diagnoseSeedPermissions(ctx context.Context, tx pgx.Tx) (SeedDiagnosticPerm
  SELECT 1 FROM public.permissions p WHERE p.deleted_at IS NULL AND p.resource=e.resource AND p.action=e.action))
  SELECT e.resource,e.action,EXISTS(SELECT 1 FROM public.permissions p
  WHERE p.resource=e.resource AND p.action=e.action AND p.deleted_at IS NOT NULL)
- FROM missing e ORDER BY e.resource COLLATE "C",e.action COLLATE "C" LIMIT 142`, string(raw))
+ FROM missing e ORDER BY e.resource COLLATE "C",e.action COLLATE "C" LIMIT 143`, string(raw))
 	if err != nil {
 		return result, errPlanSeedUnavailable
 	}

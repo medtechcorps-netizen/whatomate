@@ -222,6 +222,11 @@
       "description": "Send messages"
     },
     {
+      "resource": "chat",
+      "action": "export",
+      "description": "Export chat conversations"
+    },
+    {
       "resource": "chat.assign",
       "action": "write",
       "description": "Assign conversations to agents"
