@@ -412,6 +412,9 @@ func TestChatExportActorPreservesLookupFailuresForAllRoutes(t *testing.T) {
 
 func TestChatExportFreshPermissionOutageDoesNotReportDisabled(t *testing.T) {
 	app, user, _ := authorityResellerFixture(t)
+	audience, err := handlers.ParseChatExportAudience("permissions")
+	require.NoError(t, err)
+	app.ChatExportAudience = audience
 	healthy := app.DB
 	export := models.Permission{Resource: models.ResourceChat, Action: models.ActionExport}
 	require.NoError(t, healthy.Clauses(clause.OnConflict{DoNothing: true}).Create(&export).Error)

@@ -58,7 +58,7 @@ func newChatExportFixture(t *testing.T, accountOptions ...testutil.WhatsAppAccou
 	account := testutil.CreateTestWhatsAppAccountWith(t, db, org.ID, accountOptions...)
 	contact := testutil.CreateTestContactWith(t, db, org.ID, testutil.WithContactAccount(account.Name))
 	require.NoError(t, db.Model(contact).Update("assigned_user_id", user.ID).Error)
-	return chatExportFixture{app: &App{DB: db, Config: &config.Config{}, Log: testutil.NopLogger()}, org: org, user: user, role: role, account: account, contact: contact, exportPermission: permission}
+	return chatExportFixture{app: &App{ChatExportAudience: ChatExportAudience{byPermission: true}, DB: db, Config: &config.Config{}, Log: testutil.NopLogger()}, org: org, user: user, role: role, account: account, contact: contact, exportPermission: permission}
 }
 
 func (f chatExportFixture) message(t *testing.T, contact *models.Contact, account string, at time.Time) models.Message {
@@ -459,6 +459,176 @@ func TestChatExportPostgresBridgeDedupAndMismatchExclusion(t *testing.T) {
 	require.Equal(t, []uuid.UUID{legacy.ID}, legacyOnly.IDs)
 }
 
+func (f chatExportFixture) replyArchive(t *testing.T, req chatExportRequest) (map[uuid.UUID]chatExportMessage, string, string) {
+	t.Helper()
+	archive, _ := f.snapshot(t, req)
+	z, err := zip.OpenReader(archive.File.Name())
+	require.NoError(t, err)
+	defer z.Close()
+	data, err := fs.ReadFile(&z.Reader, "messages.jsonl")
+	require.NoError(t, err)
+	result := make(map[uuid.UUID]chatExportMessage)
+	for line := range strings.Lines(string(data)) {
+		var row chatExportMessage
+		require.NoError(t, json.Unmarshal([]byte(line), &row))
+		require.NotContains(t, result, row.ID)
+		result[row.ID] = row
+	}
+	require.Len(t, result, len(archive.IDs))
+	var transcript strings.Builder
+	for _, name := range archive.Manifest.Files {
+		if !strings.HasPrefix(name, "transcripts/") {
+			continue
+		}
+		body, err := fs.ReadFile(&z.Reader, name)
+		require.NoError(t, err)
+		transcript.Write(body)
+	}
+	return result, transcript.String(), string(data)
+}
+
+func TestChatExportPostgresRedisLateAndStoredReplyVisibility(t *testing.T) {
+	f := newChatExportFixture(t, func(a *models.WhatsAppAccount) { a.IsSMB = true })
+	f.app = webhookTestApp(t)
+	f.app.ChatExportAudience = ChatExportAudience{byPermission: true}
+	base := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	echo := func(id, body, target string, offset time.Duration) models.Message {
+		t.Helper()
+		event := map[string]any{
+			"id": id, "type": "text", "timestamp": fmt.Sprint(base.Add(offset).Unix()),
+			"from": "15550101001", "to": f.contact.PhoneNumber, "text": map[string]string{"body": body},
+		}
+		if target != "" {
+			event["context"] = map[string]string{"id": target}
+		}
+		payload, err := json.Marshal(map[string]any{
+			"object": "whatsapp_business_account",
+			"entry": []any{map[string]any{"id": f.account.BusinessID, "changes": []any{map[string]any{
+				"field": "smb_message_echoes",
+				"value": map[string]any{
+					"metadata":       map[string]string{"phone_number_id": f.account.PhoneID, "display_phone_number": "15550101001"},
+					"message_echoes": []any{event},
+				},
+			}}}},
+		})
+		require.NoError(t, err)
+		sendSignedWebhook(t, f.app, payload)
+		f.app.WaitForBackgroundTasks()
+		return requireSingleWAMIDMessage(t, f.app, *f.account, id)
+	}
+
+	originalID := "wamid.export." + uuid.NewString()
+	late := echo("wamid.export."+uuid.NewString(), "Reply received first", originalID, 2*time.Minute)
+	require.Nil(t, late.ReplyToMessageID)
+	sealed, ok := late.Metadata[models.MessageCoexistencePendingQuoteMetadataKey].(string)
+	require.True(t, ok && sealed != "")
+	account := hex.EncodeToString([]byte(f.account.Name))
+	selected := chatExportRequest{Scope: "selected", Selected: []string{"whatsapp:" + f.contact.ID.String() + ":" + account}}
+	check := func(req chatExportRequest, parent *models.Message, children ...models.Message) {
+		t.Helper()
+		records, text, data := f.replyArchive(t, req)
+		for _, content := range []string{text, data} {
+			require.NotContains(t, content, models.MessageCoexistencePendingQuoteMetadataKey)
+			require.False(t, strings.Contains(content, sealed))
+		}
+		for _, child := range children {
+			r := records[child.ID]
+			require.True(t, r.IsReply)
+			if parent != nil {
+				require.Equal(t, &parent.ID, r.ReplyToID)
+			} else {
+				require.Nil(t, r.ReplyToID)
+			}
+		}
+		if parent == nil {
+			require.Len(t, records, len(children))
+			require.Equal(t, len(children), strings.Count(text, "\nReply target unavailable\n"))
+			require.NotContains(t, text, "\nReply to: ")
+			for _, secret := range []string{originalID, "Original from the previous session", uuid.NewSHA1(f.account.ID, []byte("coexistence-message:"+originalID)).String()} {
+				require.False(t, strings.Contains(data, secret) || strings.Contains(text, secret))
+			}
+		} else {
+			require.Len(t, records, len(children)+1)
+			require.Contains(t, records, parent.ID)
+			require.Equal(t, len(children), strings.Count(text, "\nReply to: "+parent.ID.String()+"\n"))
+		}
+	}
+	check(selected, nil, late)
+	original := echo(originalID, "Original from the previous session", "", 0)
+	stored := echo("wamid.export."+uuid.NewString(), "Reply received last", originalID, 3*time.Minute)
+	require.Equal(t, &original.ID, stored.ReplyToMessageID)
+	check(selected, &original, late, stored)
+	cutoff := base.Add(time.Minute)
+	check(chatExportRequest{Scope: "filtered", Account: "whatsapp:" + account, From: &cutoff}, nil, late, stored)
+	require.NoError(t, f.app.DB.Create(&models.ChatbotSettings{
+		OrganizationID: f.org.ID, AgentAssignment: models.AgentAssignmentConfig{CurrentConversationOnly: true},
+	}).Error)
+	require.NoError(t, f.app.DB.Create(&models.AgentTransfer{
+		OrganizationID: f.org.ID, ContactID: f.contact.ID, WhatsAppAccount: f.account.Name, PhoneNumber: f.contact.PhoneNumber,
+		Status: models.TransferStatusActive, Source: models.TransferSourceManual, AgentID: &f.user.ID, TransferredAt: cutoff,
+	}).Error)
+	check(selected, nil, late, stored)
+	persisted := requireSingleWAMIDMessage(t, f.app, *f.account, late.WhatsAppMessageID)
+	require.Nil(t, persisted.ReplyToMessageID)
+	require.False(t, persisted.IsReply)
+	require.True(t, persisted.Metadata[models.MessageCoexistencePendingQuoteMetadataKey] == sealed)
+}
+
+func TestChatExportPostgresReplyParentBoundaries(t *testing.T) {
+	f := newChatExportFixture(t)
+	chatExportGrant(t, f.app.DB, f.role, "contacts", "read")
+	db := f.app.DB
+	at := time.Now().UTC().Truncate(time.Second).Add(-time.Hour)
+	account := testutil.CreateTestWhatsAppAccount(t, db, f.org.ID)
+	contact := testutil.CreateTestContactWith(t, db, f.org.ID, testutil.WithContactAccount(f.account.Name))
+	wrongContact := f.message(t, contact, f.account.Name, at)
+	wrongAccount := f.message(t, f.contact, account.Name, at)
+	revoked := f.message(t, f.contact, f.account.Name, at)
+	require.NoError(t, db.Model(&revoked).Update("metadata", models.JSONB{coexistenceMediaRevokedMetadataKey: true}).Error)
+	removed := f.message(t, f.contact, f.account.Name, at)
+	require.NoError(t, db.Delete(&removed).Error)
+	bridge := f.conversation(t, f.contact, "meta_legacy")
+	badThread := f.message(t, f.contact, f.account.Name, at)
+	require.NoError(t, db.Model(&badThread).Update("inbox_conversation_id", bridge.ID).Error)
+	parent := f.message(t, f.contact, f.account.Name, at)
+	// The allowed parent and its child must fall on different keyset pages.
+	padding := make([]models.Message, chatExportBatchSize)
+	for i := range padding {
+		when := at.Add(time.Second)
+		padding[i] = models.Message{
+			BaseModel: models.BaseModel{ID: uuid.New(), CreatedAt: when}, IngestedAt: &when,
+			OrganizationID: f.org.ID, ContactID: f.contact.ID, WhatsAppAccount: f.account.Name, WhatsAppMessageID: uuid.NewString(),
+			Direction: models.DirectionIncoming, MessageType: models.MessageTypeText, Content: "Synthetic between pages", Status: models.MessageStatusDelivered,
+		}
+	}
+	require.NoError(t, db.Create(&padding).Error)
+	child := func(parentID uuid.UUID) uuid.UUID {
+		t.Helper()
+		message := f.message(t, f.contact, f.account.Name, at.Add(time.Minute))
+		if parentID == uuid.Nil {
+			parentID = message.ID
+		}
+		require.NoError(t, db.Model(&message).Update("reply_to_message_id", parentID).Error)
+		return message.ID
+	}
+	allowed := child(parent.ID)
+	hidden := []uuid.UUID{child(wrongContact.ID), child(wrongAccount.ID), child(revoked.ID), child(removed.ID), child(badThread.ID), child(uuid.Nil)}
+	records, text, data := f.replyArchive(t, chatExportRequest{Scope: "all"})
+	require.Contains(t, records, wrongAccount.ID)
+	require.Contains(t, records, wrongContact.ID)
+	require.Equal(t, &parent.ID, records[allowed].ReplyToID)
+	require.True(t, records[allowed].IsReply)
+	require.Equal(t, 1, strings.Count(text, "\nReply to: "))
+	require.Contains(t, text, "\nReply to: "+parent.ID.String()+"\n")
+	for _, id := range hidden {
+		require.True(t, records[id].IsReply)
+		require.Nil(t, records[id].ReplyToID)
+	}
+	require.Equal(t, len(hidden), strings.Count(text, "\nReply target unavailable\n"))
+	require.NotContains(t, data, removed.ID.String())
+	require.NotContains(t, text, removed.ID.String())
+}
+
 func TestChatExportPostgresAdmissionReadOnlyAndMissingVocabulary(t *testing.T) {
 	f := newChatExportFixture(t)
 	f.app.Config.Database.RLSEnabled = true
@@ -479,8 +649,51 @@ func TestChatExportPostgresAdmissionReadOnlyAndMissingVocabulary(t *testing.T) {
 	defer tx.Rollback()
 	require.NoError(t, tx.Model(f.user).Update("is_super_admin", true).Error)
 	require.NoError(t, tx.Delete(&f.exportPermission).Error)
-	_, err := (&App{DB: tx, Log: testutil.NopLogger()}).chatExportAccess(f.org.ID, f.user.ID)
+	_, err := (&App{ChatExportAudience: ChatExportAudience{byPermission: true}, DB: tx, Log: testutil.NopLogger()}).chatExportAccess(f.org.ID, f.user.ID)
 	require.ErrorIs(t, err, errChatExportUnavailable)
+}
+
+func TestChatExportPostgresPilotAudience(t *testing.T) {
+	f := newChatExportFixture(t)
+	sameRole := testutil.CreateTestUser(t, f.app.DB, f.org.ID, testutil.WithRoleID(&f.role.ID))
+	admin := testutil.CreateTestUser(t, f.app.DB, f.org.ID, testutil.WithSuperAdmin())
+	policy, err := ParseChatExportAudience("staff-v1," + f.org.ID.String() + "," + f.user.ID.String())
+	require.NoError(t, err)
+	check := func(scope ChatExportAudience, user uuid.UUID) error {
+		t.Helper()
+		app := &App{ChatExportAudience: scope, DB: f.app.DB, Log: testutil.NopLogger(), Config: f.app.Config}
+		return app.chatExportReadTransaction(t.Context(), f.org.ID, false, func(scoped *App) error {
+			_, e := scoped.chatExportAccess(f.org.ID, user)
+			return e
+		})
+	}
+	require.NoError(t, check(f.app.ChatExportAudience, sameRole.ID))
+	require.NoError(t, check(f.app.ChatExportAudience, admin.ID))
+	require.ErrorIs(t, check(ChatExportAudience{}, admin.ID), errChatExportUnavailable)
+	require.NoError(t, check(policy, f.user.ID))
+	require.ErrorIs(t, check(policy, sameRole.ID), errChatExportUnavailable)
+	require.ErrorIs(t, check(policy, admin.ID), errChatExportUnavailable)
+	promoted, err := ParseChatExportAudience("staff-v1," + f.org.ID.String() + "," + admin.ID.String())
+	require.NoError(t, err)
+	require.ErrorIs(t, check(promoted, admin.ID), errChatExportDenied)
+	require.NoError(t, f.app.DB.Model(f.role).Association("Permissions").Delete(&f.exportPermission))
+	require.ErrorIs(t, check(policy, f.user.ID), errChatExportDenied)
+	require.NoError(t, check(f.app.ChatExportAudience, admin.ID))
+}
+
+func TestChatExportPostgresFallbackRejectsPreparedArchive(t *testing.T) {
+	f := newChatExportFixture(t)
+	f.message(t, f.contact, f.account.Name, time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond))
+	req := chatExportRequest{Scope: "all"}
+	archive, access := f.snapshot(t, req)
+	require.Len(t, archive.IDs, 1)
+
+	// Model revalidation on the closed reader after a successful preparation.
+	// The permission and membership are both still active.
+	reader := &App{DB: f.app.DB, Config: f.app.Config, Log: testutil.NopLogger()}
+	err := reader.revalidateChatExport(t.Context(), f.org.ID, f.user.ID, req, access, archive.IDs)
+	require.ErrorIs(t, err, errChatExportUnavailable)
+	require.NoError(t, f.app.revalidateChatExport(t.Context(), f.org.ID, f.user.ID, req, access, archive.IDs))
 }
 
 func TestChatExportPostgresExactWorkspaceNeverFallsBack(t *testing.T) {

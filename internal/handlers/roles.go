@@ -99,8 +99,10 @@ func (a *App) ListRoles(r *fastglue.Request) error {
 	// Convert to response format with user counts
 	response := make([]RoleResponse, len(roles))
 	for i, role := range roles {
-		var userCount int64
-		a.DB.Model(&models.User{}).Where("role_id = ?", role.ID).Count(&userCount)
+		userCount, err := roleAssignmentCount(a.DB, orgID, role.ID)
+		if err != nil {
+			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to count role assignments", nil, "")
+		}
 		response[i] = roleToResponse(role, userCount)
 	}
 
@@ -130,8 +132,10 @@ func (a *App) GetRole(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to get role", nil, "")
 	}
 
-	var userCount int64
-	a.DB.Model(&models.User{}).Where("role_id = ?", role.ID).Count(&userCount)
+	userCount, err := roleAssignmentCount(a.DB, orgID, role.ID)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to count role assignments", nil, "")
+	}
 
 	return r.SendEnvelope(roleToResponse(role, userCount))
 }
@@ -249,8 +253,9 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 		}
 
 		// Super admins can update permissions for system roles
+		var permissions []models.Permission
 		if isSuperAdmin && req.Permissions != nil {
-			permissions, err := a.roleWritePermissions(r, req.Permissions, "Failed to update role")
+			permissions, err = a.roleWritePermissions(r, req.Permissions, "Failed to update role")
 			if err != nil {
 				return nil
 			}
@@ -261,6 +266,12 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 			if len(permissions) == 0 {
 				return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Keep at least one permission on a system role.", nil, "")
 			}
+		}
+		userCount, err := roleAssignmentCount(a.DB, orgID, role.ID)
+		if err != nil {
+			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to count role assignments", nil, "")
+		}
+		if isSuperAdmin && req.Permissions != nil {
 			if err := a.DB.Model(&role).Association("Permissions").Replace(permissions); err != nil {
 				a.Log.Error("Failed to update role permissions", "error", err)
 				return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update role", nil, "")
@@ -279,8 +290,6 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 		a.logAudit(orgID, userID,
 			"role", role.ID, models.AuditActionUpdated, oldSnap, roleAuditSnapshot(&role))
 
-		var userCount int64
-		a.DB.Model(&models.User{}).Where("role_id = ?", role.ID).Count(&userCount)
 		return r.SendEnvelope(roleToResponse(role, userCount))
 	}
 
@@ -298,8 +307,9 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 	}
 
 	// Replace the complete selection, including an intentional empty selection.
+	var permissions []models.Permission
 	if req.Permissions != nil {
-		permissions, err := a.roleWritePermissions(r, req.Permissions, "Failed to update role")
+		permissions, err = a.roleWritePermissions(r, req.Permissions, "Failed to update role")
 		if err != nil {
 			return nil
 		}
@@ -307,6 +317,12 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 		if !completeRoleSelection(req.Permissions, permissions) {
 			return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Check the selected permissions and remove unavailable or duplicate entries.", nil, "")
 		}
+	}
+	userCount, err := roleAssignmentCount(a.DB, orgID, role.ID)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to count role assignments", nil, "")
+	}
+	if req.Permissions != nil {
 		if err := a.DB.Model(&role).Association("Permissions").Replace(permissions); err != nil {
 			a.Log.Error("Failed to update role permissions", "error", err)
 			return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to update role", nil, "")
@@ -342,8 +358,6 @@ func (a *App) UpdateRole(r *fastglue.Request) error {
 	a.logAudit(orgID, userID,
 		"role", role.ID, models.AuditActionUpdated, oldSnap, roleAuditSnapshot(&role))
 
-	var userCount int64
-	a.DB.Model(&models.User{}).Where("role_id = ?", role.ID).Count(&userCount)
 	return r.SendEnvelope(roleToResponse(role, userCount))
 }
 
@@ -370,8 +384,10 @@ func (a *App) DeleteRole(r *fastglue.Request) error {
 	}
 
 	// Check if any users have this role
-	var userCount int64
-	a.DB.Model(&models.User{}).Where("role_id = ?", id).Count(&userCount)
+	userCount, err := roleAssignmentCount(a.DB, orgID, role.ID)
+	if err != nil {
+		return r.SendErrorEnvelope(fasthttp.StatusInternalServerError, "Failed to count role assignments", nil, "")
+	}
 	if userCount > 0 {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Cannot delete role with assigned users", nil, "")
 	}
@@ -418,6 +434,18 @@ func (a *App) ListPermissions(r *fastglue.Request) error {
 	return r.SendEnvelope(map[string]any{
 		"permissions": response,
 	})
+}
+
+// Count assignments from both a user's base role and the selected workspace.
+// The same person may have both. Inactive people retain their assignment.
+// The result is an assignment count. Access requires a separate check.
+func roleAssignmentCount(db *gorm.DB, orgID, roleID uuid.UUID) (int64, error) {
+	var count int64
+	members := db.Model(&models.UserOrganization{}).
+		Select("user_id").Where("organization_id = ? AND role_id = ?", orgID, roleID)
+	err := db.Model(&models.User{}).
+		Where("(organization_id = ? AND role_id = ?) OR id IN (?)", orgID, roleID, members).Count(&count).Error
+	return count, err
 }
 
 // Helper function to convert CustomRole to RoleResponse

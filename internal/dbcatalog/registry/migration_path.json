@@ -10,6 +10,7 @@
   ],
   "closure_files": [
     "cmd/whatomate/catalog_snapshot.go",
+    "cmd/whatomate/chat_export_readiness.go",
     "cmd/whatomate/main.go",
     "cmd/whatomate/migration_plan.go",
     "cmd/whatomate/staging_restore_sessions.go",
@@ -256,5 +257,5 @@
     "pkg/whatsapp/types.go",
     "pkg/whatsapp/webhook.go"
   ],
-  "closure_sha256": "990133ff8e3afc1e0f5cadde820d59db88f730e01ff0f3dfd14434f4e73b8142"
+  "closure_sha256": "4afd53622bf95892dcc34657b802a08b319842750474dfc67b269a2501208205"
 }

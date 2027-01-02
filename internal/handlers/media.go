@@ -862,6 +862,8 @@ type chatExportRow struct {
 	ReactionEmojis      models.StringArray `gorm:"type:jsonb"`
 	IsReply             bool
 	ReplyToMessageID    *uuid.UUID
+	QuoteEligible       bool
+	PendingQuote        string `json:"-"`
 	Status              string
 	Forwarded           bool
 	ForwardPhase        string
@@ -904,12 +906,24 @@ const chatExportReactionEmojisSQL = `CASE WHEN jsonb_typeof(m.metadata->'reactio
  WHERE jsonb_typeof(reaction.item->'emoji') = 'string' AND reaction.item->>'emoji' <> ''
 ) END`
 
+// chatExportQuery already checks the tenant, contact and account bridge. A
+// linked WhatsApp quote additionally needs the exact legacy thread, as in
+// proveNativeReplyBridges. Revoked messages cannot participate on either side.
+const chatExportQuoteEligibleSQL = `(NOT COALESCE(m.metadata->'` + coexistenceMediaRevokedMetadataKey + `' = 'true'::jsonb, false)
+ AND (m.inbox_conversation_id IS NULL OR ca.provider <> 'meta_legacy'
+ OR ic.external_conversation_id = 'legacy-contact:' || m.contact_id::text))`
+
 const chatExportRowSelect = `m.id, m.contact_id, ` + chatExportGroupSQL + ` AS group_key, ` + chatExportAccountSQL + ` AS account_key,
  CASE WHEN ` + chatExportLegacySQL + ` THEN m.whats_app_account ELSE ca.name END AS account_name,
  c.profile_name AS contact_name, CASE WHEN ` + chatExportLegacySQL + ` THEN 'whatsapp' ELSE ic.channel END AS channel,
  m.whats_app_message_id AS whats_app_message_id, m.conversation_id, m.inbox_conversation_id,
  m.direction, m.message_type, m.created_at, m.ingested_at, COALESCE(m.ingested_at,m.created_at) AS effective_ingested_at,
  ` + chatExportContentSQL + ` AS content, ` + chatExportActionLabelsSQL + ` AS action_labels, m.template_name, COALESCE(m.is_reply,false) AS is_reply, m.reply_to_message_id, m.status,
+ ` + chatExportQuoteEligibleSQL + ` AS quote_eligible,
+ CASE WHEN m.reply_to_message_id IS NULL AND NOT COALESCE(m.is_reply,false) AND ` + chatExportLegacySQL + `
+ AND jsonb_typeof(m.metadata->'` + models.MessageCoexistencePendingQuoteMetadataKey + `') = 'string'
+ AND octet_length(m.metadata->>'` + models.MessageCoexistencePendingQuoteMetadataKey + `') <= 65536
+ THEN m.metadata->>'` + models.MessageCoexistencePendingQuoteMetadataKey + `' END AS pending_quote,
  ` + chatExportReactionEmojisSQL + ` AS reaction_emojis,
  jsonb_exists(m.metadata,'forwarded_from') AS forwarded,
  m.metadata->>'forward_dispatch' AS forward_phase,
@@ -1212,6 +1226,82 @@ func (a *chatExportArchive) finish() error {
 	return nil
 }
 
+// Resolve only row-bound late references, in the same bounded groups as Chat.
+// The optional reader never writes a link. Its projection is still subject to
+// the exact export scope below, just like an already persisted parent ID.
+func (a *App) projectChatExportReplies(ctx context.Context, orgID, userID uuid.UUID, req chatExportRequest, access chatExportAccess, rows []chatExportRow) error {
+	pending := make(map[uuid.UUID][]int)
+	for i := range rows {
+		row := &rows[i]
+		if !row.QuoteEligible {
+			row.IsReply, row.ReplyToMessageID = false, nil
+		} else if row.PendingQuote != "" {
+			pending[row.ContactID] = append(pending[row.ContactID], i)
+		}
+	}
+	for contact, positions := range pending {
+		for len(positions) > 0 {
+			if err := ctx.Err(); err != nil {
+				return err
+			}
+			batch := positions[:min(len(positions), transcriptQuoteMaxIDs)]
+			positions = positions[len(batch):]
+			children := make([]models.Message, len(batch))
+			for i, pos := range batch {
+				row := &rows[pos]
+				children[i] = models.Message{
+					BaseModel:      models.BaseModel{ID: row.ID, CreatedAt: row.CreatedAt},
+					OrganizationID: orgID, ContactID: contact, WhatsAppAccount: row.AccountName,
+					WhatsAppMessageID: row.WhatsAppMessageID, InboxConversationID: row.InboxConversationID,
+					Metadata: models.JSONB{models.MessageCoexistencePendingQuoteMetadataKey: row.PendingQuote},
+				}
+				row.PendingQuote = ""
+			}
+			for _, i := range a.resolveTranscriptQuotes(children, orgID, contact, req.From) {
+				row := &rows[batch[i]]
+				row.IsReply, row.ReplyToMessageID = true, children[i].ReplyToMessageID
+			}
+		}
+	}
+
+	// A parent can be on a different keyset page. Check every candidate in
+	// one query on this snapshot without fetching its content or metadata.
+	var ids []uuid.UUID
+	for i := range rows {
+		if id := rows[i].ReplyToMessageID; id != nil {
+			ids = append(ids, *id)
+		}
+	}
+	if len(ids) == 0 {
+		return nil
+	}
+	var parents []chatExportRow
+	err := a.chatExportQuery(orgID, userID, req, access).
+		Select("m.id, m.contact_id, m.inbox_conversation_id, "+chatExportGroupSQL+" AS group_key, "+chatExportAccountSQL+" AS account_key").
+		Where("m.id IN ?", ids).Where(chatExportQuoteEligibleSQL).Scan(&parents).Error
+	if err != nil {
+		return err
+	}
+	byID := make(map[uuid.UUID]*chatExportRow, len(parents))
+	for i := range parents {
+		byID[parents[i].ID] = &parents[i]
+	}
+	for i := range rows {
+		row := &rows[i]
+		if row.ReplyToMessageID == nil {
+			continue
+		}
+		row.IsReply = true // Older records can have an ID without the flag.
+		parent := byID[*row.ReplyToMessageID]
+		if parent == nil || parent.ID == uuid.Nil || parent.ID == row.ID || parent.ContactID != row.ContactID ||
+			parent.AccountKey != row.AccountKey || parent.GroupKey != row.GroupKey ||
+			(parent.InboxConversationID != nil && row.InboxConversationID != nil && *parent.InboxConversationID != *row.InboxConversationID) {
+			row.ReplyToMessageID = nil
+		}
+	}
+	return nil
+}
+
 func (a *App) buildChatExport(ctx context.Context, orgID, userID uuid.UUID, req chatExportRequest, access chatExportAccess, archive *chatExportArchive) error {
 	var cursor *chatExportRow
 	for {
@@ -1228,6 +1318,9 @@ func (a *App) buildChatExport(ctx context.Context, orgID, userID uuid.UUID, req 
 		}
 		if len(rows) == 0 {
 			return nil
+		}
+		if err := a.projectChatExportReplies(ctx, orgID, userID, req, access, rows); err != nil {
+			return err
 		}
 		ids := make([]uuid.UUID, 0, len(rows))
 		for _, row := range rows {
