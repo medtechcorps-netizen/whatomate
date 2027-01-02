@@ -209,3 +209,72 @@ func TestCopilotContextAccessRequiresEveryDependentReadPermission(t *testing.T) 
 	)
 	assert.True(t, app.hasCopilotContextAccess(groundedUser.ID, organization.ID))
 }
+
+// The server used for rollback must understand private task rows before
+// any newer server can write them. No learning route or provider is needed.
+func TestCopilotLearningRollbackBoundary(t *testing.T) {
+	db := testutil.SetupTestDB(t)
+	org := testutil.CreateTestOrganization(t, db).ID
+	role := testutil.CreateTestRoleWithKeys(t, db, org, "read-"+uuid.NewString(), []string{
+		"copilot:read", "copilot:execute", "chat:read", "chatbot.ai:read", "contacts:read",
+	})
+	user := testutil.CreateTestUser(t, db, org, testutil.WithRoleID(&role.ID)).ID
+	enableBookingCommerceTestEntitlement(t, db, org, user, "copilot.enabled")
+	app := &App{DB: db, Log: testutil.NopLogger()}
+	contact := testutil.CreateTestContact(t, db, org).ID
+	until := time.Now().UTC().Add(time.Hour)
+	public := createCopilotRetentionRun(t, db, org, user, contact, until)
+	private := createCopilotRetentionRun(t, db, org, user, contact, until)
+	key := learningPrefix + uuid.NewString()
+	require.NoError(t, db.Model(private).Updates(map[string]any{
+		"task_type": learningTask, "idempotency_key": key,
+		"result_data": models.JSONB{"topic": "synthetic-private-guidance"},
+	}).Error)
+	_, ok := parseCopilotTask(string(learningTask))
+	require.False(t, ok)
+
+	for _, filtered := range []bool{false, true} {
+		r := testutil.NewJSONRequest(t, map[string]any{})
+		testutil.SetAuthContext(r, org, user)
+		if filtered {
+			testutil.SetQueryParam(r, "contact_id", contact.String())
+		}
+		require.NoError(t, app.ListCopilotRuns(r))
+		require.Equal(t, 200, testutil.GetResponseStatusCode(r))
+		var page struct {
+			Total int
+			Runs  []copilotRunResponse
+		}
+		testutil.ParseEnvelopeResponse(t, r, &page)
+		require.Equal(t, 1, page.Total)
+		require.Len(t, page.Runs, 1)
+		require.Equal(t, public.ID, page.Runs[0].ID)
+		require.NotContains(t, string(testutil.GetResponseBody(r)), "synthetic-private-guidance")
+	}
+
+	feedback := testutil.NewJSONRequest(t, map[string]any{"rating": "helpful"})
+	testutil.SetAuthContext(feedback, org, user)
+	testutil.SetPathParam(feedback, "id", private.ID.String())
+	require.NoError(t, app.CreateCopilotFeedback(feedback))
+	require.Equal(t, 404, testutil.GetResponseStatusCode(feedback))
+	assertUnscopedCount(t, db, &models.CopilotFeedback{}, "run_id = ?", private.ID, 0)
+
+	// Both key inputs must be rejected before loading any model credentials.
+	for _, header := range []bool{false, true} {
+		body := map[string]any{}
+		if !header {
+			body["idempotency_key"] = " " + key
+		}
+		r := testutil.NewJSONRequest(t, body)
+		if header {
+			r.RequestCtx.Request.Header.Set("Idempotency-Key", key)
+		}
+		testutil.SetAuthContext(r, org, user)
+		testutil.SetPathParam(r, "id", contact.String())
+		testutil.SetPathParam(r, "task", "reply")
+		require.NoError(t, app.RunContactCopilot(r))
+		require.Equal(t, 400, testutil.GetResponseStatusCode(r))
+		require.Contains(t, string(testutil.GetResponseBody(r)), "Reserved Copilot request key")
+	}
+	assertUnscopedCount(t, db, &models.CopilotRun{}, "organization_id = ?", org, 2)
+}

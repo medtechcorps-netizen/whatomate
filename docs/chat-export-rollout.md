@@ -14,19 +14,76 @@ The compiled permission catalog includes `chat:export`. A workspace role
 receives this permission only through an explicit grant. System-role creation
 and repair preserve this rule. An existing explicit grant survives repair.
 
-On an existing installation, the hosted export endpoints require the active
-`chat:export` database row. Installing that row enables otherwise eligible
-superadministrators through the existing permission check. Use the reviewed
-single-key data rollout for an existing database. It must preserve role grants
-and existing permission identities and stop on a soft-deleted conflict.
-After the rollout, an authorized workspace owner can grant the permission
-to the intended role with the existing role editor. Verify the complete
-export with that role before closing acceptance.
+The fallback server keeps the export audience closed. Installing a key or
+granting a role cannot open that audience. A future rollout must review the
+effect on all active platform administrators before any key installation.
+Keep existing permission identities and role grants intact. Stop on any
+soft-deleted conflict. After a separately approved rollout, an authorized
+workspace owner can grant the permission to the reviewed role. Verify a
+complete export with that role before closing acceptance.
 
 The four HTTP routes enforce their own read-only tenant admission. The
 compiled permission changes the generated seed manifest and the source used
 to derive migration and data-step registries. Qualify those registries and
 rollback compatibility before delivering the new catalog.
+
+## Check a role before granting export
+
+Before changing traffic, check the existing workspace with the independently
+verified signed web image and an owner connection. Run
+`rereply chat-export-readiness` with no further arguments. Keep the HTTP
+listener off and leave the hosted migration job unchanged.
+
+Start with an ordinary member and their existing role. A shared system Agent
+returns `reconcile`. Preserve that role. Confirm the permission state and
+unexpected links independently. Stop on an archived key or existing usage
+that would be disrupted. Older serving or fallback versions can expose
+exports if a global key is added. Keep setup and grants separate.
+
+Use a fresh random version 4 UUID for each run. Keep identifiers and
+the roster in the private request record. Never copy the database URL into
+that record, the report or a ticket.
+
+1. Supply `WHATOMATE_DATABASE__URL` through the job's credential mechanism.
+   Separately confirm the target and supply `HOST`, `PORT`, `DATABASE`, `OWNER`,
+   `ORGANIZATION`, `ROLE`, `STAFF` and `RUN` with the
+   `REREPLY_EXPORT_CHECK__` prefix. Use distinct canonical lowercase UUIDs
+   for the workspace, role, staff member and run. The URL must explicitly
+   identify the same owner, host, port and database and specify `sslmode`.
+   Only a loopback test target may use `sslmode=disable`.
+2. Independently review the global list of active, nondeleted platform
+   administrators. Sort their unique canonical UUID strings in ascending
+   order. Encode a JSON string array beginning with
+   `"rereply.chat-export-admins.v1"` and the run UUID, followed by one
+   element per administrator. An empty roster still has the first two
+   elements. Use compact UTF-8 JSON without a trailing newline. Supply its
+   lowercase hexadecimal SHA-256 as `REREPLY_EXPORT_CHECK__ADMIN_ROSTER_SHA256`.
+3. Compute the expected `request_sha256` over a compact, newline-free UTF-8
+   JSON array of ten strings using Go's `encoding/json.Marshal` encoding.
+   In order, use `"rereply.chat-export-check.v3"`, run UUID, host, port,
+   database, owner, workspace UUID, role UUID, staff UUID and the roster digest.
+4. Require exit zero, empty stderr and a single newline-terminated JSON
+   report of at most 2,048 bytes. Check `version` is 3, `purpose` is
+   `chat_export_readiness` and `request_sha256` matches the private request.
+   Require explicit true values for `session_before_after_match`,
+   `session_disposed`, `diagnostic_only` and `admin_roster_match`. Require
+   `writes` to be false. Discard older or incomplete reports. A changed
+   roster requires fresh review even if the count is unchanged. Confirm
+   the reported administrator count independently. Reject v2 reports.
+
+The command checks the compiled set of 142 keys, including exactly one
+`chat:export`. It compares the seed inventory, role links, membership and
+administrator identities in one read-only repeatable-read snapshot. The
+database may still lack the Export key. Reconcile an archived key, missing
+or conflicting unrelated permissions, unexpected role links, additional
+members, or any `reconcile` result before proceeding.
+
+Require explicit booleans for `contacts_read` and `conversations_read`.
+If either is true, review the wider scope. A role with `conversations:read`
+may reach assigned native Inbox history when `omnichannel.enabled` is active,
+even without `contacts:read`. The command checks role links only. Review
+the entitlement and permitted channels separately. The report identifies
+the next review and grants no access.
 
 ## Reader and operational contract
 
@@ -87,6 +144,11 @@ non-admin end-to-end rollout acceptance remain additional release gates. Fronten
 cover stale/org/session changes, pagination, explicit failure and no-download
 after cancellation. Root owns full integration, catalog/registry classification,
 protected release and live fixture acceptance.
+
+In the disposable loopback PostgreSQL 17 environment, run
+`go test ./cmd/whatomate -run '^TestChatExportRoleImpactPG17$' -count=1`.
+The fixture creates and drops its own database and owner. Verify the test
+ran and covered roster changes with an unchanged administrator count.
 
 Run focused backend checks with `go test ./internal/handlers -run '^TestChatExportPure'`.
 In the scheduled disposable PostgreSQL/Redis environment, run

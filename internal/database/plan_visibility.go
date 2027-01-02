@@ -209,3 +209,44 @@ func ValidateMediaReferenceVisibility(ctx context.Context, tx pgx.Tx) error {
 	}
 	return nil
 }
+
+// ValidateSeedDiagnosticSession rechecks the same native-owner contract as
+// ObserveSeedDiagnostic around additional read-only observations.
+func ValidateSeedDiagnosticSession(ctx context.Context, tx pgx.Tx) error {
+	return seedDiagnosticSession(ctx, tx)
+}
+
+// ValidateExportRoleVisibility and ValidateExportAssignmentVisibility use
+// the existing closed table list. Neither admits caller-selected relations.
+func ValidateExportRoleVisibility(ctx context.Context, tx pgx.Tx) error {
+	if ctx == nil || tx == nil {
+		return errPlanSeedUnavailable
+	}
+	return planSeedTables(ctx, tx, "custom_roles", "role_permissions")
+}
+
+// ValidateExportAssignmentVisibility covers the fixed assignment dependencies.
+func ValidateExportAssignmentVisibility(ctx context.Context, tx pgx.Tx) error {
+	if ctx == nil || tx == nil {
+		return errPlanSeedUnavailable
+	}
+	return planSeedTables(ctx, tx, "users", "resellers", "reseller_members", "organizations")
+}
+
+// ValidateExportOrganization admits exactly one ordinary organization in
+// the same snapshot used for the role lookup. Call after ObserveSeedDiagnostic
+// has proved complete organization visibility. SQL and marker names stay here.
+func ValidateExportOrganization(ctx context.Context, tx pgx.Tx, organization string) error {
+	if ctx == nil || tx == nil || ctx.Err() != nil || organization == "" {
+		return errPlanSeedUnavailable
+	}
+	const eligible = `SELECT pg_catalog.count(*) = 1
+    FROM ONLY public.organizations o
+    WHERE ` + planOrdinaryOrganization + ` AND o.id=$4::text::uuid`
+	var ok bool
+	args := append(planOrganizationArgs(), organization)
+	if err := tx.QueryRow(ctx, eligible, args...).Scan(&ok); err != nil || !ok {
+		return errPlanSeedUnavailable
+	}
+	return nil
+}

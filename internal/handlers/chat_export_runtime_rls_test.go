@@ -60,7 +60,8 @@ func TestChatExportPostgresRuntimeRoleRLSReadOnlyNoLeak(t *testing.T) {
 	ctx, cancel := context.WithTimeout(t.Context(), 30*time.Second)
 	defer cancel()
 	app := &App{
-		DB: runtime.WithContext(ctx), Log: testutil.NopLogger(),
+		ChatExportAudience: ChatExportAudience{byPermission: true},
+		DB:                 runtime.WithContext(ctx), Log: testutil.NopLogger(),
 		Config: &config.Config{Database: config.DatabaseConfig{RLSEnabled: true, RuntimeRole: runtimeRole}},
 	}
 	var nativeRestricted bool

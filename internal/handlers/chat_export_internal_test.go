@@ -25,6 +25,46 @@ import (
 	"gorm.io/gorm"
 )
 
+func TestChatExportPureAudience(t *testing.T) {
+	org, staff, other := uuid.New(), uuid.New(), uuid.New()
+	pair := "staff-v1," + org.String() + "," + staff.String()
+	restricted, err := ParseChatExportAudience(pair)
+	require.NoError(t, err)
+	require.True(t, restricted.includes(org, staff))
+	require.False(t, restricted.includes(org, other))
+	require.False(t, restricted.includes(other, staff))
+	require.False(t, restricted.includes(staff, org))
+	for _, raw := range []string{"", "off", " ", "all", "permissions ", "staff-v1", pair + ",", pair + ",extra", pair + " ",
+		"staff-v1," + org.String() + "," + org.String(), "staff-v1," + org.String() + "," + uuid.Nil.String(),
+		"staff-v1," + uuid.Nil.String() + "," + staff.String(), "staff-v1,ABCDEF12-3456-4789-ABCD-123456789012," + staff.String(),
+		"staff-v1," + org.String() + ",", "staff-v2," + org.String() + "," + staff.String()} {
+		deny, parseErr := ParseChatExportAudience(raw)
+		if raw == "" || raw == "off" {
+			require.NoError(t, parseErr)
+		} else {
+			require.Error(t, parseErr)
+			require.EqualError(t, parseErr, "invalid Chat Export audience")
+		}
+		require.Equal(t, ChatExportAudience{}, deny)
+		require.False(t, deny.includes(org, staff))
+		require.False(t, deny.includes(uuid.Nil, uuid.Nil))
+	}
+	standard, err := ParseChatExportAudience("permissions")
+	require.NoError(t, err)
+	require.True(t, standard.includes(org, other))
+	require.False(t, standard.includes(org, uuid.Nil))
+	// Do not touch a permission table for an unapproved scope. A scoped
+	// application cannot replace the root audience with its own setting.
+	root := &App{ChatExportAudience: restricted}
+	scoped := &App{root: root, ChatExportAudience: standard}
+	_, err = scoped.chatExportAccess(org, other)
+	require.ErrorIs(t, err, errChatExportUnavailable)
+	_, err = scoped.chatExportAccess(other, staff)
+	require.ErrorIs(t, err, errChatExportUnavailable)
+	_, err = (&App{}).chatExportAccess(org, staff)
+	require.ErrorIs(t, err, errChatExportUnavailable)
+}
+
 func TestChatExportPureUnavailableStoreKeepsExportRetryable(t *testing.T) {
 	app := &App{}
 	for name, handler := range map[string]func(*fastglue.Request) error{
@@ -132,7 +172,7 @@ func TestChatExportPureFreshWorkspacePermissionFaults(t *testing.T) {
 					tx.AddError(gorm.ErrInvalidDB)
 				}
 			}))
-			_, err := (&App{DB: db}).chatExportAccess(org, user)
+			_, err := (&App{ChatExportAudience: ChatExportAudience{byPermission: true}, DB: db}).chatExportAccess(org, user)
 			require.Equal(t, 1, hits)
 			require.ErrorIs(t, err, gorm.ErrInvalidDB)
 		})

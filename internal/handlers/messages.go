@@ -3957,6 +3957,10 @@ type chatExportAccess struct {
 
 func (a *App) chatExportAccess(orgID, userID uuid.UUID) (chatExportAccess, error) {
 	var result chatExportAccess
+	audience := a.rootApp().ChatExportAudience
+	if !audience.includes(orgID, userID) {
+		return result, errChatExportUnavailable
+	}
 	var installed int64
 	if err := a.DB.Model(&models.Permission{}).Where("resource = ? AND action = ?", models.ResourceChat, models.ActionExport).Count(&installed).Error; err != nil {
 		return result, err
@@ -3983,6 +3987,11 @@ func (a *App) chatExportAccess(orgID, userID uuid.UUID) (chatExportAccess, error
 			}
 		}
 		return false
+	}
+	// The staff trial must exercise ordinary workspace grants. In
+	// particular, a promotion to platform administrator ends eligibility.
+	if !audience.byPermission && permissions.IsSuperAdmin {
+		return result, errChatExportDenied
 	}
 	if !has(chatExportPermission) || !has("chat:read") {
 		return result, errChatExportDenied

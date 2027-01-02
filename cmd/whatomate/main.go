@@ -58,6 +58,11 @@ func main() {
 		runRLSMigration(os.Args[2:])
 	case "rls-bootstrap-empty":
 		runRLSBootstrapEmpty(os.Args[2:])
+	case "chat-export-readiness":
+		ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+		code := runExportCheck(ctx, os.Args[2:], os.Getenv, os.Stdout, os.Stderr)
+		stop()
+		os.Exit(code)
 	case "catalog-snapshot":
 		runCatalogSnapshot(os.Args[2:])
 	case "staging-restore-sessions":
@@ -91,6 +96,7 @@ Commands:
   rls-migrate  Run schema migrations and install PostgreSQL tenant RLS
   rls-bootstrap-empty  Bootstrap an empty staging/test database; optional -production-shape v0
   catalog-snapshot  Compare database structure in a read-only transaction
+  chat-export-readiness  Inspect a selected workspace role and export key without writes
   staging-restore-sessions  Check restored staging database sessions for this component
   staging-restore-web  Check the restored staging runtime session, then start the web server
   staging-restore-pre-deploy  Check both restored staging sessions, then run normal RLS migrations

@@ -581,3 +581,102 @@ func TestApp_DeleteRole_RequiresDeletePermission(t *testing.T) {
 	var persisted models.CustomRole
 	require.NoError(t, app.DB.First(&persisted, "id = ?", target.ID).Error)
 }
+
+// The selected role belongs to one workspace. Its only member has a
+// different home role. This is the assignment shape used for Chat Export.
+func TestApp_RoleUsersIncludeWorkspaceMembership(t *testing.T) {
+	db, _ := testutil.OpenIsolatedTestDatabaseAsAdmin(t)
+	app := &handlers.App{DB: db, Log: testutil.NopLogger()}
+	org := testutil.CreateTestOrganization(t, db)
+	home := testutil.CreateTestOrganization(t, db)
+	editor := createRoleOperator(t, app, org.ID, "roles:read", "roles:write", "roles:delete")
+	role := testutil.CreateTestRoleWithKeys(t, db, org.ID, "export-review", []string{"chat:read"})
+	targetID := role.ID
+	other := testutil.CreateTestRoleWithKeys(t, db, home.ID, "other", []string{"chat:read"})
+	staff := testutil.CreateTestUser(t, db, home.ID, testutil.WithRoleID(&other.ID))
+	membership := models.UserOrganization{BaseModel: models.BaseModel{ID: uuid.New()}, UserID: staff.ID,
+		OrganizationID: org.ID, RoleID: &targetID, Source: models.MembershipSourceDirect}
+	bind := func(req *fastglue.Request) {
+		t.Helper()
+		testutil.SetAuthContext(req, org.ID, editor.ID)
+		testutil.SetHeader(req, "X-Organization-ID", org.ID.String())
+		req.RequestCtx.SetUserValue("id", targetID.String())
+	}
+	check := func(want int64) {
+		t.Helper()
+		require.Equal(t, role.ID, targetID)
+		list := testutil.NewGETRequest(t)
+		bind(list)
+		require.NoError(t, app.ListRoles(list))
+		require.Equal(t, fasthttp.StatusOK, testutil.GetResponseStatusCode(list))
+		var result struct {
+			Roles []handlers.RoleResponse `json:"roles"`
+		}
+		testutil.ParseEnvelopeResponse(t, list, &result)
+		found := false
+		for _, row := range result.Roles {
+			if row.ID == targetID {
+				require.Equal(t, want, row.UserCount)
+				found = true
+			}
+		}
+		require.True(t, found)
+		req := testutil.NewGETRequest(t)
+		bind(req)
+		require.NoError(t, app.GetRole(req))
+		require.Equal(t, fasthttp.StatusOK, testutil.GetResponseStatusCode(req))
+		var got handlers.RoleResponse
+		testutil.ParseEnvelopeResponse(t, req, &got)
+		require.Equal(t, want, got.UserCount)
+	}
+	remove := func(status int) {
+		t.Helper()
+		req := testutil.NewGETRequest(t)
+		req.RequestCtx.Request.Header.SetMethod("DELETE")
+		bind(req)
+		require.NoError(t, app.DeleteRole(req))
+		require.Equal(t, status, testutil.GetResponseStatusCode(req))
+	}
+	check(0)
+	require.NoError(t, db.Create(&membership).Error)
+	var assigned int64
+	require.NoError(t, db.Model(&models.UserOrganization{}).
+		Where("organization_id = ? AND user_id = ? AND role_id = ?", org.ID, staff.ID, targetID).
+		Count(&assigned).Error)
+	require.EqualValues(t, 1, assigned)
+	require.True(t, app.HasPermission(staff.ID, models.ResourceChat, models.ActionRead, org.ID))
+	check(1)
+	// A reference from another workspace must not affect the displayed count.
+	outsideRole := targetID
+	outside := testutil.CreateTestUser(t, db, home.ID, testutil.WithRoleID(&outsideRole))
+	check(1)
+	require.NoError(t, db.Model(&models.User{}).Where("id = ?", outside.ID).Update("role_id", other.ID).Error)
+	require.NoError(t, db.Model(&models.UserOrganization{}).
+		Where("organization_id = ? AND user_id = ?", home.ID, outside.ID).Update("role_id", other.ID).Error)
+	check(1)
+	req := testutil.NewJSONRequest(t, map[string]any{"description": "synthetic description"})
+	bind(req)
+	require.NoError(t, app.UpdateRole(req))
+	require.Equal(t, fasthttp.StatusOK, testutil.GetResponseStatusCode(req))
+	var edited handlers.RoleResponse
+	testutil.ParseEnvelopeResponse(t, req, &edited)
+	require.EqualValues(t, 1, edited.UserCount)
+	require.ElementsMatch(t, []string{"chat:read"}, edited.Permissions)
+	remove(fasthttp.StatusBadRequest)
+	check(1)
+	// A home assignee has two references to this role but must count once.
+	primaryRole := targetID
+	primary := testutil.CreateTestUser(t, db, org.ID, testutil.WithRoleID(&primaryRole))
+	check(2)
+	require.NoError(t, db.Model(staff).Update("is_active", false).Error)
+	check(2)
+	require.NoError(t, db.Delete(&membership).Error)
+	check(1)
+	require.NoError(t, db.Model(&models.UserOrganization{}).Where("organization_id = ? AND user_id = ?", org.ID, primary.ID).Update("role_id", nil).Error)
+	check(1)
+	remove(fasthttp.StatusBadRequest)
+	require.NoError(t, db.Model(&models.User{}).Where("id = ?", primary.ID).Update("role_id", nil).Error)
+	check(0)
+	remove(fasthttp.StatusOK)
+	t.Log("role observation assigned=1 list=1 detail=1 foreign=0")
+}

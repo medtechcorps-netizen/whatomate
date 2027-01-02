@@ -21,6 +21,11 @@ import (
 
 const copilotPromptVersion = "rereply-copilot-v1"
 
+// Learning records live only until the normal Copilot retention deadline.
+// They are neither public generation runs nor chatbot instructions.
+const learningTask models.CopilotTaskType = "learning_example_v1"
+const learningPrefix = "learning-v1:"
+
 type runCopilotRequest struct {
 	Instruction    string `json:"instruction,omitempty"`
 	Tone           string `json:"tone,omitempty"`
@@ -111,6 +116,20 @@ func (a *App) RunContactCopilot(r *fastglue.Request) error {
 		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "message_limit must be between 5 and 50", nil, "")
 	}
 
+	idempotencyKey := strings.TrimSpace(request.IdempotencyKey)
+	if idempotencyKey == "" {
+		idempotencyKey = strings.TrimSpace(string(r.RequestCtx.Request.Header.Peek("Idempotency-Key")))
+	}
+	if strings.HasPrefix(idempotencyKey, learningPrefix) {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Reserved Copilot request key", nil, "")
+	}
+	if utf8.RuneCountInString(idempotencyKey) > 255 {
+		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Idempotency key is too long", nil, "")
+	}
+	if idempotencyKey == "" {
+		idempotencyKey = uuid.NewString()
+	}
+
 	var contact models.Contact
 	if err := a.DB.Where("id = ? AND organization_id = ?", contactID, orgID).First(&contact).Error; err != nil {
 		return r.SendErrorEnvelope(fasthttp.StatusNotFound, "Contact not found", nil, "")
@@ -164,17 +183,6 @@ func (a *App) RunContactCopilot(r *fastglue.Request) error {
 		sourceNames = append(sourceNames, contexts[i].Name)
 	}
 
-	idempotencyKey := strings.TrimSpace(request.IdempotencyKey)
-	if idempotencyKey == "" {
-		idempotencyKey = strings.TrimSpace(string(r.RequestCtx.Request.Header.Peek("Idempotency-Key")))
-	}
-	if utf8.RuneCountInString(idempotencyKey) > 255 {
-		return r.SendErrorEnvelope(fasthttp.StatusBadRequest, "Idempotency key is too long", nil, "")
-	}
-	if idempotencyKey == "" {
-		idempotencyKey = uuid.NewString()
-	}
-
 	contextText := buildCopilotContext(&contact, recent, contexts)
 	userPrompt := buildCopilotTaskPrompt(task, request)
 	inputDigest := sha256.Sum256([]byte(string(task) + "\x00" + userPrompt + "\x00" + contextText))
@@ -182,7 +190,7 @@ func (a *App) RunContactCopilot(r *fastglue.Request) error {
 	now := time.Now().UTC()
 	var existing models.CopilotRun
 	if err := a.DB.
-		Where("organization_id = ? AND idempotency_key = ?", orgID, idempotencyKey).
+		Where("organization_id = ? AND idempotency_key = ? AND task_type <> ?", orgID, idempotencyKey, learningTask).
 		First(&existing).Error; err == nil {
 		if copilotRunExpired(&existing, now) {
 			return r.SendErrorEnvelope(
@@ -232,7 +240,7 @@ func (a *App) RunContactCopilot(r *fastglue.Request) error {
 	if err := a.DB.Create(&run).Error; err != nil {
 		if isUniqueConstraintError(err) {
 			if lookupErr := a.DB.
-				Where("organization_id = ? AND idempotency_key = ?", orgID, idempotencyKey).
+				Where("organization_id = ? AND idempotency_key = ? AND task_type <> ?", orgID, idempotencyKey, learningTask).
 				First(&existing).Error; lookupErr == nil {
 				if copilotRunExpired(&existing, time.Now().UTC()) {
 					return r.SendErrorEnvelope(
@@ -322,7 +330,7 @@ func (a *App) ListCopilotRuns(r *fastglue.Request) error {
 	}
 	pg := parsePagination(r)
 	query := a.DB.Model(&models.CopilotRun{}).
-		Where("organization_id = ? AND (expires_at IS NULL OR expires_at > ?)", orgID, time.Now().UTC())
+		Where("organization_id = ? AND task_type <> ? AND (expires_at IS NULL OR expires_at > ?)", orgID, learningTask, time.Now().UTC())
 	if raw := strings.TrimSpace(string(r.RequestCtx.QueryArgs().Peek("contact_id"))); raw != "" {
 		contactID, parseErr := uuid.Parse(raw)
 		if parseErr != nil {
@@ -387,9 +395,10 @@ func (a *App) CreateCopilotFeedback(r *fastglue.Request) error {
 	var run models.CopilotRun
 	if err := a.DB.
 		Where(
-			"id = ? AND organization_id = ? AND (expires_at IS NULL OR expires_at > ?)",
+			"id = ? AND organization_id = ? AND task_type <> ? AND (expires_at IS NULL OR expires_at > ?)",
 			runID,
 			orgID,
+			learningTask,
 			time.Now().UTC(),
 		).
 		First(&run).Error; err != nil {

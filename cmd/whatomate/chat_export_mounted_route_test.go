@@ -24,6 +24,15 @@ import (
 
 // This serial test installs RLS only on the disposable PostgreSQL fixture.
 func TestChatExportMountedSelectedWorkspaceAndRevocationUnderRLS(t *testing.T) {
+	testMountedReaderExport(t, false)
+}
+
+func TestChatExportMountedFallbackClosedUnderRLS(t *testing.T) {
+	testMountedReaderExport(t, true)
+}
+
+func testMountedReaderExport(t *testing.T, closed bool) {
+	t.Helper()
 	admin, runtimeRole := testutil.OpenIsolatedTestDatabaseAsAdmin(t)
 	redis := testutil.SetupTestRedis(t)
 	if redis == nil {
@@ -35,8 +44,7 @@ func TestChatExportMountedSelectedWorkspaceAndRevocationUnderRLS(t *testing.T) {
 	homeRole := testutil.CreateTestRoleWithKeys(t, admin, home.ID, "home-chat-exporter", []string{"chat:read"})
 	selectedRole := testutil.CreateTestRoleWithKeys(t, admin, selected.ID, "selected-chat-exporter", []string{"chat:read"})
 
-	// The production permission seed deliberately does not install chat:export.
-	// This fixture exercises the route after that permission becomes available.
+	// Model an installed permission independently of how the database was provisioned.
 	exportPermission := models.Permission{Resource: models.ResourceChat, Action: models.ActionExport}
 	installed := admin.Where("resource = ? AND action = ?", exportPermission.Resource, exportPermission.Action).
 		FirstOrCreate(&exportPermission)
@@ -96,6 +104,13 @@ func TestChatExportMountedSelectedWorkspaceAndRevocationUnderRLS(t *testing.T) {
 		JWT:      config.JWTConfig{Secret: testutil.TestJWTSecret, AccessExpiryMins: 15, RefreshExpiryDays: 7},
 	}
 	app := &handlers.App{DB: runtime.WithContext(ctx), Redis: redis, Config: cfg, Log: testutil.NopLogger()}
+	// The fallback server leaves the root audience at its zero value.
+	// Opt in only the original fixture so it still exercises positive grants.
+	if !closed {
+		policy, err := handlers.ParseChatExportAudience("permissions")
+		require.NoError(t, err)
+		app.ChatExportAudience = policy
+	}
 	glue := fastglue.NewGlue()
 	glue.Before(middleware.SecurityHeaders())
 	glue.Before(middleware.Recovery(app.Log))
@@ -155,6 +170,31 @@ func TestChatExportMountedSelectedWorkspaceAndRevocationUnderRLS(t *testing.T) {
 		require.NoError(t, json.Unmarshal(response.Response.Body(), &body))
 		require.NotNil(t, body.Data.Available)
 		return *body.Data.Available
+	}
+	if closed {
+		setRole("chat:read", "chat:export")
+		for _, workspace := range []uuid.UUID{home.ID, selected.ID} {
+			require.False(t, capability(workspace))
+			for _, path := range []string{previewPath, downloadPath} {
+				out := post(workspace, path, csrf, "")
+				require.Equal(t, fasthttp.StatusForbidden, out.Response.StatusCode())
+				require.Contains(t, string(out.Response.Body()), "chat_export_unavailable")
+				require.False(t, out.Response.IsBodyStream())
+				require.Empty(t, out.Response.Header.Peek("Content-Disposition"))
+				require.NotContains(t, string(out.Response.Body()), wanted.Content)
+				require.NotContains(t, string(out.Response.Body()), hidden.Content)
+				require.NotContains(t, string(out.Response.Body()), fallback.Content)
+			}
+		}
+		headers := map[string]string{"X-Organization-ID": selected.ID.String(), "X-CSRF-Token": csrf}
+		stop := laneAInvoke(glue, fasthttp.MethodPost, "/api/chat-exports/"+uuid.NewString()+"/cancel", jar, headers, map[string]any{})
+		require.Equal(t, fasthttp.StatusOK, stop.Response.StatusCode())
+		// No Learning writer or provider-backed address handler on the reader.
+		for _, path := range []string{"/api/copilot/learning/propose", "/api/copilot/learning/approve", "/api/copilot/learning-address"} {
+			out := laneAInvoke(glue, fasthttp.MethodPost, path, jar, headers, map[string]any{})
+			require.Contains(t, []int{fasthttp.StatusNotFound, fasthttp.StatusMethodNotAllowed}, out.Response.StatusCode(), path)
+		}
+		return
 	}
 	require.False(t, capability(selected.ID))
 	require.True(t, capability(home.ID))

@@ -107,6 +107,7 @@ func (l *forwardWorkLease) release() {
 
 // App holds all dependencies for handlers
 type App struct {
+	ChatExportAudience ChatExportAudience `json:"-"`
 	// ReaformPilot is optional server-only integration configuration.
 	ReaformPilot      config.ReaformPilotConfig
 	Config            *config.Config
@@ -755,4 +756,37 @@ func (a *App) decodeRequest(r *fastglue.Request, v any) error {
 		return errEnvelopeSent
 	}
 	return nil
+}
+
+// ChatExportAudience limits who can attempt an export. It never supplies a
+// missing grant. Keep this on the root application, independent of requests,
+// so each initial and final check uses the same operator-selected policy.
+type ChatExportAudience struct {
+	organization, staff uuid.UUID
+	byPermission        bool
+}
+
+// ParseChatExportAudience takes one deployment setting. An empty setting
+// leaves exports off, including for platform administrators.
+func ParseChatExportAudience(raw string) (ChatExportAudience, error) {
+	switch raw {
+	case "", "off":
+		return ChatExportAudience{}, nil
+	case "permissions":
+		return ChatExportAudience{byPermission: true}, nil
+	}
+	mode, ids, found := strings.Cut(raw, ",")
+	workspace, member, pair := strings.Cut(ids, ",")
+	org, orgErr := uuid.Parse(workspace)
+	staff, staffErr := uuid.Parse(member)
+	if !found || !pair || mode != "staff-v1" || orgErr != nil || staffErr != nil ||
+		org == uuid.Nil || staff == uuid.Nil || org == staff || org.String() != workspace || staff.String() != member {
+		return ChatExportAudience{}, errors.New("invalid Chat Export audience")
+	}
+	return ChatExportAudience{organization: org, staff: staff}, nil
+}
+
+func (scope ChatExportAudience) includes(org, user uuid.UUID) bool {
+	return org != uuid.Nil && user != uuid.Nil &&
+		(scope.byPermission || scope.organization == org && scope.staff == user)
 }
