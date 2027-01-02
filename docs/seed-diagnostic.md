@@ -23,7 +23,7 @@ idle-transaction timeouts are bounded. The same backend/database/login identity
 and application marker are checked before and after observation. No partial
 report is published after failure or incomplete disposal.
 
-The report contains at most 141 compiled resource/action permission pairs,
+The report contains at most 142 compiled resource/action permission pairs,
 including whether a missing active key conflicts with a deleted row. Unknown
 database keys, descriptions, user/tenant identifiers, names, emails, roles,
 credentials and connection details are excluded. Reseller output consists of

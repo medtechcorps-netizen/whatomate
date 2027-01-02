@@ -1,10 +1,15 @@
 package handlers
 
 import (
+	"archive/zip"
 	"context"
 	"encoding/hex"
+	"encoding/json"
 	"errors"
+	"fmt"
+	"io/fs"
 	"os"
+	"strings"
 	"testing"
 	"time"
 
@@ -12,6 +17,7 @@ import (
 	"github.com/redis/go-redis/v9"
 	"github.com/shridarpatil/whatomate/internal/config"
 	"github.com/shridarpatil/whatomate/internal/models"
+	"github.com/shridarpatil/whatomate/pkg/whatsapp"
 	"github.com/shridarpatil/whatomate/test/testutil"
 	"github.com/stretchr/testify/require"
 	"github.com/valyala/fasthttp"
@@ -40,7 +46,7 @@ func chatExportGrant(t *testing.T, db *gorm.DB, role *models.CustomRole, resourc
 	return permission
 }
 
-func newChatExportFixture(t *testing.T) chatExportFixture {
+func newChatExportFixture(t *testing.T, accountOptions ...testutil.WhatsAppAccountOption) chatExportFixture {
 	t.Helper()
 	db := testutil.SetupTestDB(t)
 	org := testutil.CreateTestOrganization(t, db)
@@ -49,7 +55,7 @@ func newChatExportFixture(t *testing.T) chatExportFixture {
 	permission := chatExportGrant(t, db, role, "chat", "export")
 	chatExportGrant(t, db, role, "chat", "read")
 	user := testutil.CreateTestUser(t, db, org.ID, testutil.WithRoleID(&role.ID))
-	account := testutil.CreateTestWhatsAppAccount(t, db, org.ID)
+	account := testutil.CreateTestWhatsAppAccountWith(t, db, org.ID, accountOptions...)
 	contact := testutil.CreateTestContactWith(t, db, org.ID, testutil.WithContactAccount(account.Name))
 	require.NoError(t, db.Model(contact).Update("assigned_user_id", user.ID).Error)
 	return chatExportFixture{app: &App{DB: db, Config: &config.Config{}, Log: testutil.NopLogger()}, org: org, user: user, role: role, account: account, contact: contact, exportPermission: permission}
@@ -89,7 +95,7 @@ func (f chatExportFixture) snapshot(t *testing.T, req chatExportRequest) (*chatE
 }
 
 func TestChatExportPostgresSnapshotAllPagesTiesTenantAndAccount(t *testing.T) {
-	f := newChatExportFixture(t)
+	f := newChatExportFixture(t, testutil.WithAccountName(strings.Repeat("医", 40)))
 	at := time.Now().UTC().Add(-time.Hour).Truncate(time.Microsecond)
 	var expected []uuid.UUID
 	for index := 0; index < 45; index++ {
@@ -123,6 +129,12 @@ func TestChatExportPostgresSnapshotAllPagesTiesTenantAndAccount(t *testing.T) {
 		require.NotEmpty(t, first.Next)
 		page := req
 		page.After = first.Next
+		require.NoError(t, page.validate())
+		selection := chatExportRequest{Scope: "selected", Account: req.Account, Selected: []string{first.Rows[0].Key}}
+		require.NoError(t, selection.validate())
+		selected, err := scoped.chatExportPreview(f.org.ID, f.user.ID, selection, access)
+		require.NoError(t, err)
+		require.Equal(t, int64(1), selected.Conversations)
 		second, err := scoped.chatExportPreview(f.org.ID, f.user.ID, page, access)
 		if err != nil {
 			return err
@@ -157,6 +169,168 @@ func TestChatExportPostgresSnapshotAllPagesTiesTenantAndAccount(t *testing.T) {
 	forged := chatExportRequest{Scope: "selected", Selected: []string{"whatsapp:" + foreign.ID.String() + ":" + hex.EncodeToString([]byte(f.account.Name))}}
 	_, err = f.app.chatExportPreview(f.org.ID, f.user.ID, forged, chatExportAccess{AllContacts: true})
 	require.ErrorIs(t, err, errChatExportScopeChanged)
+}
+
+// The ordinary sender persists the missing-receipt error for both manual and
+// automatic sends. Only automatic settlement adds a dispatch-state marker.
+func TestChatExportPostgresUnconfirmedProviderReceipts(t *testing.T) {
+	f := newChatExportFixture(t)
+	at := time.Now().UTC()
+	cases := []struct {
+		errorText, providerID, phase string
+		want                         string
+	}{
+		{errOutgoingProviderReceiptMissing.Error(), "", "", "unconfirmed: may have been sent"},
+		{"synthetic transport failure", "", automaticAIDispatchStateUncertain, "unconfirmed: may have been sent"},
+		{"synthetic admission failure", "", automaticAIDispatchStateRejected, "failed"},
+		{errOutgoingProviderReceiptMissing.Error(), "synthetic-receipt", "", "failed"},
+	}
+	expected := make(map[uuid.UUID]string)
+	for _, tc := range cases {
+		metadata := models.JSONB{}
+		if tc.phase != "" {
+			metadata[automaticAIDispatchStateMetadataKey] = tc.phase
+		}
+		message := models.Message{
+			BaseModel:      models.BaseModel{ID: uuid.New(), CreatedAt: at},
+			OrganizationID: f.org.ID, ContactID: f.contact.ID, WhatsAppAccount: f.account.Name,
+			WhatsAppMessageID: tc.providerID, IngestedAt: &at,
+			Direction: models.DirectionOutgoing, MessageType: models.MessageTypeText,
+			Content: "Synthetic outgoing message", Status: models.MessageStatusFailed,
+			ErrorMessage: tc.errorText, Metadata: metadata,
+		}
+		require.NoError(t, f.app.DB.Create(&message).Error)
+		expected[message.ID] = tc.want
+	}
+	archive, _ := f.snapshot(t, chatExportRequest{Scope: "all"})
+	z, err := zip.OpenReader(archive.File.Name())
+	require.NoError(t, err)
+	defer z.Close()
+	data, err := fs.ReadFile(&z.Reader, "messages.jsonl")
+	require.NoError(t, err)
+	transcript, err := fs.ReadFile(&z.Reader, "transcripts/00001-"+f.contact.ID.String()+".txt")
+	require.NoError(t, err)
+	for _, line := range strings.Split(strings.TrimSpace(string(data)), "\n") {
+		var record chatExportMessage
+		require.NoError(t, json.Unmarshal([]byte(line), &record))
+		require.Contains(t, expected, record.ID)
+		require.Equal(t, expected[record.ID], record.Delivery)
+		require.Equal(t, "failed", record.StoredStatus)
+		require.Contains(t, string(transcript), " OUTGOING · "+record.Delivery+"\nMessage: "+record.ID.String()+"\n")
+		delete(expected, record.ID)
+	}
+	require.Empty(t, expected)
+	for _, tc := range cases {
+		require.NotContains(t, string(data), tc.errorText)
+		require.NotContains(t, string(transcript), tc.errorText)
+	}
+}
+
+func TestChatExportPostgresInteractiveActions(t *testing.T) {
+	f := newChatExportFixture(t)
+	type expected struct {
+		text      string
+		labels    []string
+		reactions []string
+	}
+	cases := []struct {
+		request OutgoingMessageRequest
+		labels  []string
+	}{
+		{OutgoingMessageRequest{Type: models.MessageTypeInteractive, InteractiveType: "button", BodyText: "Button body",
+			Buttons: []whatsapp.Button{{ID: "PRIVATE_OPTION", Title: "Yes"}, {ID: "PRIVATE_SECOND", Title: "No"}}}, []string{"Yes", "No"}},
+		{OutgoingMessageRequest{Type: models.MessageTypeInteractive, InteractiveType: "list", BodyText: "List body",
+			Buttons: []whatsapp.Button{{ID: "PRIVATE_LIST", Title: "First"}}}, []string{"First"}},
+		{OutgoingMessageRequest{Type: models.MessageTypeInteractive, InteractiveType: "cta_url", BodyText: "Link body",
+			ButtonText: "Read online", URL: "https://example.test/PRIVATE_LINK"}, []string{"Read online"}},
+		{OutgoingMessageRequest{Type: models.MessageTypeInteractive, InteractiveType: "voice_call", BodyText: "Call body",
+			DisplayText: "Call the team"}, []string{"Call the team"}},
+		{OutgoingMessageRequest{Type: models.MessageTypeFlow, BodyText: "Flow body", FlowCTA: "Open form", FlowID: "PRIVATE_FLOW"}, []string{"Open form"}},
+		{OutgoingMessageRequest{Type: models.MessageTypeTemplate, Template: &models.Template{Name: "example", BodyContent: "Template body",
+			Buttons: models.JSONBArray{map[string]any{"type": "URL", "text": "Visit", "url": "https://example.test/PRIVATE_TEMPLATE"}}}}, []string{"Visit"}},
+		{OutgoingMessageRequest{Type: models.MessageTypeText, Content: "Plain body"}, nil},
+	}
+	wants := make(map[uuid.UUID]expected)
+	for _, tc := range cases {
+		tc.request.Account, tc.request.Contact = f.account, f.contact
+		message := f.app.createOutgoingMessage(tc.request, MessageSendOptions{})
+		want := expected{text: message.Content, labels: tc.labels}
+		switch tc.request.InteractiveType {
+		case "list":
+			// Older messages can have only the interactive body.
+			message.Content = ""
+		case "button":
+			// Persisted provider variants can nest a reply or contain malformed fields.
+			message.InteractiveData["buttons"] = append(message.InteractiveData["buttons"].([]any),
+				map[string]any{"reply": map[string]any{"title": "Nested", "id": "PRIVATE_NESTED"}, "title": "obsolete"},
+				map[string]any{"title": map[string]any{"url": "PRIVATE_MALFORMED"}},
+				map[string]any{"title": "", "text": "Fallback"})
+			want.labels = append(want.labels, "Nested", "Fallback")
+		}
+		if tc.request.Type == models.MessageTypeText {
+			message.InteractiveData = models.JSONB{"button_text": "PRIVATE_UNRELATED", "buttons": []any{map[string]any{"title": "PRIVATE_UNRELATED"}}}
+			message.Metadata = models.JSONB{
+				"reactions": []any{
+					map[string]any{"emoji": "👍", "from_phone": "PRIVATE_PHONE"},
+					map[string]any{"emoji": "", "from_user": "PRIVATE_REMOVED"},
+					map[string]any{"emoji": map[string]any{"value": "PRIVATE_MALFORMED"}},
+					map[string]any{"emoji": "👩‍⚕️", "from_user": "PRIVATE_AGENT"},
+					map[string]any{"emoji": "👍", "from_phone": "PRIVATE_SECOND"},
+				},
+				incomingReactionEventsMetadataKey: map[string]any{"PRIVATE_EVENT": "PRIVATE_HISTORY"},
+			}
+			want.reactions = []string{"👍", "👩‍⚕️", "👍"}
+		} else if tc.request.Type == models.MessageTypeTemplate {
+			message.Metadata = models.JSONB{"reactions": map[string]any{"emoji": "PRIVATE_WRONG_SHAPE"}}
+		}
+		require.NoError(t, f.app.DB.Create(message).Error)
+		wants[message.ID] = want
+	}
+
+	req := chatExportRequest{Scope: "all"}
+	ctx, cancel := context.WithTimeout(t.Context(), 20*time.Second)
+	defer cancel()
+	require.NoError(t, f.app.chatExportReadTransaction(ctx, f.org.ID, true, func(scoped *App) error {
+		access, err := scoped.chatExportAccess(f.org.ID, f.user.ID)
+		if err != nil {
+			return err
+		}
+		preview, err := scoped.chatExportPreview(f.org.ID, f.user.ID, req, access)
+		if err == nil {
+			require.Equal(t, int64(len(cases)), preview.Messages)
+			require.True(t, preview.CanDownload)
+		}
+		return err
+	}))
+	archive, _ := f.snapshot(t, req)
+	z, err := zip.OpenReader(archive.File.Name())
+	require.NoError(t, err)
+	defer z.Close() //nolint:errcheck
+	raw, err := fs.ReadFile(&z.Reader, "messages.jsonl")
+	require.NoError(t, err)
+	text, err := fs.ReadFile(&z.Reader, "transcripts/00001-"+f.contact.ID.String()+".txt")
+	require.NoError(t, err)
+	for _, line := range strings.Split(strings.TrimSpace(string(raw)), "\n") {
+		var record chatExportMessage
+		require.NoError(t, json.Unmarshal([]byte(line), &record))
+		require.Contains(t, wants, record.ID)
+		want := wants[record.ID]
+		require.Equal(t, want.text, record.Text)
+		require.Equal(t, want.labels, record.ActionLabels)
+		require.Equal(t, want.reactions, record.Reactions)
+		if len(want.reactions) > 0 {
+			require.Contains(t, string(text), "\nReaction: 👍\nReaction: 👩‍⚕️\nReaction: 👍\n")
+		}
+		for _, label := range want.labels {
+			require.Contains(t, string(text), fmt.Sprintf("Action: %q\n", label))
+		}
+		delete(wants, record.ID)
+	}
+	require.Empty(t, wants)
+	for _, data := range [][]byte{raw, text} {
+		require.NotContains(t, string(data), "PRIVATE_")
+		require.NotContains(t, string(data), "obsolete")
+	}
 }
 
 func TestChatExportPostgresExactSessionAndActiveTransferCutoff(t *testing.T) {
@@ -236,7 +410,7 @@ func TestChatExportPostgresBridgeDedupAndMismatchExclusion(t *testing.T) {
 	require.NoError(t, f.app.DB.Model(&legacy).Update("inbox_conversation_id", bridge.ID).Error)
 	native := f.conversation(t, f.contact, "synthetic_native")
 	nativeMessage := f.message(t, f.contact, "", at)
-	require.NoError(t, f.app.DB.Model(&nativeMessage).Update("inbox_conversation_id", native.ID).Error)
+	require.NoError(t, f.app.DB.Model(&nativeMessage).Updates(map[string]any{"inbox_conversation_id": native.ID, "is_reply": true}).Error)
 	wrongContact := testutil.CreateTestContact(t, f.app.DB, f.org.ID)
 	wrongConversation := f.conversation(t, wrongContact, "meta_legacy")
 	mismatch := f.message(t, f.contact, f.account.Name, at)
@@ -261,6 +435,21 @@ func TestChatExportPostgresBridgeDedupAndMismatchExclusion(t *testing.T) {
 	archive, access := f.snapshot(t, chatExportRequest{Scope: "all"})
 	require.True(t, access.NativeInbox)
 	require.ElementsMatch(t, []uuid.UUID{legacy.ID, nativeMessage.ID}, archive.IDs)
+	z, err := zip.OpenReader(archive.File.Name())
+	require.NoError(t, err)
+	defer z.Close()
+	lines, err := fs.ReadFile(&z.Reader, "messages.jsonl")
+	require.NoError(t, err)
+	flagged := make([]uuid.UUID, 0, 1)
+	for line := range strings.Lines(string(lines)) {
+		var exported chatExportMessage
+		require.NoError(t, json.Unmarshal([]byte(line), &exported))
+		if exported.IsReply {
+			require.Nil(t, exported.ReplyToID)
+			flagged = append(flagged, exported.ID)
+		}
+	}
+	require.Equal(t, []uuid.UUID{nativeMessage.ID}, flagged)
 	// A retained role grant cannot reopen a suspended product, including when
 	// that suspension happens after the archive snapshot has been built.
 	require.NoError(t, f.app.DB.Model(&models.Subscription{}).Where("organization_id = ?", f.org.ID).Update("status", "paused").Error)

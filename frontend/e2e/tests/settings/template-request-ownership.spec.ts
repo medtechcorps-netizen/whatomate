@@ -212,7 +212,10 @@ test.describe('Message Templates - Request ownership', () => {
   test.beforeEach(async ({ page }) => {
     pending = []
     fixture = undefined!
-    await loginAs(page, user)
+    // This role normally lands on Templates. A late account response from
+    // that first mount can issue a list request through the next test route.
+    // Let openTemplates own the first visit after each sign-in.
+    await loginAs(page, user, '/profile')
     // Only the template filter preference is cleared; auth/session/org state
     // is established by the real login and switcher paths.
     await page.evaluate(() => {
@@ -398,7 +401,7 @@ test.describe('Message Templates - Request ownership', () => {
       await stale.settled
       expect(fixture.syncs).toEqual([accounts[0]!.name])
 
-      await loginAs(page, user)
+      await loginAs(page, user, '/profile')
       await openTemplates(page)
       await selectAccount(page, accounts[0]!.name)
       await expect(syncButton(page)).toBeEnabled()

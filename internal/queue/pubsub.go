@@ -38,6 +38,7 @@ const (
 	RealtimeEventMessageCreated       RealtimeEventKind = "message_created"
 	RealtimeEventMessageStatusChanged RealtimeEventKind = "message_status_changed"
 	RealtimeEventConversationChanged  RealtimeEventKind = "conversation_changed"
+	RealtimeEventPermissionsChanged   RealtimeEventKind = "permissions_changed"
 )
 
 // RealtimeEvent is a provider-neutral invalidation hint. It contains only
@@ -71,6 +72,10 @@ func validateRealtimeEventScope(event *RealtimeEvent) error {
 	case RealtimeEventMessageCreated,
 		RealtimeEventMessageStatusChanged,
 		RealtimeEventConversationChanged:
+	case RealtimeEventPermissionsChanged:
+		if event.UserID == nil {
+			return errors.New("permission updates require an individual user")
+		}
 	default:
 		return errors.New("realtime event kind is invalid")
 	}
